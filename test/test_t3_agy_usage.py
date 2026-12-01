@@ -1,6 +1,7 @@
 """T3-managed Antigravity usage import regressions."""
 from __future__ import annotations
 
+import asyncio
 import os
 import sqlite3
 from contextlib import closing
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+import src.app as app_module
 from src import t3_agy_usage as capture
 from src.agy_conversation_usage import read_conversation_calls
 from src.usage_store import read_usage_sessions
@@ -166,3 +168,56 @@ def test_empty_readable_database_is_cached_without_creating_store(tmp_path):
     assert importer.sync() == 0
     assert importer.sync() == 0
     assert not db_path.exists()
+
+
+def test_failing_conversation_is_skipped_and_retried_without_blocking_others(tmp_path, monkeypatch):
+    state_dir = tmp_path / "userdata"
+    db_path = tmp_path / "usage.db"
+    broken = _profile(state_dir, "account-a", "conversation-broken")
+    healthy = _profile(state_dir, "account-b", "conversation-healthy")
+    write_conversation(broken.parents[1], "conversation-broken", [
+        {"uncached": 10, "output": 2, "model": "gemini-3.8-flash"},
+    ])
+    write_conversation(healthy.parents[1], "conversation-healthy", [
+        {"uncached": 40, "output": 12, "model": "gemini-3.8-flash"},
+    ])
+    real_reader = capture.read_conversation_calls
+
+    def fail_for_broken(path):
+        if path == broken:
+            raise ValueError("unexpected schema")
+        return real_reader(path)
+
+    monkeypatch.setattr(capture, "read_conversation_calls", fail_for_broken)
+    importer = capture.T3AntigravityCapture(state_dir, db_path)
+    assert importer.sync() == 1
+    assert [session.id for session in _sessions(db_path)] == ["conversation-healthy"]
+
+    monkeypatch.setattr(capture, "read_conversation_calls", real_reader)
+    assert importer.sync() == 1
+    assert {session.id for session in _sessions(db_path)} == {"conversation-broken", "conversation-healthy"}
+
+
+def test_t3_agy_sync_loop_keeps_running_after_unexpected_error(monkeypatch):
+    monkeypatch.setattr(app_module, "_T3_AGY_SYNC_INTERVAL_SECONDS", 0.01)
+
+    class FlakyCapture:
+        def __init__(self, loop, stop):
+            self.loop = loop
+            self.stop = stop
+            self.calls = 0
+
+        def sync(self):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("unexpected failure")
+            self.loop.call_soon_threadsafe(self.stop.set)
+            return 0
+
+    async def run() -> int:
+        stop = asyncio.Event()
+        fake = FlakyCapture(asyncio.get_running_loop(), stop)
+        await asyncio.wait_for(app_module._sync_t3_agy(fake, stop), timeout=5)
+        return fake.calls
+
+    assert asyncio.run(run()) == 2

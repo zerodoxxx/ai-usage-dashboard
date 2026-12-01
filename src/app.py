@@ -59,6 +59,8 @@ async def _sync_t3_agy(capture: T3AntigravityCapture, stop: asyncio.Event) -> No
             await asyncio.to_thread(capture.sync)
         except (OSError, sqlite3.Error) as exc:
             logger.warning("T3 Code Antigravity usage sync failed: %s", exc)
+        except Exception:
+            logger.exception("T3 Code Antigravity usage sync crashed; retrying")
         try:
             await asyncio.wait_for(stop.wait(), timeout=_T3_AGY_SYNC_INTERVAL_SECONDS)
         except TimeoutError:
@@ -73,7 +75,10 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         stop.set()
-        await sync
+        try:
+            await sync
+        except Exception:
+            logger.exception("T3 Code Antigravity usage sync stopped with an error")
 
 
 app = FastAPI(

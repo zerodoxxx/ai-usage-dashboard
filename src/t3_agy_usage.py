@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sqlite3
 import sys
@@ -12,6 +13,8 @@ from typing import TypeAlias
 from src.agy_conversation_usage import read_conversation_calls
 from src.agy_usage import build_recorded_session, read_session_title, source_file_time
 from src.usage_store import resolve_db_path, write_usage_sessions
+
+logger = logging.getLogger(__name__)
 
 FingerprintPart: TypeAlias = tuple[int, int, int, int] | None
 Fingerprint: TypeAlias = tuple[FingerprintPart, FingerprintPart]
@@ -66,17 +69,21 @@ class T3AntigravityCapture:
                 continue
             if revision[0] is None or revision == self._captured.get(path):
                 continue
-            calls = read_conversation_calls(path)
-            if calls is None:
+            try:
+                calls = read_conversation_calls(path)
+                if calls is None:
+                    continue
+                if calls:
+                    session = build_recorded_session(
+                        path.stem,
+                        calls,
+                        title=read_session_title(path.parents[1] / "conversation_summaries.db", path.stem),
+                        fallback_time=source_file_time(path),
+                    )
+                    pending.append(session)
+            except Exception:
+                logger.exception("Skipping unreadable T3 Antigravity conversation %s", path)
                 continue
-            if calls:
-                session = build_recorded_session(
-                    path.stem,
-                    calls,
-                    title=read_session_title(path.parents[1] / "conversation_summaries.db", path.stem),
-                    fallback_time=source_file_time(path),
-                )
-                pending.append(session)
             # Keep the pre-read fingerprint so any concurrent append is retried.
             revisions[path] = revision
 
