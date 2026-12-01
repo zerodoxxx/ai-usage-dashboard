@@ -331,6 +331,19 @@ def _hint_belongs_to_root(hint: Path, base_dir: Path, session_id: str) -> bool:
         return False
 
 
+def _root_holding_session(base_dirs: list[Path], session_id: str) -> Path | None:
+    """First root with the session's conversation database, else the first with its brain directory."""
+    # os.path predicates answer False on OS errors, so one unreadable root cannot drop the hook payload.
+    for base in base_dirs:
+        database = conversation_db_path(base, session_id)
+        if database is not None and os.path.isfile(database):
+            return base
+    for base in base_dirs:
+        if os.path.isdir(base / "brain" / session_id):
+            return base
+    return None
+
+
 def _hook_sources(base_dirs: list[Path], session_id: str, hint: Any) -> list[tuple[Path, Path | None]]:
     if not isinstance(hint, (str, os.PathLike)) or not hint:
         return [(base, None) for base in base_dirs]
@@ -340,9 +353,10 @@ def _hook_sources(base_dirs: list[Path], session_id: str, hint: Any) -> list[tup
         return [(base, None) for base in base_dirs]
     # The payload can prioritize a known root and locate a transcript only.
     matching_root = next(
-        (base for base in base_dirs if _hint_belongs_to_root(transcript, base, session_id)),
-        base_dirs[0],
+        (base for base in base_dirs if _hint_belongs_to_root(transcript, base, session_id)), None,
     )
+    if matching_root is None:
+        matching_root = _root_holding_session(base_dirs, session_id) or base_dirs[0]
     return [(matching_root, transcript), *((base, None) for base in base_dirs if base != matching_root)]
 
 
@@ -400,11 +414,13 @@ def backfill_agy_usage(*, db_path=None, agy_dir=None, gemini_home=None) -> tuple
     if not any((base / "conversations").is_dir() or (base / "brain").is_dir() for base in base_dirs):
         raise FileNotFoundError("Antigravity conversations and brain directories are unavailable")
     grouped: dict[str, dict[Path, Path | None]] = {}
+    database_ids: set[str] = set()
 
     # Visit conversation databases across roots before adding transcript-only IDs.
     for base in base_dirs:
         for db_file in sorted((base / "conversations").glob("*.db")):
             grouped.setdefault(db_file.stem, {})[base] = None
+            database_ids.add(db_file.stem)
     for base in base_dirs:
         brain = base / "brain"
         for path in sorted(brain.glob("**/transcript.jsonl")):
@@ -416,7 +432,7 @@ def backfill_agy_usage(*, db_path=None, agy_dir=None, gemini_home=None) -> tuple
     sessions = events = 0
 
     for session_id, paths in grouped.items():
-        if conversation_db_path(base_dirs[0], session_id) is None:
+        if session_id in database_ids and conversation_db_path(base_dirs[0], session_id) is None:
             counts[TIER_SKIPPED] += 1
             continue
         sources = (

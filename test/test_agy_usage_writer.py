@@ -298,6 +298,30 @@ def test_hook_transcript_path_selects_matching_moved_gemini_root(tmp_path):
     assert stored.usage.total_tokens == 28
 
 
+@pytest.mark.parametrize("evidence", ["database", "brain"])
+def test_hook_outside_transcript_uses_the_root_that_holds_the_session(tmp_path, evidence):
+    gemini_home = tmp_path / "gemini"
+    session_id = "outside-session"
+    for name, model in (("antigravity-cli", "cli-model"), ("antigravity-ide", "ide-model")):
+        (gemini_home / name).mkdir(parents=True)
+        (gemini_home / name / "settings.json").write_text(json.dumps({"model": model}))
+    ide = gemini_home / "antigravity-ide"
+    if evidence == "database":
+        # Zero calls keep tier 1 empty, so the attached root's settings label is what gets stored.
+        write_conversation(ide, session_id, [{"uncached": 0, "output": 0}])
+    else:
+        (ide / "brain" / session_id).mkdir(parents=True)
+    transcript = _write_transcript(tmp_path / "elsewhere", session_id, _plain_steps())
+    db = tmp_path / "usage.db"
+
+    assert writer.process_hook_payload(
+        {"conversationId": session_id, "transcriptPath": str(transcript)},
+        db_path=db,
+        gemini_home=gemini_home,
+    ) > 0
+    assert _stored(db).model == "ide-model"
+
+
 def test_explicit_agy_dir_keeps_backfill_isolated(tmp_path):
     gemini_home = tmp_path / "gemini"
     explicit = tmp_path / "explicit-agy"
@@ -949,6 +973,15 @@ def test_backfill_captures_a_transcript_only_at_a_nested_non_canonical_path(agy,
     first = _snapshot(db)
     assert writer.backfill_agy_usage(db_path=db, agy_dir=agy) == (1, 1)
     assert _snapshot(db) == first
+
+
+@pytest.mark.parametrize("session_id", ["sess with space", "sessión-ü"])
+def test_backfill_captures_a_transcript_only_session_whose_id_is_not_a_database_name(agy, tmp_path, capsys, session_id):
+    _write_transcript(agy, session_id, _plain_steps())
+    db = tmp_path / "backfill-transcript-only.db"
+    assert writer.backfill_agy_usage(db_path=db, agy_dir=agy) == (1, 1)
+    assert "tier1=0 tier2=0 tier3=1 skipped=0" in capsys.readouterr().err
+    assert [session.id for session in read_usage_sessions("antigravity", db_path=db)] == [session_id]
 
 
 def test_transcript_hint_accepts_strings_and_paths_but_only_locates_transcripts(agy):
