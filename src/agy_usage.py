@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 if TYPE_CHECKING:
     from src.agy_conversation_usage import AgyCall
@@ -172,15 +173,12 @@ def build_recorded_session(
 
 def read_session_title(summaries_db: Path, session_id: str) -> str | None:
     """Read the optional display title from agy's summary database."""
-    from src.agy_conversation_usage import _database_uri
-
     try:
         if not summaries_db.is_file():
             return None
-        uri = _database_uri(summaries_db.resolve())
-        if uri is None:
-            return None
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as connection:
+        # Not immutable=1: that ignores agy's locks and can read a file mid-write.
+        uri = f"file:{quote(str(summaries_db.resolve()), safe='/')}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
             row = connection.execute(
                 "SELECT title, preview FROM conversation_summaries WHERE conversation_id = ?",
                 (session_id,),
