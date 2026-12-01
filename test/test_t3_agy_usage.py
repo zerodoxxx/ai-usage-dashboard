@@ -1,0 +1,168 @@
+"""T3-managed Antigravity usage import regressions."""
+from __future__ import annotations
+
+import os
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from src import t3_agy_usage as capture
+from src.agy_conversation_usage import read_conversation_calls
+from src.usage_store import read_usage_sessions
+from tests_agy_support import (
+    PLANNER,
+    create_conversation_db,
+    gen_row,
+    open_live_wal_writer,
+    planner_metadata,
+    usage_message,
+    write_conversation,
+)
+
+
+def _profile(state_dir: Path, account: str, conversation_id: str) -> Path:
+    path = state_dir / "providers" / "antigravity" / account / "antigravity-acp" / "conversations" / f"{conversation_id}.db"
+    path.parent.mkdir(parents=True)
+    return path
+
+
+def _sessions(db_path: Path):
+    return read_usage_sessions("antigravity", db_path=db_path)
+
+
+def test_sync_imports_all_profiles_and_replays_by_native_id(tmp_path):
+    state_dir = tmp_path / "userdata"
+    db_path = tmp_path / "usage.db"
+    first = _profile(state_dir, "account-a", "conversation-a")
+    second = _profile(state_dir, "account-b", "conversation-b")
+    write_conversation(first.parents[1], "conversation-a", [
+        {"uncached": 100, "cache_read": 20, "output": 30, "model": "gemini-3.8-flash"},
+    ])
+    write_conversation(second.parents[1], "conversation-b", [
+        {"uncached": 40, "cache_read": 10, "output": 12, "model": "gemini-3.8-flash"},
+    ])
+
+    importer = capture.T3AntigravityCapture(state_dir, db_path)
+    assert importer.sync() == 2
+    assert importer.sync() == 0
+    sessions = _sessions(db_path)
+    assert {session.id for session in sessions} == {"conversation-a", "conversation-b"}
+    assert sum(session.usage.total_tokens for session in sessions) == 212
+    assert all(session.metadata["token_origin"] == "agy-conversation-db" for session in sessions)
+    assert all(session.metadata["estimated"] is False for session in sessions)
+
+
+def test_default_state_dir_uses_t3code_home(tmp_path, monkeypatch):
+    t3_home = tmp_path / "custom-t3-home"
+    state_dir = t3_home / "userdata"
+    path = _profile(state_dir, "account", "conversation")
+    write_conversation(path.parents[1], "conversation", [
+        {"uncached": 2, "output": 3, "model": "gemini-3.8-flash"},
+    ])
+    monkeypatch.setenv("T3CODE_HOME", str(t3_home))
+    importer = capture.T3AntigravityCapture(db_path=tmp_path / "usage.db")
+    assert importer.t3_state_dir == state_dir
+    assert importer.sync() == 1
+
+
+def test_no_source_files_does_not_create_usage_database(tmp_path):
+    db_path = tmp_path / "not-created" / "usage.db"
+    importer = capture.T3AntigravityCapture(tmp_path / "missing-userdata", db_path)
+    assert importer.sync() == 0
+    assert not db_path.exists()
+
+
+def test_undated_calls_use_conversation_file_time_after_restart(tmp_path):
+    state_dir = tmp_path / "userdata"
+    db_path = tmp_path / "usage.db"
+    path = _profile(state_dir, "account", "conversation-undated")
+    create_conversation_db(path, [
+        (0, gen_row(usage_message(uncached=10, output=2), model="gemini-3.8-flash")),
+    ])
+    stamp = 1_800_000_000
+    os.utime(path, (stamp, stamp))
+
+    for _ in range(2):
+        assert capture.T3AntigravityCapture(state_dir, db_path).sync() == 1
+        (session,) = _sessions(db_path)
+        assert session.start_time == datetime.fromtimestamp(stamp, tz=timezone.utc)
+        assert session.events[0].timestamp is None
+
+
+def test_wal_only_change_is_imported(tmp_path):
+    state_dir = tmp_path / "userdata"
+    db_path = tmp_path / "usage.db"
+    conversation_id = "conversation-wal"
+    path = _profile(state_dir, "account", conversation_id)
+    create_conversation_db(path, [
+        (0, gen_row(usage_message(uncached=10, output=2), model="gemini-3.8-flash", steps=[1])),
+    ], [(1, PLANNER, planner_metadata(1_800_000_000))], wal=True)
+    importer = capture.T3AntigravityCapture(state_dir, db_path)
+    assert importer.sync() == 1
+    initial_main_stat = path.stat()
+
+    with closing(open_live_wal_writer(path, [
+        (1, gen_row(usage_message(uncached=30, output=5), model="gemini-3.8-flash", steps=[3])),
+    ], [(3, PLANNER, planner_metadata(1_800_000_060))])):
+        assert path.stat().st_mtime_ns == initial_main_stat.st_mtime_ns
+        assert Path(f"{path}-wal").stat().st_size > 0
+        assert importer.sync() == 1
+        session = _sessions(db_path)[0]
+        assert session.call_count == 2
+        assert session.usage.total_tokens == 47
+
+
+def test_unreadable_conversation_retries_on_next_sync(tmp_path, monkeypatch):
+    state_dir = tmp_path / "userdata"
+    db_path = tmp_path / "usage.db"
+    path = _profile(state_dir, "account", "conversation-retry")
+    write_conversation(path.parents[1], "conversation-retry", [
+        {"uncached": 10, "output": 2, "model": "gemini-3.8-flash"},
+    ])
+    real_reader = capture.read_conversation_calls
+    monkeypatch.setattr(capture, "read_conversation_calls", lambda _path: None)
+    importer = capture.T3AntigravityCapture(state_dir, db_path)
+    assert importer.sync() == 0
+    assert not db_path.exists()
+    monkeypatch.setattr(capture, "read_conversation_calls", real_reader)
+    assert importer.sync() == 1
+
+
+def test_store_failure_retries_without_marking_revision_captured(tmp_path, monkeypatch):
+    state_dir = tmp_path / "userdata"
+    db_path = tmp_path / "usage.db"
+    path = _profile(state_dir, "account", "conversation-store-retry")
+    write_conversation(path.parents[1], "conversation-store-retry", [
+        {"uncached": 10, "output": 2, "model": "gemini-3.8-flash"},
+    ])
+    real_write = capture.write_usage_sessions
+    writes = 0
+
+    def fail_once(*args, **kwargs):
+        nonlocal writes
+        writes += 1
+        if writes == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(capture, "write_usage_sessions", fail_once)
+    importer = capture.T3AntigravityCapture(state_dir, db_path)
+    with pytest.raises(sqlite3.OperationalError):
+        importer.sync()
+    assert importer.sync() == 1
+    assert _sessions(db_path)[0].usage.total_tokens == 12
+
+
+def test_empty_readable_database_is_cached_without_creating_store(tmp_path):
+    state_dir = tmp_path / "userdata"
+    db_path = tmp_path / "usage.db"
+    path = _profile(state_dir, "account", "conversation-empty")
+    create_conversation_db(path)
+    assert read_conversation_calls(path) == []
+    importer = capture.T3AntigravityCapture(state_dir, db_path)
+    assert importer.sync() == 0
+    assert importer.sync() == 0
+    assert not db_path.exists()

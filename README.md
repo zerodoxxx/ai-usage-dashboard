@@ -1,6 +1,6 @@
 # AI tools usage and cost dashboard
 
-A local dashboard for OpenAI Codex, Claude Code, and Google Antigravity (AGY). It reads normalized usage from one shared SQLite database, populated by hooks and backfills. No provider API keys are needed. Costs use a local pricing catalog refreshed from LiteLLM's public price list. AGY token counts come from the usage agy records itself; only sessions with no recorded counts fall back to an estimate from transcript text.
+A local dashboard for OpenAI Codex, Claude Code, and Google Antigravity (AGY). It reads normalized usage from one shared SQLite database, populated by hooks, backfills, and a background import for T3 Code's Antigravity history. No provider API keys are needed. Costs use a local pricing catalog refreshed from LiteLLM's public price list. Standalone AGY sessions with no recorded counts fall back to an estimate from transcript text.
 
 ## Features
 
@@ -29,7 +29,7 @@ Run these commands from the repository root. Use Python 3.12 or newer. Hook inst
    python scripts/install_codex_usage_hooks.py
    ```
 
-   In Codex CLI, open `/hooks` and approve the exact installed definitions **after every install**. Start a fresh Codex session or reopen Codex Desktop before relying on capture. The synchronous `Stop` and `SubagentStop` writers have a 25-second deadline; `Interrupt` has 2.5 seconds.
+   In Codex CLI, open `/hooks` and approve the exact installed definitions **after every install**. Start a fresh Codex session or reopen Codex Desktop before relying on capture. `Stop` and `SubagentStop` have a 25-second deadline. `Interrupt` and `SessionEnd` have 2.5 seconds.
 
 3. Install the asynchronous Claude Code `Stop`, `SubagentStop`, and `SessionEnd` hooks:
 
@@ -108,9 +108,17 @@ Run these commands from the repository root. Use Python 3.12 or newer. Hook inst
 |:-----|:------------------|:--------------|:--------|
 | Codex | `codex` | Codex rollout JSONL and thread metadata | Synchronous hooks and one-time backfill; reported usage |
 | Claude Code | `claude-code` | `~/.claude/projects/**/*.jsonl`, including subagents | Asynchronous hooks and repeatable backfill; reported usage |
-| AGY | `antigravity` | `~/.gemini/antigravity-cli/conversations/*.db`, `brain/**/transcript.jsonl`, summaries, and settings | AGY hooks and repeatable backfill; recorded usage, with an estimate only for sessions that have none |
+| AGY | `antigravity` | AGY CLI, App, and IDE history and T3 Code's managed conversation databases | Standalone hooks and backfills, plus automatic import of T3 Code's recorded usage |
 
 The dashboard reads only `~/.local/share/ai-usage/usage.db` (or `AI_USAGE_DB_PATH`). It never scans provider transcripts at request time. Codex and Claude session IDs are prefixed with their provider; AGY IDs remain raw for compatibility. A provider with no rows shows as empty. A missing or unreadable database produces a health banner. See [the shared database guide](docs/SHARED_USAGE_DB.md) for schema, backup, restore, and migration.
+
+Standalone AGY capture checks `antigravity-cli`, `antigravity`, `antigravity-ide`, and `antigravity-acp` under `~/.gemini` for conversation databases and transcripts. For a custom Gemini home, pass `--gemini-home` to the hook installer and writer. To backfill a single data directory, use `--agy-dir`. Reinstall the AGY hooks when upgrading to enable discovery across these directories. [Antigravity storage paths](https://antigravity.google/docs/hooks#common-input-fields)
+
+### T3 Code
+
+Codex and Claude Code `delegate_task` runs use the usual provider hooks. Antigravity runs, including delegates, are imported from `~/.t3/userdata/providers/antigravity/*/antigravity-acp/conversations/` when the dashboard starts and every 30 seconds while it runs. If T3 Code uses a custom `T3CODE_HOME`, set it in the dashboard's environment too. The importer sees the conversation files on the host where it runs.
+
+To import retained T3 Code Antigravity history without starting the dashboard, run `python -m src.t3_agy_usage`. Use `--t3-state-dir` for a custom T3 state directory or `--db` for a custom usage database.
 
 ## Run tests
 

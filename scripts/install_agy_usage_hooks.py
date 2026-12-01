@@ -26,7 +26,6 @@ import install_codex_usage_hooks as _shared  # noqa: E402
 InstallError = _shared.InstallError
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 PUBLISHER_RELATIVE_PATH = Path("scripts/agy_usage_writer.py")
-DEFAULT_GEMINI_HOME = Path.home() / ".gemini"
 ENTRY_NAME = "agy-token-tracker"
 HOOK_EVENTS = ("PostInvocation", "Stop")
 TOOL_HOOK_EVENTS = frozenset({"PreToolUse", "PostToolUse"})
@@ -202,12 +201,16 @@ def _validate_publisher(interpreter, staging):
             raise InstallError(f"Staged publisher validation failed: {result.stderr.strip()}")
 
 
+def _gemini_home_path(gemini_home: str | Path | None) -> Path:
+    return Path(gemini_home or os.environ.get("GEMINI_HOME") or "~/.gemini").expanduser().resolve()
+
+
 def install_agy_usage_hooks(
-    *, source_root=REPOSITORY_ROOT, gemini_home=DEFAULT_GEMINI_HOME,
+    *, source_root=REPOSITORY_ROOT, gemini_home=None,
     database_path=None, python_interpreter=sys.executable, dry_run=False,
 ) -> InstallResult:
     source = Path(source_root).expanduser().resolve(strict=True)
-    home = Path(gemini_home).expanduser().resolve()
+    home = _gemini_home_path(gemini_home)
     hooks_file = home / "config/hooks.json"
     existing, original = _claude._load_settings(hooks_file)
     install_directory = home / "usage-publisher"
@@ -236,7 +239,7 @@ def install_agy_usage_hooks(
         script = release / PUBLISHER_RELATIVE_PATH
         command = shlex.join([
             "PYTHONDONTWRITEBYTECODE=1", str(interpreter), str(script),
-            "--db", str(database), "--agy-dir", str(home / "antigravity-cli"),
+            "--db", str(database), "--gemini-home", str(home),
         ])
         merged = _merge_hooks(existing, command, install_directory)
         changed = merged != existing or original is None
@@ -264,8 +267,8 @@ def install_agy_usage_hooks(
         shutil.rmtree(staging.parent if dry_run else staging, ignore_errors=True)
 
 
-def uninstall_agy_usage_hooks(*, gemini_home=DEFAULT_GEMINI_HOME, dry_run=False):
-    home = Path(gemini_home).expanduser().resolve()
+def uninstall_agy_usage_hooks(*, gemini_home=None, dry_run=False):
+    home = _gemini_home_path(gemini_home)
     hooks_file = home / "config/hooks.json"
     existing, original = _claude._load_settings(hooks_file)
     install_directory = home / "usage-publisher"
@@ -278,7 +281,7 @@ def uninstall_agy_usage_hooks(*, gemini_home=DEFAULT_GEMINI_HOME, dry_run=False)
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=REPOSITORY_ROOT)
-    parser.add_argument("--gemini-home", type=Path, default=DEFAULT_GEMINI_HOME)
+    parser.add_argument("--gemini-home", type=Path, help="Override the GEMINI_HOME directory")
     parser.add_argument("--db", type=Path)
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument("--dry-run", action="store_true")

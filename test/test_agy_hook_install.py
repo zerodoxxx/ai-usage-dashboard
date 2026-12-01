@@ -29,6 +29,15 @@ def source(tmp_path):
     (root / "scripts/agy_usage_writer.py").write_text("import argparse\nargparse.ArgumentParser().parse_args()\n")
     for name in ("src/__init__.py", "src/usage_store.py", "src/pricing.py", "src/parsers/__init__.py", "src/parsers/contracts.py"):
         (root / name).write_text("")
+    (root / "src/agy_usage.py").write_text(
+        "ANTIGRAVITY_DATA_DIR_NAMES = ('antigravity-cli',)\n"
+        "def build_recorded_event(*args, **kwargs): pass\n"
+        "def build_recorded_session(*args, **kwargs): pass\n"
+        "def build_recorded_snapshot(*args, **kwargs): pass\n"
+        "def estimate_cost(*args, **kwargs): return None\n"
+        "def read_session_title(*args, **kwargs): return None\n"
+        "def source_file_time(*args, **kwargs): return None\n"
+    )
     (root / "src/agy_conversation_usage.py").write_text(
         "class ProtoError(Exception):\n    pass\n\n\n"
         "class AgyCall:\n    pass\n\n\n"
@@ -69,7 +78,7 @@ def test_replaces_legacy_flat_entry_with_backup_and_frozen_release(source, tmp_p
         assert set(handler) == {"type", "command"} and handler["type"] == "command"
         parts = shlex.split(handler["command"])
         assert str(result.publisher_script) in parts and str(db) in parts
-        assert str(home / "antigravity-cli") in parts
+        assert "--gemini-home" in parts and str(home) in parts
         assert "/old/track_usage.py" not in handler["command"]
     assert result.publisher_script.is_relative_to(home / "usage-publisher/releases")
     assert (result.artifact_directory / "src/usage_store.py").is_file()
@@ -85,6 +94,15 @@ def test_frozen_release_contains_conversation_reader_module(source, tmp_path):
     home, _ = _seed(tmp_path)
     result = _install(source, home)
     assert (result.artifact_directory / "src/agy_conversation_usage.py").is_file()
+
+
+@pytest.mark.parametrize("gemini_home", ["custom-gemini", ""])
+def test_install_resolves_gemini_home_at_invocation(source, tmp_path, monkeypatch, gemini_home):
+    value = str(tmp_path / gemini_home) if gemini_home else ""
+    monkeypatch.setenv("GEMINI_HOME", value)
+    result = installer.install_agy_usage_hooks(source_root=source, dry_run=True)
+    home = Path(value) if value else Path.home() / ".gemini"
+    assert result.hooks_file == home / "config/hooks.json"
 
 
 def test_smoke_check_fails_when_conversation_reader_cannot_import(source, tmp_path):

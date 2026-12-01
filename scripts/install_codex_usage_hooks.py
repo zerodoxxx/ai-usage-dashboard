@@ -28,9 +28,9 @@ import uuid
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 PUBLISHER_RELATIVE_PATH = Path("scripts/codex_usage_writer.py")
 DEFAULT_CODEX_HOME = Path.home() / ".codex"
-HOOK_EVENTS = ("Stop", "SubagentStop", "Interrupt")
+HOOK_EVENTS = ("Stop", "SubagentStop", "Interrupt", "SessionEnd")
 HOOK_TIMEOUT_SECONDS = 30
-INTERRUPT_TIMEOUT_SECONDS = 3
+SHORT_HOOK_TIMEOUT_SECONDS = 3
 
 _ALLOWED_SOURCE_SUFFIXES = {".py", ".json", ".csv", ".yaml", ".yml", ".txt"}
 _DENIED_SUFFIXES = {
@@ -256,14 +256,13 @@ def _hook_command(
 
 
 def _handler_for(command: str, event: str) -> dict[str, Any]:
+    short_deadline = event in ("Interrupt", "SessionEnd")
     return {
         "type": "command",
         "command": command + " " + shlex.join([
-            "--deadline-seconds", "2.5" if event == "Interrupt" else "25",
+            "--deadline-seconds", "2.5" if short_deadline else "25",
         ]),
-        "timeout": (
-            INTERRUPT_TIMEOUT_SECONDS if event == "Interrupt" else HOOK_TIMEOUT_SECONDS
-        ),
+        "timeout": SHORT_HOOK_TIMEOUT_SECONDS if short_deadline else HOOK_TIMEOUT_SECONDS,
         # Codex (verified on 0.159) reports an async hook "completed" ~20ms after
         # spawning it and the child is gone before it can finish, so an async
         # publisher never writes. Run synchronously; the writer takes ~0.2s,

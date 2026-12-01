@@ -1331,6 +1331,23 @@ def test_real_agy_snapshot_never_shrinks_replay_is_idempotent_and_growth_replace
     assert len(stored.events) == 4
 
 
+def test_migrated_agy_estimate_replaces_a_copy_with_different_step_indexes(tmp_path: Path) -> None:
+    path = tmp_path / "usage.db"
+    old = _agy_snapshot(None, calls=2, mtime=100, source_hash="sha256:old-location")
+    moved = _agy_snapshot(None, calls=3, mtime=200, source_hash="sha256:new-location")
+    for session in (old, moved):
+        session.metadata["estimated"] = True
+    for index, event in enumerate(moved.events, start=5):
+        event.event_id = f"{moved.id}:step:{index}"
+
+    assert write_usage_sessions("antigravity", [old], path) == 1
+    assert write_usage_sessions("antigravity", [moved], path) == 1
+    assert write_usage_sessions("antigravity", [old], path) == 0
+    stored = _stored_agy(path)
+    assert stored.usage == moved.usage
+    assert [event.event_id for event in stored.events] == [event.event_id for event in moved.events]
+
+
 def test_agy_conversation_db_snapshot_replaces_transcript_json_but_not_the_reverse(
     tmp_path: Path,
 ) -> None:

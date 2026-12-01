@@ -2,12 +2,13 @@
 
 ## Read path
 
-The dashboard reads only the shared SQLite database at `~/.local/share/ai-usage/usage.db`, overridden by `AI_USAGE_DB_PATH`. Hooks and backfills parse local telemetry and write normalized snapshots; requests never scan provider transcript directories.
+The dashboard reads only the shared SQLite database at `~/.local/share/ai-usage/usage.db`, overridden by `AI_USAGE_DB_PATH`. Hooks, backfills, and the T3 Code Antigravity importer write normalized snapshots. Requests never scan provider history.
 
 ```text
 Codex rollout JSONL + metadata → codex_usage_writer.py ──┐
-Claude session JSONL           → claude_usage_writer.py ├→ usage.db
-AGY conversation DBs + logs    → agy_usage_writer.py ────┘
+Claude session JSONL           → claude_usage_writer.py ─┤
+AGY conversation DBs + logs    → agy_usage_writer.py ────┼→ usage.db
+T3 Code AGY conversation DBs   → t3_agy_usage.py ────────┘
                                                             ↓
                                                   usage_store.py
                                                             ↓
@@ -26,7 +27,7 @@ Provider keys are `codex`, `claude-code`, and `antigravity`. Codex and Claude da
 
 ### Codex
 
-`scripts/codex_usage_writer.py` imports the Codex parser to read the transcript named by a hook payload and matching thread metadata. For `SubagentStop`, it uses the agent's ID and transcript rather than the parent's session ID. The installer configures synchronous `Stop`, `SubagentStop`, and `Interrupt` hooks with `--deadline-seconds`: 25 seconds for stop events and 2.5 seconds for interrupts.
+`scripts/codex_usage_writer.py` imports the Codex parser to read the transcript named by a hook payload and matching thread metadata. `SubagentStop` uses the agent's ID and transcript. The installer configures synchronous hooks with a 25-second deadline for `Stop` and `SubagentStop`, and a 2.5-second deadline for `Interrupt` and `SessionEnd`. `SessionEnd` gives Codex another chance to publish usage when a root session closes gracefully after a failed turn.
 
 Approve the exact definitions through `/hooks` in Codex after every installation. Start a fresh session or reopen Desktop to use them. A deadline expiry can leave capture incomplete; a later stop can capture the updated transcript. Hook failures are nonfatal and diagnostics go to stderr.
 
@@ -52,7 +53,7 @@ Backfill can be repeated. Both Codex and Claude counts come from recorded usage;
 
 ### Antigravity (AGY)
 
-`scripts/agy_usage_writer.py` reads sessions under `~/.gemini/antigravity-cli`. It takes titles and workspace metadata from `conversation_summaries.db`. Token counts come from the best source available for each session, in priority order:
+`scripts/agy_usage_writer.py` reads the `antigravity-cli`, `antigravity`, `antigravity-ide`, and `antigravity-acp` data directories under the Gemini home. It takes titles from `conversation_summaries.db`. For each native conversation ID it chooses the highest-ranked source available across those directories, using call count and token total to choose between copies of the same source type.
 
 1. **Conversation database.** Real per-call usage that agy records in `conversations/<conversationId>.db` (table `gen_metadata`, protobuf). Google does not document this schema; the field layout was reverse engineered and verified locally, and it may change between agy releases. Each call gives uncached input, cache-read tokens, output tokens (with the thinking subset), and the model that ran. Snapshots carry `estimated: false`, `token_source: "reported"`, and `token_origin: "agy-conversation-db"`. If more than 5% of a conversation database's non-empty rows fail to decode (a sign the undocumented schema changed), the database is treated as unrecognised and the session falls to the next tier instead of storing partial numbers as recorded. agy's databases are opened read-only and never modified; reading through a live write-ahead log may update agy's own shared-memory index, which holds no durable data.
 2. **Transcript JSON.** Plain JSON keys `input_tokens` (uncached input only; cached reads are the separate `cache_read_tokens`), `cache_read_tokens`, and `output_tokens` on each `PLANNER_RESPONSE` line of `brain/<id>/.system_generated/logs/transcript.jsonl`. Each line holds that call's own counts, not running totals. They exist only for sessions started on or after 2026-10-03 and are used only when every such line has them (all or nothing). Reasoning tokens are unknown and stored as 0. Snapshots carry `estimated: false`, `token_source: "reported"`, and `token_origin: "agy-transcript-json"`.
@@ -62,7 +63,7 @@ No cache-write field has been observed in agy's recorded usage, so AGY cache wri
 
 **Calls and models.** With a conversation database, the call count is the number of real model calls: one per `gen_metadata` row with non-zero usage. Events carry the per-call model id as recorded (for example `gemini-3.8-flash`), and a session that used several models is labelled `mixed`. Routing variants such as `gemini-3.7-flash-tiered` are priced through explicit aliases in `src/litellm_pricing.py`. The aliases assume a variant has the same per-token rates as its base model. That is an inference: Google does not publish them, and a "tiered" variant may in reality be priced differently. Unknown ids stay unpriced. For the other two tiers the model comes from AGY's `settings.json`, with a fallback when absent. That is the model setting at capture time, not a per-response model report. The estimator still counts every model-source transcript line as a call, so its call counts run high.
 
-**Store guard.** For AGY the store ranks snapshots by `token_origin`: `agy-conversation-db` above `agy-transcript-json` above none. A lower-ranked snapshot never replaces a higher-ranked one, and a snapshot with fewer calls, or the same number of calls with fewer total tokens, never replaces a real one of the same rank, because agy may prune old conversation databases. Replays are idempotent.
+**Store guard.** `agy-conversation-db` ranks above `agy-transcript-json`, which ranks above estimates. At the same rank, the store keeps the fuller recorded snapshot or the fuller estimate when different transcript paths represent the same ID. It compares call count first and token total second. Replays preserve the same totals.
 
 **Recovery.** Because the guard never lets a recorded snapshot be replaced by a smaller one, a decoder bug or an agy rewrite that leaves a session overcounted cannot be fixed by re-running the backfill alone. Either restore the store from a `scripts/backup_usage_db.py` backup, or delete that session's rows and re-run `--backfill`. For the second option, take a backup first and close agy, the dashboard, and any running writer. The schema has no foreign keys and nothing cascades, so delete the `token_events` rows and the `sessions` row explicitly. AGY session ids are the raw conversation id. Using the `sqlite3` shell on `~/.local/share/ai-usage/usage.db` (or `AI_USAGE_DB_PATH`):
 
@@ -73,9 +74,11 @@ DELETE FROM sessions WHERE provider = 'antigravity' AND session_id = '<conversat
 COMMIT;
 ```
 
-Then run `python scripts/agy_usage_writer.py --backfill`, which re-imports the session from whatever sources still exist locally. If agy has already pruned its conversation database, the session is re-imported from the next available tier.
+Then run `python scripts/agy_usage_writer.py --backfill` for standalone AGY or `python -m src.t3_agy_usage` for T3 Code. Standalone AGY can fall back to its next available tier after pruning. T3 Code import requires the retained conversation database.
 
 The installer replaces the external `agy-token-tracker` entry in `~/.gemini/config/hooks.json` with `PostInvocation` and `Stop` commands pointing to a frozen, content-addressed local release of the writer. After code changes, re-run `scripts/install_agy_usage_hooks.py` to deploy a new release.
+
+T3 Code keeps its Antigravity ACP conversations in separate per-account profiles. On startup and every 30 seconds, a background publisher reads recorded calls from those profiles. It watches both each conversation database and its SQLite write-ahead log for changes. It uses the same native conversation IDs and recorded-call provenance as the standalone writer, so imports can be repeated without duplicating tokens. Usage already stored in the dashboard survives pruning by the provider.
 
 ```bash
 python scripts/agy_usage_writer.py --backfill

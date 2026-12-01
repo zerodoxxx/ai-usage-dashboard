@@ -33,9 +33,12 @@ def _session(session_id: str = "thread-1") -> UsageSession:
     )
 
 
-def test_stop_uses_main_session_transcript_and_writes_compact_usage(
+@pytest.mark.parametrize("event, model", [("Stop", "gpt-5-codex"), ("SessionEnd", None)])
+def test_root_hook_uses_main_session_transcript_and_writes_compact_usage(
     tmp_path: Path,
     monkeypatch,
+    event: str,
+    model: str | None,
 ) -> None:
     calls: list[dict[str, object]] = []
 
@@ -47,10 +50,10 @@ def test_stop_uses_main_session_transcript_and_writes_compact_usage(
     db_path = tmp_path / "usage.db"
     result = writer.process_hook_payload(
         {
-            "hook_event_name": "Stop",
+            "hook_event_name": event,
             "session_id": "main-thread",
             "transcript_path": "/private/codex/rollout-main.jsonl",
-            "model": "gpt-5-codex",
+            **({"model": model} if model is not None else {}),
         },
         db_path=db_path,
         codex_dir=tmp_path / "codex",
@@ -60,7 +63,7 @@ def test_stop_uses_main_session_transcript_and_writes_compact_usage(
     assert calls == [{
         "transcript_path": "/private/codex/rollout-main.jsonl",
         "session_id": "main-thread",
-        "model": "gpt-5-codex",
+        "model": model,
         "codex_dir": tmp_path / "codex",
     }]
     loaded = read_usage_sessions("codex", db_path)

@@ -15,6 +15,7 @@ import pytest
 
 from scripts import agy_usage_writer as writer
 from src.agy_conversation_usage import UNPAIRED_STEP_BASE, read_conversation_calls
+from src.agy_usage import model_provider
 from src.parsers.contracts import TokenUsage, UsageSession
 from src.pricing import calculate_cost_strict
 from src.usage_store import ensure_schema, read_usage_sessions, write_usage_sessions
@@ -231,6 +232,114 @@ def test_backfill_recursive_and_cli_mode_with_piped_stdin(history, tmp_path):
     assert len(read_usage_sessions("antigravity", db_path=db)) == 1
 
 
+@pytest.mark.parametrize("root_name", [
+    "antigravity-cli", "antigravity", "antigravity-ide", "antigravity-acp",
+])
+def test_default_backfill_reads_known_gemini_roots(tmp_path, root_name):
+    gemini_home = tmp_path / "gemini"
+    root = gemini_home / root_name
+    write_conversation(root, "root-session", [
+        {"uncached": 15, "output": 5, "model": "gemini-3.8-flash"},
+    ])
+    db = tmp_path / "usage.db"
+
+    assert writer.backfill_agy_usage(db_path=db, gemini_home=gemini_home) == (1, 1)
+    assert _stored(db).id == "root-session"
+    assert _stored(db).usage.total_tokens == 20
+
+
+def test_default_backfill_reads_transcript_from_moved_gemini_root(tmp_path):
+    gemini_home = tmp_path / "gemini"
+    root = gemini_home / "antigravity-ide"
+    path = _write_transcript(root, "transcript-session", _keyed_steps([(10, 2, 4)]))
+    db = tmp_path / "usage.db"
+
+    assert writer.backfill_agy_usage(db_path=db, gemini_home=gemini_home) == (1, 1)
+    stored = _stored(db)
+    assert stored.id == "transcript-session"
+    assert stored.metadata["token_origin"] == "agy-transcript-json"
+    assert stored.usage.total_tokens == 16
+    assert path.is_file()
+
+
+def test_backfill_compares_nested_transcripts_across_roots(tmp_path):
+    gemini_home = tmp_path / "gemini"
+    old = gemini_home / "antigravity-ide"
+    new = gemini_home / "antigravity"
+    _write_transcript(old, "moved-session", _plain_steps())
+    nested = new / "brain" / "moved-session" / "nested" / "transcript.jsonl"
+    nested.parent.mkdir(parents=True)
+    nested.write_text("\n".join(map(json.dumps, _keyed_steps([(10, 3, 5)]))) + "\n")
+    db = tmp_path / "usage.db"
+
+    assert writer.backfill_agy_usage(db_path=db, gemini_home=gemini_home) == (1, 1)
+    stored = _stored(db)
+    assert stored.metadata["token_origin"] == "agy-transcript-json"
+    assert stored.usage.total_tokens == 18
+
+
+def test_hook_transcript_path_selects_matching_moved_gemini_root(tmp_path):
+    gemini_home = tmp_path / "gemini"
+    root = gemini_home / "antigravity"
+    conversation_id = "hook-session"
+    write_conversation(root, conversation_id, [
+        {"uncached": 20, "output": 8, "model": "gemini-3.8-flash"},
+    ])
+    transcript = _write_transcript(root, conversation_id, _plain_steps())
+    db = tmp_path / "usage.db"
+
+    assert writer.process_hook_payload(
+        {"conversationId": conversation_id, "transcriptPath": str(transcript)},
+        db_path=db,
+        gemini_home=gemini_home,
+    ) == 28
+    stored = _stored(db)
+    assert stored.metadata["token_origin"] == "agy-conversation-db"
+    assert stored.usage.total_tokens == 28
+
+
+def test_explicit_agy_dir_keeps_backfill_isolated(tmp_path):
+    gemini_home = tmp_path / "gemini"
+    explicit = tmp_path / "explicit-agy"
+    write_conversation(gemini_home / "antigravity-cli", "shared-id", [
+        {"uncached": 100, "output": 10, "model": "gemini-3.8-flash"},
+    ])
+    write_conversation(explicit, "shared-id", [
+        {"uncached": 20, "output": 2, "model": "gemini-3.8-flash"},
+    ])
+    db = tmp_path / "usage.db"
+
+    assert writer.backfill_agy_usage(db_path=db, agy_dir=explicit, gemini_home=gemini_home) == (1, 1)
+    assert _stored(db).usage.total_tokens == 22
+
+
+def test_duplicate_session_prefers_recorded_tier_then_completeness(tmp_path):
+    gemini_home = tmp_path / "gemini"
+    older_root = gemini_home / "antigravity-cli"
+    newer_root = gemini_home / "antigravity"
+    _write_transcript(older_root, "duplicate-session", _plain_steps())
+    write_conversation(newer_root, "duplicate-session", [
+        {"uncached": 10, "output": 2, "model": "gemini-3.8-flash"},
+        {"uncached": 15, "output": 3, "model": "gemini-3.8-flash"},
+    ])
+    db = tmp_path / "tier.db"
+
+    assert writer.backfill_agy_usage(db_path=db, gemini_home=gemini_home) == (1, 2)
+    stored = _stored(db)
+    assert stored.metadata["token_origin"] == "agy-conversation-db"
+    assert stored.call_count == 2 and stored.usage.total_tokens == 30
+
+    more_complete_root = gemini_home / "antigravity-ide"
+    write_conversation(more_complete_root, "duplicate-session", [
+        {"uncached": 2, "output": 2, "model": "gemini-3.8-flash"},
+        {"uncached": 4, "output": 4, "model": "gemini-3.8-flash"},
+        {"uncached": 8, "output": 8, "model": "gemini-3.8-flash"},
+    ])
+    assert writer.backfill_agy_usage(db_path=db, gemini_home=gemini_home) == (1, 3)
+    stored = _stored(db)
+    assert stored.call_count == 3 and stored.usage.total_tokens == 28
+
+
 @pytest.mark.parametrize("payload", ["", "bad json", "[]", '{"tool_input": []}'])
 def test_cli_hook_errors_never_fail_agy(payload, tmp_path):
     db = tmp_path / "capture.db"
@@ -427,7 +536,7 @@ def test_tier1_session_with_no_priced_call_has_no_cost(agy):
 def test_model_provider_follows_the_aggregator_rules(model, provider):
     from src.parsers import aggregator
 
-    assert writer._model_provider(model) == provider == aggregator._model_provider(model, "antigravity")
+    assert model_provider(model) == provider == aggregator._model_provider(model, "antigravity")
 
 
 def test_tier1_call_without_a_model_takes_the_most_common_id(agy):
