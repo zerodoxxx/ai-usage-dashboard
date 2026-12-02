@@ -12,6 +12,7 @@
   // Active in-flight abort controller for user-initiated fetches
   let currentAbortController = null;
   let isFetching = false;
+  let lastUsageResponse = null;
 
   /**
    * Fetch reference pricing table from /api/pricing.
@@ -135,8 +136,13 @@
         const errorText = await res.text();
         throw new Error(`API error ${res.status}: ${errorText}`);
       }
-      const data = await res.json();
-      return { status: 'ok', data };
+      // The usage endpoint has no validator. Keep one body for an exact
+      // comparison so a repeated response can reuse the parsed data.
+      const body = await res.text();
+      if (body !== lastUsageResponse?.body) {
+        lastUsageResponse = { body, data: JSON.parse(body) };
+      }
+      return { status: 'ok', data: lastUsageResponse.data };
     } catch (err) {
       if (err && err.name === 'AbortError') {
         return { status: 'aborted' };

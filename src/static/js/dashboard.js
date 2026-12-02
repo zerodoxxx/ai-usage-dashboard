@@ -33,6 +33,7 @@
   const EMPTY_VALUE = '–';
   const NO_USAGE = 'No usage in this period';
   let hasRenderedOnce = false;
+  let lastUsageRender = null;
 
   // Global Dashboard State
   const state = {
@@ -213,6 +214,30 @@
     return true;
   }
 
+  function usageCalendarKey(timezone) {
+    const now = new Date();
+    try {
+      // The heatmap uses today's date and the hourly chart shows the zone abbreviation.
+      const day = new Intl.DateTimeFormat('en-CA', {
+        timeZone: timezone || undefined,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        timeZoneName: 'short',
+      }).format(now);
+      return `${now.getFullYear()}|${day}`;
+    } catch {
+      return `${now.toDateString()}|${now.getTimezoneOffset()}`;
+    }
+  }
+
+  function markUsageSynced(timezone) {
+    const synced = window.DashboardUtils.formatDateTime(new Date().toISOString(), timezone);
+    const timeStr = synced.includes(' ') ? synced.slice(11, 16) : synced;
+    setSyncState('ok', timeStr);
+    pulseLiveDot();
+  }
+
   /**
    * Fetch usage data from /api/usage?tool=...&time_range=...[&start=...&end=...]
    * @param {boolean} [isUserInitiated=false]
@@ -261,7 +286,8 @@
       }
 
       const data = result.data;
-      if (!applyUsagePricing(data, generation)) {
+      const hasUsagePricing = applyUsagePricing(data, generation);
+      if (!hasUsagePricing) {
         // Older servers still expose /api/pricing as a separate endpoint.
         await fetchPricing(generation);
       }
@@ -274,11 +300,20 @@
         tool: request.tool,
         timeRange: request.timeRange,
       };
+      updateStoreHealth(data.store);
+      // Keep badges and calendar labels current even when the data is unchanged.
+      const calendarKey = usageCalendarKey(data.timezone);
+      if (!isUserInitiated && hasUsagePricing && lastUsageRender?.data === data
+        && lastUsageRender.queryKey === ctx.queryKey && lastUsageRender.calendarKey === calendarKey) {
+        markUsageSynced(data.timezone || '');
+        return;
+      }
+
+      lastUsageRender = null;
       state.currentUsageData = data;
       state.allSessions = Array.isArray(data.sessions) ? data.sessions : [];
 
       // Update UI components
-      updateStoreHealth(data.store);
       updateMeter(data.summary || {}, data.analytics || {}, request, ctx);
       const rangeLabel = describeRangeLabel(request.timeRange, request.start, request.end);
       const timezoneSuffix = data.timezone ? ` (${data.timezone})` : '';
@@ -350,15 +385,9 @@
         }
       }
 
-      // Update last synced badge in the same timezone used by the API.
-      const synced = window.DashboardUtils.formatDateTime(
-        new Date().toISOString(),
-        data.timezone || '',
-      );
-      const timeStr = synced.includes(' ') ? synced.slice(11, 16) : synced;
-      setSyncState('ok', timeStr);
-      pulseLiveDot();
+      markUsageSynced(data.timezone || '');
       hasRenderedOnce = true;
+      lastUsageRender = { data, queryKey: ctx.queryKey, calendarKey };
     } catch (err) {
       if (!isCurrentUsageRequest(generation)) return;
       console.warn('Failed to fetch usage metrics:', err);
