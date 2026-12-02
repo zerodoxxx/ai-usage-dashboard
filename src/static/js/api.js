@@ -171,10 +171,54 @@
     }
   }
 
+  /**
+   * Fetch one page of sessions from /api/usage/sessions. The server filters by
+   * the dashboard query and searches (`q`) across every matching session.
+   *
+   * @param {{tool?: string, timeRange?: string, start?: string, end?: string,
+   *   q?: string, offset?: number, limit?: number}} params
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<{sessions: Array, total: number, offset: number, limit: number, timezone?: string}>}
+   *   Rejects on HTTP errors and on abort (AbortError passes through).
+   */
+  async function requestSessions(
+    { tool = 'all', timeRange = '30d', start = '', end = '', q = '', offset = 0, limit = 100 } = {},
+    { signal } = {},
+  ) {
+    const query = new URLSearchParams({
+      tool,
+      time_range: timeRange,
+      offset: String(offset),
+      limit: String(limit),
+    });
+    if (timeRange === 'custom') {
+      if (start) query.set('start', start);
+      if (end) query.set('end', end);
+    }
+    const text = String(q || '').trim();
+    if (text) query.set('q', text);
+    const init = { cache: 'no-store' };
+    if (signal) init.signal = signal;
+    const res = await fetch(`/api/usage/sessions?${query.toString()}`, init);
+    if (!res.ok) {
+      const errorText = await res.text();
+      throw new Error(`API error ${res.status}: ${errorText}`);
+    }
+    const page = await res.json();
+    return {
+      ...page,
+      sessions: Array.isArray(page && page.sessions) ? page.sessions : [],
+      total: Number(page && page.total) || 0,
+      offset: Number(page && page.offset) || 0,
+      limit: Number(page && page.limit) || limit,
+    };
+  }
+
   window.DashboardApi = {
     fetchPricing,
     updatePricingStatus,
     getModelRates,
     requestUsage,
+    requestSessions,
   };
 })();

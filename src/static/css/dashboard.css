@@ -1334,6 +1334,43 @@ input[type="date"].control {
   background: var(--danger);
 }
 
+.control:disabled {
+  color: var(--ink-3);
+  cursor: default;
+  opacity: 0.6;
+}
+
+.control:disabled:hover {
+  background-color: var(--surface-2);
+}
+
+.sessions-note {
+  margin: 12px 0 0;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  color: var(--ink-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pager[hidden] {
+  display: none;
+}
+
+.pager__buttons {
+  display: flex;
+  gap: 8px;
+}
+
 .search {
   position: relative;
   width: 320px;
