@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import logging
 from collections import OrderedDict, defaultdict
+from copy import deepcopy
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -28,9 +30,10 @@ from .store_source import (
 _CANONICAL_MODELS: dict[str, str] = {k.lower(): k for k in MODEL_PRICING}
 _TIME_RANGES = {"all", "month", "30d", "7d", "24h", "custom"}
 _WEEKDAY_LABELS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-_SESSION_CACHE: OrderedDict[tuple[Any, ...], list[dict[str, Any]]] = OrderedDict()
+_SESSION_CACHE: OrderedDict[tuple[Any, ...], _PricedSessions] = OrderedDict()
 _SESSION_CACHE_LOCK = RLock()
 _SESSION_CACHE_LIMIT = 4
+_FIXED_RANGE_CACHE_LIMIT = 2
 
 
 class _SessionEntry(NamedTuple):
@@ -1141,6 +1144,53 @@ def _tps_percentile(values: list[float], fraction: float) -> float:
     return values[lower] + (values[upper] - values[lower]) * (position - lower)
 
 
+@dataclass
+class _UsageTimeBounds:
+    """Track the timestamps closest to changing plausibility."""
+
+    first_accepted: datetime | None = None
+    last_accepted: datetime | None = None
+    last_expired: datetime | None = None
+    first_future: datetime | None = None
+
+    def record(self, when: datetime, current: datetime, accepted: bool) -> None:
+        if accepted:
+            if self.first_accepted is None or when < self.first_accepted:
+                self.first_accepted = when
+            if self.last_accepted is None or when > self.last_accepted:
+                self.last_accepted = when
+        elif when.year >= _MIN_PLAUSIBLE_USAGE_YEAR:
+            if when > current:
+                if self.first_future is None or when < self.first_future:
+                    self.first_future = when
+            elif self.last_expired is None or when > self.last_expired:
+                self.last_expired = when
+
+    def is_current(self, current: datetime) -> bool:
+        return (
+            (self.first_accepted is None or _is_plausible_usage_time(self.first_accepted, current))
+            and (self.last_accepted is None or _is_plausible_usage_time(self.last_accepted, current))
+            and (self.last_expired is None or (current - self.last_expired).days > _MAX_USAGE_AGE_DAYS)
+            and (self.first_future is None or self.first_future > current + timedelta(days=1))
+        )
+
+
+class _UsageHistory(NamedTuple):
+    data: dict[str, Any]
+    days: dict[str, dict[str, Any]]
+    model_days: dict[str, dict[str, dict[str, Any]]]
+
+
+@dataclass
+class _PricedSessions:
+    sessions: list[dict[str, Any]]
+    all_time: tuple[str, _UsageHistory, _UsageTimeBounds] | None = None
+    fixed_ranges: OrderedDict[tuple[str, datetime, datetime], tuple[dict[str, Any], dict[str, Any]]] = field(
+        default_factory=OrderedDict,
+    )
+    history_lock: RLock = field(default_factory=RLock)
+
+
 def _build_usage_data(
     sessions: list[dict[str, Any]],
     tool: str,
@@ -1148,7 +1198,29 @@ def _build_usage_data(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
 ) -> dict[str, Any]:
-    """Rebuild dashboard aggregates from a session subset."""
+    """Build dashboard aggregates and align them to the selected date window."""
+    local_tz = (
+        window_end.tzinfo
+        if window_end is not None and window_end.tzinfo is not None
+        else window_start.tzinfo
+        if window_start is not None and window_start.tzinfo is not None
+        else local_timezone()
+    )
+    reference_now = window_end if window_end is not None else datetime.now(local_tz)
+    if reference_now.tzinfo is None:
+        reference_now = reference_now.replace(tzinfo=local_tz)
+    history = _aggregate_usage_history(sessions, tool, reference_now)
+    return _render_usage_history(history, window_start, window_end, local_tz)
+
+
+def _aggregate_usage_history(
+    sessions: list[dict[str, Any]],
+    tool: str,
+    reference_now: datetime,
+    time_bounds: _UsageTimeBounds | None = None,
+) -> _UsageHistory:
+    """Accumulate session, model, and sparse calendar data from usage events."""
+    local_tz = reference_now.tzinfo
     sessions_combined = [s for s in sessions if isinstance(s, dict)]
     sessions_combined.sort(
         key=lambda s: str(
@@ -1253,13 +1325,6 @@ def _build_usage_data(
                 model["ttft_kinds"].add(kind)
 
     models_list: list[dict[str, Any]] = []
-    local_tz = (
-        window_end.tzinfo
-        if window_end is not None and window_end.tzinfo is not None
-        else window_start.tzinfo
-        if window_start is not None and window_start.tzinfo is not None
-        else local_timezone()
-    )
     for model_key, model in models_map.items():
         rates = sorted(model_tps_samples[model_key])
         if rates:
@@ -1343,9 +1408,12 @@ def _build_usage_data(
         for hour in range(24)
     }
     weekday_session_ids: dict[tuple[int, int], set[str]] = defaultdict(set)
-    reference_now = window_end if window_end is not None else datetime.now(local_tz)
-    if reference_now.tzinfo is None:
-        reference_now = reference_now.replace(tzinfo=local_tz)
+
+    def is_plausible(when: datetime) -> bool:
+        accepted = _is_plausible_usage_time(when, reference_now)
+        if time_bounds is not None:
+            time_bounds.record(when, reference_now, accepted)
+        return accepted
 
     def record_point(
         when: datetime,
@@ -1360,7 +1428,7 @@ def _build_usage_data(
         cost: Mapping[str, float],
         model_key: str,
     ) -> None:
-        if not _is_plausible_usage_time(when, reference_now):
+        if not is_plausible(when):
             return
         date_key = when.date().isoformat()
         day = timeline_map[date_key]
@@ -1480,7 +1548,7 @@ def _build_usage_data(
             dated = datetime(parsed_day.year, parsed_day.month, parsed_day.day, tzinfo=local_tz)
         except ValueError:
             continue
-        if not _is_plausible_usage_time(dated, reference_now):
+        if not is_plausible(dated):
             continue
         day = timeline_map[date_key]
         day["date"] = date_key
@@ -1505,15 +1573,6 @@ def _build_usage_data(
         day["date"] = date_key
         day["session_count"] = len(timeline_session_ids.get(date_key, set()))
         _round_cost_fields(day)
-
-    span = _timeline_span(timeline_map, window_start, window_end, local_tz)
-    timeline_list: list[dict[str, Any]] = []
-    if span is not None:
-        start_day, end_day = span
-        for day in _iter_dates(start_day, end_day):
-            date_key = day.isoformat()
-            row = timeline_map.get(date_key)
-            timeline_list.append(_round_cost_fields(row) if row is not None else _blank_day_row(date_key))
 
     hourly_timeline = []
     for hour in range(24):
@@ -1577,18 +1636,57 @@ def _build_usage_data(
     if unattributed:
         _LOGGER.warning("Timeline usage has no corresponding model row: %s", sorted(unattributed))
 
-    return {
+    data = {
         "tool": tool,
         "timezone": timezone_name(local_tz),
         "summary": summary,
         "models": models_list,
-        "timeline": timeline_list,
-        "timeline_by_model": _aligned_model_days(timeline_list, model_days, model_keys),
+        "timeline": [],
+        "timeline_by_model": {},
         "hourly_timeline": hourly_timeline,
         "weekday_hour": weekday_hour,
         "sessions": [_strip_usage_events(session) for session in sessions_combined],
         "unpriced_models": unpriced_models,
     }
+    return _UsageHistory(data, timeline_map, model_days)
+
+
+def _render_usage_history(
+    history: _UsageHistory,
+    window_start: datetime | None,
+    window_end: datetime | None,
+    local_tz,
+) -> dict[str, Any]:
+    """Fill calendar gaps and align models through the current window end."""
+    result = history.data.copy()
+    timeline = []
+    span = _timeline_span(history.days, window_start, window_end, local_tz)
+    if span is not None:
+        for day in _iter_dates(*span):
+            date_key = day.isoformat()
+            row = history.days.get(date_key)
+            timeline.append(_round_cost_fields(row.copy()) if row is not None else _blank_day_row(date_key))
+
+    result["timeline"] = timeline
+    result["timeline_by_model"] = _aligned_model_days(
+        timeline, history.model_days, [model["key"] for model in result["models"]],
+    )
+    return result
+
+
+def _get_all_time_history(
+    snapshot: _PricedSessions,
+    tool: str,
+    current: datetime,
+) -> _UsageHistory:
+    with snapshot.history_lock:
+        cached = snapshot.all_time
+        if cached is not None and cached[0] == tool and cached[2].is_current(current):
+            return cached[1]
+        time_bounds = _UsageTimeBounds()
+        history = _aggregate_usage_history(snapshot.sessions, tool, current, time_bounds)
+        snapshot.all_time = (tool, history, time_bounds)
+        return history
 
 
 def _previous_time_bounds(
@@ -2037,16 +2135,41 @@ def _build_heatmap_daily(
     return list(rows.values())
 
 
+def _get_fixed_range_usage(
+    snapshot: _PricedSessions,
+    tool: str,
+    cutoff: datetime,
+    current: datetime,
+    start: str,
+    end: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    key = (tool, cutoff, current)
+    with snapshot.history_lock:
+        cached = snapshot.fixed_ranges.get(key)
+        if cached is None:
+            selected = _filter_sessions_between(snapshot.sessions, cutoff, current)
+            data = _build_usage_data(selected, tool, window_start=cutoff, window_end=current)
+            analytics = _build_analytics(data, "custom", snapshot.sessions, start=start, end=end)
+            cached = snapshot.fixed_ranges[key] = (data, analytics)
+            if len(snapshot.fixed_ranges) > _FIXED_RANGE_CACHE_LIMIT:
+                snapshot.fixed_ranges.popitem(last=False)
+        snapshot.fixed_ranges.move_to_end(key)
+        return cached[0].copy(), cached[1]
+
+
 def _filter_usage_data(
     data: dict[str, Any],
     time_range: str,
     now: datetime | None = None,
     start: str | None = None,
     end: str | None = None,
+    *,
+    snapshot: _PricedSessions | None = None,
 ) -> dict[str, Any]:
     """Apply a time range and rebuild all derived metrics."""
     normalized = _normalize_time_range(time_range)
-    source_sessions = [s for s in list(data.get("sessions") or []) if isinstance(s, dict)]
+    source_sessions = [s for s in (data.get("sessions") or []) if isinstance(s, dict)]
+    tool = str(data.get("tool") or "all")
 
     # The activity heatmap always describes the current local calendar date
     # and the 29 dates before it, regardless of the selected dashboard range.
@@ -2061,27 +2184,25 @@ def _filter_usage_data(
         heatmap_now = now.astimezone(heatmap_tz)
     heatmap_end_day = heatmap_now.date()
     heatmap_start_day = heatmap_end_day - timedelta(days=29)
-    heatmap_start = datetime(
-        heatmap_start_day.year,
-        heatmap_start_day.month,
-        heatmap_start_day.day,
-        tzinfo=heatmap_tz,
-    )
-
     cutoff, current = _time_range_cutoff(normalized, now, start, end)
+    analytics = None
+    uses_cache = False
     if normalized == "all":
-        result = _build_usage_data(
-            source_sessions,
-            str(data.get("tool") or "all"),
-            window_start=None,
-            window_end=current,
-        )
+        if snapshot is None:
+            result = _build_usage_data(source_sessions, tool, window_end=current)
+        else:
+            history = _get_all_time_history(snapshot, tool, current)
+            result = _render_usage_history(history, None, current, heatmap_tz)
+            uses_cache = True
+    elif snapshot is not None and normalized == "custom" and start and end and cutoff is not None:
+        result, analytics = _get_fixed_range_usage(snapshot, tool, cutoff, current, start, end)
+        uses_cache = True
     else:
         range_now = current if normalized == "custom" and not end else now
         filtered_sessions = _filter_sessions(source_sessions, normalized, range_now, start, end)
         result = _build_usage_data(
             filtered_sessions,
-            str(data.get("tool") or "all"),
+            tool,
             window_start=cutoff,
             window_end=current,
         )
@@ -2111,7 +2232,7 @@ def _filter_usage_data(
             heatmap_now,
             model_days=heatmap_model_days,
             model_index=heatmap_model_index,
-            tool=str(data.get("tool") or "all"),
+            tool=tool,
         )
         keys = list(dict.fromkeys([model["key"] for model in result["models"]] + list(heatmap_model_days)))
         result["heatmap_by_model"] = _aligned_model_days(result["heatmap_daily"], heatmap_model_days, keys)
@@ -2123,10 +2244,11 @@ def _filter_usage_data(
     }
     result["time_range"] = normalized
     analytics_now = current if normalized == "custom" and not end else now
-    result["analytics"] = _build_analytics(
+    result["analytics"] = analytics if analytics is not None else _build_analytics(
         result, normalized, source_sessions, analytics_now, start, end
     )
-    return result
+    # Library callers can mutate the returned payload without touching cached aggregates.
+    return deepcopy(result) if uses_cache else result
 
 
 def _canonical_model_name(name: Any) -> str:
@@ -2550,26 +2672,34 @@ def _source_roots(
     return roots
 
 
+def _store_file_stats(path: Path) -> tuple[Any, ...]:
+    stats = []
+    for candidate in (path, Path(str(path) + "-wal")):
+        try:
+            stat = candidate.stat()
+            stats.append((stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size))
+        except FileNotFoundError:
+            stats.append(None)
+    return tuple(stats)
+
+
 def _store_signature(sources) -> tuple[Any, ...] | None:
     """Resolve store paths at request time, including writes still in the WAL."""
     from src.usage_store import resolve_db_path
 
     signatures = []
+    stats_by_path: dict[Path, tuple[Any, ...]] = {}
     for source in sources:
         # Arbitrary registered adapters can change without a database write.
         if type(source) is not StoreUsageSource:
             return None
         path = resolve_db_path(source.usage_db_path).resolve()
-        stats = []
-        for candidate in (path, Path(str(path) + "-wal")):
-            try:
-                stat = candidate.stat()
-                stats.append((stat.st_mtime_ns, stat.st_size))
-            except FileNotFoundError:
-                stats.append(None)
-            except OSError:
-                return None
-        signatures.append((source, str(path), *stats))
+        try:
+            if path not in stats_by_path:
+                stats_by_path[path] = _store_file_stats(path)
+        except OSError:
+            return None
+        signatures.append((source, str(path), *stats_by_path[path]))
     return tuple(signatures)
 
 
@@ -2610,20 +2740,14 @@ def usage_cache_key(
     # Store health describes the whole database even for a filtered response.
     health_path = Path(health["path"])
     try:
-        health_stats = []
-        for candidate in (health_path, Path(str(health_path) + "-wal")):
-            try:
-                stat = candidate.stat()
-                health_stats.append((stat.st_mtime_ns, stat.st_size))
-            except FileNotFoundError:
-                health_stats.append(None)
+        health_stats = _store_file_stats(health_path)
     except OSError:
         return None
     # Keep cached responses separate across store paths, source registrations,
     # filters and timezones, so stale data still belongs to the requested view.
     source_paths = tuple((source, path) for source, path, *_ in signature)
     view = (normalized_tool, normalized_range, bounds, timezone_name(local_timezone()), health["path"], source_paths)
-    store = (*signature, tuple(health_stats))
+    store = (*signature, health_stats)
     # Even all/custom responses include a moving analytics window or a current
     # heatmap. This also handles local midnight and month rollover.
     minute = int(datetime.now(timezone.utc).timestamp() // 60)
@@ -2778,6 +2902,44 @@ def _read_priced_sessions_incremental(sources) -> list[dict[str, Any]] | None:
     return result
 
 
+def _discard_superseded_snapshots(key: tuple[Any, ...]) -> None:
+    """Evict snapshots of replaced store or pricing revisions across views."""
+    revisions = {path: stats for _, path, *stats in key[0]}
+    sources = {source: path for source, path, *_ in key[0]}
+    for cached in tuple(_SESSION_CACHE):
+        if cached[1:] != key[1:] or any(
+            (path in revisions and revisions[path] != stats)
+            or (source in sources and sources[source] != path)
+            for source, path, *stats in cached[0]
+        ):
+            del _SESSION_CACHE[cached]
+
+
+def _read_cached_priced_sessions(sources, roots) -> tuple[list[dict[str, Any]], _PricedSessions | None]:
+    with _SESSION_CACHE_LOCK:
+        signature = _store_signature(sources)
+        if signature is not None:
+            key = (signature, PRICING_CATALOG, PRICING_CATALOG.version, timezone_name(local_timezone()))
+            snapshot = _SESSION_CACHE.get(key)
+            if snapshot is not None:
+                _SESSION_CACHE.move_to_end(key)
+                return snapshot.sessions, snapshot
+
+            _discard_superseded_snapshots(key)
+            sessions = _read_priced_sessions(sources, roots, incremental=True)
+            # Discovery can update pricing. Cache under the resulting revision
+            # only if the database stayed at the starting revision.
+            if _store_signature(sources) == signature:
+                key = (signature, PRICING_CATALOG, PRICING_CATALOG.version, timezone_name(local_timezone()))
+                _discard_superseded_snapshots(key)
+                snapshot = _SESSION_CACHE[key] = _PricedSessions(sessions)
+                if len(_SESSION_CACHE) > _SESSION_CACHE_LIMIT:
+                    _SESSION_CACHE.popitem(last=False)
+            return sessions, snapshot
+
+    return _read_priced_sessions(sources, roots), None
+
+
 def get_tool_usage(
     tool: str = "all",
     codex_dir: str | Path | None = None,
@@ -2821,32 +2983,17 @@ def get_tool_usage(
         result_tool = normalize_source_key(source.key)
 
     roots = _source_roots(codex_dir, agy_dir, claude_dir, source_dirs, active_registry)
-    health = read_store_health()
-    signature = _store_signature(sources) if health["readable"] else None
-    if signature is None:
-        sessions = _read_priced_sessions(sources, roots)
+    if read_store_health()["readable"]:
+        sessions, snapshot = _read_cached_priced_sessions(sources, roots)
     else:
-        with _SESSION_CACHE_LOCK:
-            key = (signature, PRICING_CATALOG, PRICING_CATALOG.version, timezone_name(local_timezone()))
-            sessions = _SESSION_CACHE.get(key)
-            if sessions is None:
-                sessions = _read_priced_sessions(sources, roots, incremental=True)
-                # Discovery can update pricing. Cache under the resulting
-                # revision, but never cache a read spanning a database write.
-                if _store_signature(sources) == signature:
-                    key = (signature, PRICING_CATALOG, PRICING_CATALOG.version, timezone_name(local_timezone()))
-                    _SESSION_CACHE[key] = sessions
-                    _SESSION_CACHE.move_to_end(key)
-                    while len(_SESSION_CACHE) > _SESSION_CACHE_LIMIT:
-                        _SESSION_CACHE.popitem(last=False)
-            else:
-                _SESSION_CACHE.move_to_end(key)
+        sessions, snapshot = _read_priced_sessions(sources, roots), None
 
     result = _filter_usage_data(
         {"tool": result_tool, "sessions": sessions},
         time_range_normalized,
         start=start,
         end=end,
+        snapshot=snapshot,
     )
     store = read_store_health()
     store["providers"] = {}

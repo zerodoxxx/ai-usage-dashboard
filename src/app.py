@@ -50,11 +50,31 @@ _UsageQuery = tuple[str, str, str | None, str | None]
 _USAGE_RESPONSE_CACHE: OrderedDict[tuple[Any, ...], _UsageResponse] = OrderedDict()
 _USAGE_RESPONSE_CACHE_LOCK = RLock()
 _USAGE_RESPONSE_CACHE_LIMIT = 16
+_USAGE_RESPONSE_CACHE_BYTES = 64 * 1024 * 1024
 _USAGE_RESPONSE_JOBS: dict[tuple[Any, ...], Future[bytes]] = {}
 _USAGE_REFRESH_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="usage-refresh")
 _USAGE_RESPONSE_JSON = TypeAdapter(dict[str, Any])
 _DEFAULT_USAGE_TIME_RANGE = "30d"
 _T3_AGY_SYNC_INTERVAL_SECONDS = 30
+
+
+def _cache_usage_response(entry: _UsageResponse) -> None:
+    view = entry.key.view
+    with _USAGE_RESPONSE_CACHE_LOCK:
+        _USAGE_RESPONSE_CACHE.pop(view, None)
+        if len(entry.body) > _USAGE_RESPONSE_CACHE_BYTES:
+            return
+
+        _USAGE_RESPONSE_CACHE[view] = entry
+        body_bytes = sum(len(item.body) for item in _USAGE_RESPONSE_CACHE.values())
+        while len(_USAGE_RESPONSE_CACHE) > _USAGE_RESPONSE_CACHE_LIMIT or body_bytes > _USAGE_RESPONSE_CACHE_BYTES:
+            # Prefer retaining views that are serving stale data during refresh.
+            oldest = next(iter(_USAGE_RESPONSE_CACHE))
+            victim = next(
+                (key for key in _USAGE_RESPONSE_CACHE if key not in _USAGE_RESPONSE_JOBS),
+                oldest,
+            )
+            body_bytes -= len(_USAGE_RESPONSE_CACHE.pop(victim).body)
 
 
 def _build_usage_response(query: _UsageQuery, key: UsageCacheKey | None) -> bytes:
@@ -70,9 +90,7 @@ def _build_usage_response(query: _UsageQuery, key: UsageCacheKey | None) -> byte
             # Use the discovered pricing revision. Keep the starting store
             # signature and minute so changes during aggregation are retried.
             entry = _UsageResponse(key._replace(pricing=final_key.pricing), payload["pricing"]["__meta__"], body)
-            with _USAGE_RESPONSE_CACHE_LOCK:
-                _USAGE_RESPONSE_CACHE[key.view] = entry
-                _USAGE_RESPONSE_CACHE.move_to_end(key.view)
+            _cache_usage_response(entry)
     return body
 
 
@@ -89,12 +107,6 @@ def _run_usage_response_job(
         finally:
             with _USAGE_RESPONSE_CACHE_LOCK:
                 del _USAGE_RESPONSE_JOBS[key.view]
-                if len(_USAGE_RESPONSE_CACHE) > _USAGE_RESPONSE_CACHE_LIMIT:
-                    # A view being refreshed must keep serving its cached body.
-                    for view in _USAGE_RESPONSE_CACHE:
-                        if view not in _USAGE_RESPONSE_JOBS:
-                            del _USAGE_RESPONSE_CACHE[view]
-                            break
     except BaseException as exc:
         if background:
             logger.exception("Usage cache refresh failed for tool=%s time_range=%s", *query[:2])

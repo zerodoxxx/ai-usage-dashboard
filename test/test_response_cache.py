@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from threading import Barrier, Event
 from unittest.mock import Mock
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -13,7 +15,7 @@ import src.app as app_module
 from src.parsers import aggregator
 from src.pricing import PricingCatalog, PricingRates
 from src.usage_store import write_usage_sessions
-from test_store_read_path import TestClient, _make_session
+from test_store_read_path import TestClient, _get_revalidated_usage, _make_session
 
 
 def _usage(client, query: str = "tool=codex&time_range=all") -> dict:
@@ -164,6 +166,154 @@ def test_cache_is_keyed_by_database_path(monkeypatch, tmp_path) -> None:
         write_usage_sessions("codex", [_make_session("codex", "path-b", "B", "gpt-6-luna",
                                                      input_tokens=3, cached_tokens=0, output_tokens=2)])
         assert [session["id"] for session in _usage(client)["sessions"]] == ["path-b"]
+
+
+@pytest.fixture
+def aggregation_clock(monkeypatch):
+    class Clock(datetime):
+        current = datetime(2026, 7, 15, 23, 59, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz) if tz is not None else cls.current.replace(tzinfo=None)
+
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "Asia/Kolkata")
+    monkeypatch.setattr(aggregator, "datetime", Clock)
+    app_module.active_pricing_payload(refresh=False)
+    monkeypatch.setattr(app_module, "refresh_pricing", lambda: None)
+    return Clock
+
+
+def _session_at(session_id, timestamp):
+    session = _make_session(
+        "codex", session_id, session_id, "gpt-6-luna",
+        input_tokens=1_000, cached_tokens=0, output_tokens=100, reported_cost=0.5,
+    )
+    session.created_at = session.start_time = session.end_time = session.activity_at = timestamp
+    session.events[0].timestamp = timestamp
+    return session
+
+
+def test_all_time_reuses_aggregation_across_minutes(monkeypatch, aggregation_clock):
+    aggregation_clock.current -= timedelta(hours=1)
+    write_usage_sessions("codex", [_session_at("first", aggregation_clock.current - timedelta(days=2))])
+    aggregate = Mock(wraps=aggregator._aggregate_usage_history)
+    monkeypatch.setattr(aggregator, "_aggregate_usage_history", aggregate)
+    client = TestClient(app_module.app)
+    before = _usage(client)
+
+    aggregation_clock.current += timedelta(minutes=1)
+    after = _get_revalidated_usage(client, "/api/usage?tool=codex&time_range=all", monkeypatch).json()
+
+    aggregate.assert_called_once()
+    before_analytics, after_analytics = before["analytics"], after["analytics"]
+    assert after_analytics["window_end"] == aggregation_clock.current.isoformat()
+    assert after_analytics["projected_30d_usd"] < before_analytics["projected_30d_usd"]
+    for key in ("window_end", "projected_30d_usd", "monthly_projection_usd"):
+        del before_analytics[key], after_analytics[key]
+    assert before == after
+
+
+def test_database_revision_evicts_aggregates_across_tool_views(monkeypatch, aggregation_clock):
+    write_usage_sessions("codex", [_session_at("first", aggregation_clock.current)])
+    aggregate = Mock(wraps=aggregator._aggregate_usage_history)
+    monkeypatch.setattr(aggregator, "_aggregate_usage_history", aggregate)
+    aggregator._SESSION_CACHE.clear()
+    client = TestClient(app_module.app)
+    assert _usage(client)["summary"]["call_count"] == 1
+    assert _usage(client, "tool=all&time_range=all")["summary"]["call_count"] == 1
+    assert len(aggregator._SESSION_CACHE) == 2
+
+    write_usage_sessions("codex", [_session_at("second", aggregation_clock.current)])
+    after = _get_revalidated_usage(client, "/api/usage?tool=codex&time_range=all", monkeypatch).json()
+
+    assert after["summary"]["call_count"] == 2
+    assert aggregate.call_count == 3
+    assert len(aggregator._SESSION_CACHE) == 1
+
+
+@pytest.mark.parametrize(("range_query", "aggregation_calls"), [
+    ("time_range=all", 1),
+    ("time_range=custom&start=2026-07-12&end=2026-07-14", 2),
+])
+def test_cached_usage_renders_new_local_day(monkeypatch, aggregation_clock, range_query, aggregation_calls):
+    write_usage_sessions("codex", [
+        _session_at("yesterday", aggregation_clock.current - timedelta(days=1)),
+        _session_at("midnight", aggregation_clock.current + timedelta(minutes=1)),
+    ])
+    aggregate = Mock(wraps=aggregator._aggregate_usage_history)
+    monkeypatch.setattr(aggregator, "_aggregate_usage_history", aggregate)
+    client = TestClient(app_module.app)
+    query = f"tool=codex&{range_query}"
+    before = _usage(client, query)
+    assert before["heatmap_daily"][-1]["date"] == "2026-07-15"
+    assert before["heatmap_daily"][-1]["call_count"] == 0
+
+    aggregation_clock.current += timedelta(minutes=2)
+    after = _get_revalidated_usage(client, f"/api/usage?{query}", monkeypatch).json()
+
+    assert aggregate.call_count == aggregation_calls
+    assert after["heatmap_daily"][-1]["date"] == "2026-07-16"
+    assert after["heatmap_daily"][-1]["call_count"] == 1
+    (model_key,) = after["heatmap_by_model"]
+    assert after["heatmap_by_model"][model_key][-1]["call_count"] == 1
+    if range_query == "time_range=all":
+        assert after["timeline"][-1] == after["heatmap_daily"][-1]
+        assert after["analytics"]["daily_calls"][-1] == {"date": "2026-07-16", "call_count": 1}
+    else:
+        assert after["timeline"] == before["timeline"]
+        assert after["analytics"] == before["analytics"]
+
+
+def test_cache_invalidates_when_future_event_becomes_plausible(monkeypatch, aggregation_clock):
+    aggregation_clock.current -= timedelta(hours=1)
+    write_usage_sessions("codex", [
+        _session_at("future", aggregation_clock.current + timedelta(days=1, seconds=30)),
+    ])
+    aggregate = Mock(wraps=aggregator._aggregate_usage_history)
+    monkeypatch.setattr(aggregator, "_aggregate_usage_history", aggregate)
+    before = aggregator.get_tool_usage("codex")
+    assert sum(row["call_count"] for row in before["hourly_timeline"]) == 0
+
+    aggregation_clock.current += timedelta(minutes=1)
+    after = aggregator.get_tool_usage("codex")
+
+    assert aggregate.call_count == 2
+    assert sum(row["call_count"] for row in after["hourly_timeline"]) == 1
+
+
+def test_rolling_range_drops_usage_that_ages_out_between_minutes(monkeypatch, aggregation_clock):
+    write_usage_sessions("codex", [
+        _session_at("expiring", aggregation_clock.current + timedelta(days=-7, seconds=30)),
+    ])
+    query = "tool=codex&time_range=7d"
+    client = TestClient(app_module.app)
+    assert _usage(client, query)["summary"]["call_count"] == 1
+
+    aggregation_clock.current += timedelta(minutes=1)
+    after = _get_revalidated_usage(client, f"/api/usage?{query}", monkeypatch).json()
+
+    assert after["summary"]["call_count"] == 0
+
+
+def test_response_cache_respects_byte_budget(monkeypatch):
+    monkeypatch.setattr(app_module, "_USAGE_RESPONSE_CACHE", app_module.OrderedDict())
+    monkeypatch.setattr(app_module, "_USAGE_RESPONSE_CACHE_BYTES", 10)
+
+    def cache(view, size):
+        key = app_module.UsageCacheKey((view,), (), (), 1)
+        app_module._cache_usage_response(app_module._UsageResponse(key, {}, b"x" * size))
+
+    cache("a", 4)
+    cache("b", 4)
+    cache("c", 6)
+    assert list(app_module._USAGE_RESPONSE_CACHE) == [("b",), ("c",)]
+    cache("b", 2)
+    cache("d", 2)
+    assert list(app_module._USAGE_RESPONSE_CACHE) == [("c",), ("b",), ("d",)]
+    cache("c", 11)
+    assert list(app_module._USAGE_RESPONSE_CACHE) == [("b",), ("d",)]
+    assert sum(len(item.body) for item in app_module._USAGE_RESPONSE_CACHE.values()) == 4
 
 
 def test_resolve_memo_matches_uncached_and_tracks_catalog_changes() -> None:
