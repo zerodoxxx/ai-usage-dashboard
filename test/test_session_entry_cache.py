@@ -173,14 +173,20 @@ def test_rates_discovered_mid_read_reprice_finished_chunks(monkeypatch) -> None:
 
 
 def test_stored_models_cover_sessions_and_events_of_one_provider() -> None:
+    from src.parsers.contracts import TokenUsage, UsageEvent
     from src.usage_store import read_usage_models
 
+    mixed = _make_session("codex", "models-a", "A", "gpt-6-luna", input_tokens=10, cached_tokens=0, output_tokens=1)
+    mixed.events.append(UsageEvent(
+        timestamp=mixed.events[0].timestamp, model="event-only-model", event_id="models-a-extra",
+        usage=TokenUsage(input_tokens=1, total_tokens=1),
+    ))
     write_usage_sessions("codex", [
-        _make_session("codex", "models-a", "A", "gpt-6-luna", input_tokens=10, cached_tokens=0, output_tokens=1),
+        mixed,
         _make_session("codex", "models-b", "B", "chunk-probe-model", input_tokens=10, cached_tokens=0, output_tokens=1),
     ])
     write_usage_sessions("claude-code", [
         _make_session("claude-code", "models-c", "C", "other-provider-model", input_tokens=10, cached_tokens=0, output_tokens=1),
     ])
 
-    assert read_usage_models("codex") == {"gpt-6-luna", "chunk-probe-model"}
+    assert read_usage_models("codex") == {"gpt-6-luna", "chunk-probe-model", "event-only-model"}

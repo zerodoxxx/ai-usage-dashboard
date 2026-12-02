@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 from datetime import datetime, timezone
 
 import pytest
@@ -102,19 +101,45 @@ def test_compact_session_matches_plain_rows_in_every_aggregation(monkeypatch, re
     _assert_same_events(compact, plain)
 
 
-def test_compact_event_prices_survive_a_pricing_refresh(monkeypatch) -> None:
+def test_compact_event_prices_follow_a_pricing_refresh(monkeypatch) -> None:
     compact = _serialize(monkeypatch, compact=True)
-    event = next(iter(compact["usage_events"]))
+    event = next(item for item in compact["usage_events"] if item.get("model") == "gpt-5.6-sol")
     memoized = aggregator._event_cost(compact, event, 700, 300, 400)
-    # A memo from another catalog is ignored; the event is priced again from its own fields.
-    monkeypatch.setattr(aggregator, "PRICING_CATALOG", copy.copy(aggregator.PRICING_CATALOG))
-    assert aggregator._event_cost(compact, event, 700, 300, 400) == memoized
+    assert event["_priced_cost"][3] == memoized
+
+    # register() replaces the entries; this restores them for later tests.
+    monkeypatch.setattr(aggregator.PRICING_CATALOG, "_entries", aggregator.PRICING_CATALOG._entries)
+    provider = aggregator._model_provider("gpt-5.6-sol", "codex")
+    aggregator.PRICING_CATALOG.register(
+        provider, "gpt-5.6-sol", {"uncached_input": 100.0, "cached_input": 10.0, "output": 500.0},
+    )
+
+    # The memo predates the new rates, so the event is priced again from its own fields.
+    refreshed = aggregator._event_cost(compact, event, 700, 300, 400)
+    unmemoized = {key: value for key, value in event.items() if key != "_priced_cost"}
+    assert refreshed != memoized
+    assert refreshed == aggregator._event_cost(compact, unmemoized, 700, 300, 400)
+
+
+def test_time_dependent_memo_of_an_undated_event_keeps_the_session_time(monkeypatch) -> None:
+    # Without the session fallback the memo would never match, silently repricing every pass.
+    compact = _serialize(monkeypatch, compact=True)
+    undated = next(
+        event for event in compact["usage_events"]
+        if "timestamp" not in event and event.get("model") == "deepseek-v4-flash"
+    )
+    assert undated["_priced_cost"][2] == (compact["created_at"],)
 
 
 def test_compact_events_behave_as_a_sequence(monkeypatch) -> None:
     events = _serialize(monkeypatch, compact=True)["usage_events"]
-    assert len(events) == len(list(events)) >= 5 and events
+    everything = list(events)
+    count = len(events)
+    assert count == len(everything) >= 5 and events
     assert [event.get("model") for event in events[1:3]] == ["deepseek-v4-flash", "gpt-5.6-sol"]
     assert events[0]["input_tokens"] == 1_000
-    with pytest.raises(IndexError):
-        events[len(events)]
+    assert events[count - 1] == everything[-1]
+    assert events[-1] == everything[-1] and events[-count] == everything[0]
+    for outside in (count, -count - 1):
+        with pytest.raises(IndexError):
+            events[outside]
