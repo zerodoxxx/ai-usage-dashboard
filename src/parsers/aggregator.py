@@ -234,7 +234,7 @@ def _event_metrics(event: dict[str, Any]) -> tuple[int, int, int, int, int, int]
 def _event_call_count(event: Mapping[str, Any]) -> int:
     """Read an event's represented call count, defaulting ordinary events to one."""
     metadata = event.get("metadata")
-    if isinstance(metadata, Mapping) and "call_count" in metadata:
+    if (type(metadata) is dict or isinstance(metadata, Mapping)) and "call_count" in metadata:
         return _as_int(metadata.get("call_count"))
     if "call_count" in event:
         return _as_int(event.get("call_count"))
@@ -1102,7 +1102,7 @@ def _event_timing(
     if normalize_source_key(str(session.get("tool") or "")) not in ("codex", "claude-code", "antigravity"):
         return None
     metadata = event.get("metadata")
-    if not isinstance(metadata, Mapping) or not metadata.get("tps_trustworthy") or metadata.get("synthetic"):
+    if not (type(metadata) is dict or isinstance(metadata, Mapping)) or not metadata.get("tps_trustworthy") or metadata.get("synthetic"):
         return None
     if _event_call_count(event) != 1:
         return None
@@ -1122,7 +1122,7 @@ def _event_ttft(
     if normalize_source_key(str(session.get("tool") or "")) not in ("codex", "claude-code", "antigravity"):
         return None
     metadata = event.get("metadata")
-    if not isinstance(metadata, Mapping) or metadata.get("synthetic") or _event_call_count(event) != 1:
+    if not (type(metadata) is dict or isinstance(metadata, Mapping)) or metadata.get("synthetic") or _event_call_count(event) != 1:
         return None
     seconds = metadata.get("ttft_seconds")
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
