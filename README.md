@@ -51,7 +51,7 @@ Run these commands from the repository root. Use Python 3.12 or newer. Hook inst
    python scripts/agy_usage_writer.py --backfill
    ```
 
-   Codex backfill is a one-time import: it does nothing if Codex capture is already enabled in that database. Claude and AGY backfills can be repeated to refresh snapshots. These scripts import only history that is still present locally. When upgrading existing AGY capture, follow the upgrade order in [How it works](HOW_IT_WORKS.md#antigravity-agy).
+   Codex `--backfill` imports history once. Use `python scripts/codex_usage_writer.py --refresh-history` to replay retained Codex rollouts for new metrics such as TTFT. Claude and AGY backfills can be repeated to refresh snapshots. These scripts import only history that is still present locally. For existing AGY capture, follow the upgrade order in [How it works](HOW_IT_WORKS.md#antigravity-agy).
 
 6. Optionally migrate `~/.gemini/antigravity-cli/token_usage.db`. Migration copies a database; it does **not merge** history. If step 5 created the target, replacement requires `--force`, which saves a backup but replaces the history just backfilled. Close capture tools and wait for writers to finish. Use this only when the legacy snapshot should become the active database:
 

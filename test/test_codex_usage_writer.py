@@ -12,7 +12,11 @@ import pytest
 import src.parsers.codex as codex_parser
 import scripts.codex_usage_writer as writer
 from src.parsers.contracts import TokenUsage, UsageEvent, UsageSession
-from src.usage_store import is_provider_capture_enabled, read_usage_sessions
+from src.usage_store import (
+    is_provider_capture_enabled,
+    mark_provider_capture_enabled,
+    read_usage_sessions,
+)
 
 
 def _session(session_id: str = "thread-1") -> UsageSession:
@@ -200,17 +204,52 @@ def test_backfill_is_a_noop_after_capture_has_been_activated(
     codex_dir = tmp_path / "codex"
     codex_dir.mkdir()
     db_path = tmp_path / "usage.db"
-    monkeypatch.setattr(
-        codex_parser,
-        "extract_all_codex_sessions_for_capture",
-        lambda **_: [_session("backfilled-thread")],
-    )
+    calls = []
+
+    def extract(**kwargs):
+        calls.append(kwargs)
+        return [_session("backfilled-thread")]
+
+    monkeypatch.setattr(codex_parser, "extract_all_codex_sessions_for_capture", extract)
     writer.backfill_codex_usage(db_path=db_path, codex_dir=codex_dir)
 
     assert writer.backfill_codex_usage(db_path=db_path, codex_dir=codex_dir) is None
+    assert calls == [{"codex_dir": codex_dir}]
     assert [session.id for session in read_usage_sessions("codex", db_path)] == [
         "backfilled-thread"
     ]
+
+
+def test_refresh_history_replaces_enabled_snapshot_with_ttft(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    codex_dir = tmp_path / "codex"
+    codex_dir.mkdir()
+    db_path = tmp_path / "usage.db"
+    stale = _session("historical-thread")
+    writer.write_usage_sessions("codex", [stale], db_path)
+    mark_provider_capture_enabled("codex", db_path)
+
+    refreshed = _session("historical-thread")
+    refreshed.events[0].metadata.update({"ttft_seconds": 0.75, "ttft_kind": "turn"})
+    calls = []
+
+    def extract(**kwargs):
+        calls.append(kwargs)
+        return [refreshed]
+
+    monkeypatch.setattr(codex_parser, "extract_all_codex_sessions_for_capture", extract)
+
+    assert writer.main([
+        "--refresh-history", "--db", str(db_path), "--codex-dir", str(codex_dir),
+    ]) == 0
+
+    (stored,) = read_usage_sessions("codex", db_path)
+    assert stored.events[0].metadata["ttft_seconds"] == 0.75
+    assert stored.events[0].metadata["ttft_kind"] == "turn"
+    assert calls == [{"codex_dir": codex_dir}]
+    assert is_provider_capture_enabled("codex", db_path)
 
 
 def test_status_output_has_only_aggregate_data(tmp_path: Path, monkeypatch) -> None:

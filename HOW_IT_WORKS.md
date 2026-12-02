@@ -36,7 +36,7 @@ python scripts/codex_usage_writer.py --backfill
 python scripts/codex_usage_writer.py --status
 ```
 
-Backfill imports remaining local history once and records capture enabled after a successful write. Once enabled, repeating it is a no-op. Capture flags do not gate dashboard reads: existing database rows are visible even before backfill.
+`--backfill` imports local history once and records capture enabled after a successful write. Use `--refresh-history` to replay retained rollouts after a parser update. Existing database rows are visible even before backfill.
 
 ### Claude Code
 
@@ -117,6 +117,14 @@ A missing or unreadable database produces a banner with setup or doctor guidance
 Writers replace full session snapshots rather than adding cumulative totals as calls. Event timestamps let the aggregator count calls inside `month`, `30d`, `7d`, `24h`, and custom windows even when the conversation started earlier. AGY events contain per-call usage (recorded by agy, or the writer's per-response estimates for sessions with no recorded counts); they are not apportioned from one session total by character weights. Records without events fall back to session timestamps.
 
 Model totals use each event's model. Sessions using multiple models can show `mixed`. User-only AGY transcripts produce no model-response events or tokens. Preset rolling ranges use instants; calendar-month and custom boundaries use the local timezone, including daylight saving. Set `AI_USAGE_TIMEZONE` to override it.
+
+**Time to first token.** The TTFT column shows the median in the selected range, with the sample count below it. Positive timings up to 300 seconds count, including calls below the Speed thresholds.
+
+- **Antigravity** uses recorded timing per call (field 11 of `gen_metadata`). Calls with generation errors or retries are excluded, as for Speed.
+- **Codex** uses `time_to_first_token_ms` from a successful turn's completion record and assigns it to the first model request. It measures from turn start and can include hooks or compaction, so the table shows ≈. The turn's own Stop hook runs before Codex records the timing. A later capture or a history refresh can pick it up as long as the rollout is still available.
+- **Claude Code** estimates TTFT (≈) by matching the first streamed thinking or tool block to its `api-request` record via `requestRef`. It gets the block start by subtracting `thinkingDurationMs` or `toolInputStreamMs` from the block's completion timestamp. This estimate includes local request-build time and requires an unambiguous match with no intervening API error.
+
+Existing sessions gain TTFT when a writer replays retained logs that contain timing. The dashboard does this automatically for T3-managed Antigravity at startup. For standalone Antigravity and Claude Code, run their `--backfill` commands. For Codex, run `python scripts/codex_usage_writer.py --refresh-history`.
 
 ## Costs
 

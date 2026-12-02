@@ -13,7 +13,7 @@ import pytest
 
 import src.app as app_module
 from src import t3_agy_usage as capture
-from src.agy_conversation_usage import read_conversation_calls
+from src.agy_conversation_usage import AgyCall, read_conversation_calls
 from src.agy_usage import build_recorded_session
 from src.usage_store import read_usage_sessions, write_usage_sessions
 from test_store_read_path import TestClient
@@ -104,6 +104,25 @@ def test_replay_adds_speed_to_existing_antigravity_usage(tmp_path, monkeypatch):
     assert model["tps_calls"] == 1 and model["tps_output_tokens"] == 240
     assert model["tps_duration_seconds"] == 4
     assert model["tps"] == 60 and model["tps_status"] == "approximate"
+
+
+def test_recorded_session_exposes_ttft_only_for_timed_calls():
+    start = datetime(2026, 11, 1, 12, tzinfo=timezone.utc)
+    timed = AgyCall(
+        step_index=1, gen_index=0, timestamp=start, model="gemini-3.8-flash",
+        uncached_input=10, cache_read=0, output=40, reasoning=0, ttft_seconds=0.8,
+    )
+    untimed = AgyCall(
+        step_index=2, gen_index=1, timestamp=start, model="gemini-3.8-flash",
+        uncached_input=10, cache_read=0, output=40, reasoning=0,
+    )
+
+    session = build_recorded_session("conversation", [timed, untimed])
+
+    assert session.events[0].metadata["ttft_seconds"] == 0.8
+    assert session.events[0].metadata["ttft_kind"] == "recorded"
+    assert "ttft_seconds" not in session.events[1].metadata
+    assert "ttft_kind" not in session.events[1].metadata
 
 
 def test_default_state_dir_uses_t3code_home(tmp_path, monkeypatch):

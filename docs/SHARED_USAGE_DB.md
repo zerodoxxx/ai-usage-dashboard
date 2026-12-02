@@ -90,7 +90,7 @@ python scripts/claude_usage_writer.py --status
 python scripts/agy_usage_writer.py --status
 ```
 
-Codex backfill imports history once and becomes a no-op once capture is enabled. Claude and AGY backfills can be repeated. The AGY backfill re-imports every conversation, conversation databases first and then transcript-only sessions, and is idempotent. Take a backup with `scripts/backup_usage_db.py` before running it. Claude's `--no-enable-capture` suppresses its backfill flag. Status commands report database counts/state, not hook approval. Use `--codex-dir`, `--claude-dir`, or `--agy-dir` on the corresponding writer for alternate history roots.
+Codex `--backfill` imports history once. Use `python scripts/codex_usage_writer.py --refresh-history` to re-import retained rollouts after a parser update. Claude and AGY backfills can be repeated. The AGY backfill re-imports every conversation, conversation databases first and then transcript-only sessions, and is idempotent. Take a backup with `scripts/backup_usage_db.py` before refreshing the store. Claude's `--no-enable-capture` suppresses its backfill flag. Status commands report database counts/state, not hook approval. Use `--codex-dir`, `--claude-dir`, or `--agy-dir` on the corresponding writer for alternate history roots.
 
 ## Concurrency
 

@@ -23,7 +23,8 @@ Field map (gen_metadata.data):
 
 steps.metadata (step_type 15, planner responses): 1.1 epoch seconds and 1.2
 nanoseconds give the request start timestamp. The recorded model duration is the
-sum of time to first token and streaming duration. Timing excludes calls with
+sum of time to first token and streaming duration. Time to first token is also
+stored separately. Both timings exclude calls with
 generation errors and retried calls whose durations cover only the final attempt.
 
 Scalar and message fields follow protobuf semantics for duplicates: the last
@@ -78,7 +79,7 @@ class ProtoError(ValueError):
 
 @dataclass(frozen=True)
 class AgyCall:
-    """One model call with optional validated request-to-completion duration."""
+    """One model call with optional validated timing (time to first token, request-to-completion)."""
 
     step_index: int
     gen_index: int
@@ -89,6 +90,7 @@ class AgyCall:
     output: int
     reasoning: int
     duration_seconds: float | None = None
+    ttft_seconds: float | None = None
 
 
 def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
@@ -179,24 +181,30 @@ def _duration_nanoseconds(raw: bytes) -> int:
     return seconds * _NANOS_PER_SECOND + nanos
 
 
-def _call_duration_seconds(message: list[Field], top: list[Field]) -> float | None:
-    """Return TTFT plus streaming duration for a complete, unretried call."""
+def _call_timing_seconds(message: list[Field], top: list[Field]) -> tuple[float | None, float | None]:
+    """Return the total duration and TTFT for a complete, unretried call."""
     try:
         if _message(top, 5) or _varint(message, 14):
-            return None
+            return None, None
         retry_infos = [wire_type for number, wire_type, _ in message if number == 17]
         if len(retry_infos) > 1 or any(wire_type != 2 for wire_type in retry_infos):
-            return None
+            return None, None
         ttft_raw = _message(message, 11)
-        streaming_raw = _message(message, 12)
-        if ttft_raw is None or streaming_raw is None:
-            return None
-        duration = _duration_nanoseconds(ttft_raw) + _duration_nanoseconds(streaming_raw)
-        return duration / _NANOS_PER_SECOND if duration else None
+        if ttft_raw is None:
+            return None, None
+        ttft = _duration_nanoseconds(ttft_raw)
     except ProtoError:
         # Timing is auxiliary. A schema change or malformed duration must
         # leave otherwise valid token counts usable.
-        return None
+        return None, None
+
+    ttft_seconds = ttft / _NANOS_PER_SECOND if ttft else None
+    try:
+        streaming_raw = _message(message, 12)
+        duration = ttft + _duration_nanoseconds(streaming_raw) if streaming_raw is not None else 0
+    except ProtoError:
+        duration = 0  # Streaming timing is optional for TTFT.
+    return (duration / _NANOS_PER_SECOND if duration else None), ttft_seconds
 
 
 def _step_refs(fields: list[Field]) -> list[int]:
@@ -263,10 +271,11 @@ def _decode_call(gen_index: int, data: bytes) -> tuple[AgyCall | None, list[int]
     reasoning = min(_count(usage, 9), output)
     if uncached + cache_read + output == 0:
         return None, refs
+    duration, ttft = _call_timing_seconds(message, top)
     call = AgyCall(
         step_index=-1, gen_index=gen_index, timestamp=None, model=_model_name(message),
         uncached_input=uncached, cache_read=cache_read, output=output, reasoning=reasoning,
-        duration_seconds=_call_duration_seconds(message, top),
+        duration_seconds=duration, ttft_seconds=ttft,
     )
     return call, refs
 

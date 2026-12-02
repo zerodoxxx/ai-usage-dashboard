@@ -154,9 +154,42 @@ def _sum_event_usage(events: list[UsageEvent]) -> TokenUsage:
     )
 
 
+def _derive_ttft_seconds(
+    record: dict[str, Any], message: dict[str, Any], request_timestamp: Any
+) -> float | None:
+    content = message.get("content")
+    if not isinstance(content, list) or not content or not isinstance(content[0], dict):
+        return None
+    block_type = content[0].get("type")
+    if block_type == "thinking":
+        duration_ms = record.get("thinkingDurationMs")
+    elif block_type == "tool_use":
+        duration_ms = record.get("toolInputStreamMs")
+    else:
+        return None
+    if type(duration_ms) not in (int, float):
+        return None
+    request_at = _timestamp(request_timestamp)
+    block_end = _timestamp(record.get("timestamp"))
+    if request_at is None or block_end is None:
+        return None
+    elapsed = (block_end - request_at).total_seconds()
+    if not 0 < duration_ms < elapsed * 1_000:
+        return None
+    # The first content-block start approximates TTFT and includes local request-build time.
+    seconds = elapsed - duration_ms / 1_000
+    return seconds if 0 < seconds <= 300 else None
+
+
 def _parse_session_file_uncached(path: Path) -> tuple[UsageSession | None, bool]:
     events: list[UsageEvent] = []
     responses: dict[str, tuple[Any, dict[str, Any], int]] = {}
+    request_starts: dict[str, tuple[Any, int] | None] = {}
+    referenced_requests: set[str] = set()
+    request_owners: dict[str, str] = {}
+    ambiguous_requests: set[str] = set()
+    response_ttft: dict[str, tuple[str, float] | None] = {}
+    last_api_error = 0
     ancestors: dict[str, tuple[Any, str, Any]] = {}
     models: Counter[str] = Counter()
     session_id: str | None = None
@@ -174,7 +207,45 @@ def _parse_session_file_uncached(path: Path) -> tuple[UsageSession | None, bool]
                     record = json.loads(line)
                 except (TypeError, ValueError):
                     continue
-                if not isinstance(record, dict) or (record.get("isSidechain") and not is_subagent):
+                if not isinstance(record, dict):
+                    continue
+
+                kind = record.get("type")
+                timestamp = record.get("timestamp")
+                message = record.get("message")
+                if not isinstance(message, dict):
+                    message = {}
+                if kind == "api-request":
+                    request_id = record.get("id")
+                    if isinstance(request_id, str) and request_id:
+                        request_starts[request_id] = (
+                            None if request_id in request_starts else (timestamp, line_number)
+                        )
+                elif kind == "system" and record.get("subtype") == "api_error":
+                    last_api_error = line_number
+                elif kind == "assistant":
+                    request_ref = record.get("requestRef")
+                    request = None
+                    if isinstance(request_ref, str) and request_ref not in referenced_requests:
+                        request = request_starts.get(request_ref)
+                        if request is not None:
+                            referenced_requests.add(request_ref)
+                    response_id = message.get("id")
+                    if isinstance(request_ref, str) and isinstance(response_id, str) and response_id:
+                        # One request feeding two responses makes the join ambiguous.
+                        if request_owners.setdefault(request_ref, response_id) != response_id:
+                            ambiguous_requests.add(request_ref)
+                    if isinstance(response_id, str) and response_id:
+                        if record.get("isApiErrorMessage"):
+                            response_ttft[response_id] = None
+                        elif response_id not in response_ttft:
+                            response_ttft[response_id] = None
+                            if request is not None and request[1] > last_api_error:
+                                seconds = _derive_ttft_seconds(record, message, request[0])
+                                if seconds is not None:
+                                    response_ttft[response_id] = (request_ref, seconds)
+
+                if record.get("isSidechain") and not is_subagent:
                     continue
 
                 session_id = session_id or (
@@ -186,7 +257,6 @@ def _parse_session_file_uncached(path: Path) -> tuple[UsageSession | None, bool]
                 git_branch = git_branch or (
                     str(record["gitBranch"]) if record.get("gitBranch") else None
                 )
-                timestamp = record.get("timestamp")
                 if timestamp is not None:
                     first_timestamp = first_timestamp if first_timestamp is not None else timestamp
                     last_timestamp = timestamp
@@ -204,9 +274,6 @@ def _parse_session_file_uncached(path: Path) -> tuple[UsageSession | None, bool]
                 elif record.get("type") == "user" and not title and not record.get("isMeta"):
                     title = _session_title(record)
 
-                message = record.get("message")
-                if not isinstance(message, dict):
-                    message = {}
                 usage = message.get("usage") or record.get("usage")
                 if not isinstance(usage, dict):
                     continue
@@ -254,6 +321,10 @@ def _parse_session_file_uncached(path: Path) -> tuple[UsageSession | None, bool]
             "tps_output_tokens": event.usage.output_tokens,
             "tps_trustworthy": bool(message.get("stop_reason")),
         })
+        if (sample := response_ttft.get(key)) is not None:
+            request_ref, seconds = sample
+            if request_starts[request_ref] is not None and request_ref not in ambiguous_requests:
+                event.metadata.update(ttft_seconds=seconds, ttft_kind="derived")
         events.append(event)
         if model:
             models[model] += 1

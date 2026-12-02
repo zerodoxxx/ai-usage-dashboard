@@ -91,6 +91,8 @@ _EVENT_METADATA_KEYS = frozenset({
     "tps_duration_seconds",
     "tps_output_tokens",
     "tps_trustworthy",
+    "ttft_seconds",
+    "ttft_kind",
     "synthetic",
     "call_count",
 })

@@ -165,6 +165,50 @@ def test_invalid_or_retried_timing_keeps_usage_without_a_duration(tmp_path, timi
     assert (calls[0].uncached_input, calls[0].output) == (10, 40)
 
 
+def test_time_to_first_token_is_exposed_alongside_the_duration(tmp_path):
+    timing = (
+        field_bytes(11, duration_message(seconds=1, nanos=250_000_000))
+        + field_bytes(12, duration_message(seconds=2))
+    )
+    calls = _read(
+        tmp_path,
+        [(1, gen_row(usage_message(uncached=10, output=40), model="gemini-3.8-flash", timing=timing))],
+    )
+    assert calls[0].ttft_seconds == 1.25
+    assert calls[0].duration_seconds == 3.25
+
+
+def test_time_to_first_token_needs_no_streaming_duration_or_many_output_tokens(tmp_path):
+    timing = field_bytes(11, duration_message(seconds=2))
+    calls = _read(
+        tmp_path,
+        [(1, gen_row(usage_message(uncached=10, output=5), model="gemini-3.8-flash", timing=timing))],
+    )
+    assert calls[0].ttft_seconds == 2.0
+    assert calls[0].duration_seconds is None
+
+
+@pytest.mark.parametrize("timing,error", [
+    pytest.param(field_bytes(11, duration_message(seconds=2)), b"generation failed", id="generation-error"),
+    pytest.param(field_bytes(11, duration_message(seconds=2)) + field_varint(14, 1), None, id="retried-call"),
+    pytest.param(
+        field_bytes(11, duration_message(seconds=2)) + field_bytes(17, b"retry") + field_bytes(17, b"retry"), None,
+        id="multiple-retry-infos",
+    ),
+    pytest.param(field_bytes(11, field_varint(2, 1_000_000_000)), None, id="invalid-nanoseconds"),
+    pytest.param(field_varint(11, 2), None, id="wrong-wire-type"),
+    pytest.param(field_bytes(11, duration_message()), None, id="zero-time-to-first-token"),
+])
+def test_invalid_or_retried_time_to_first_token_keeps_usage(tmp_path, timing, error):
+    calls = _read(
+        tmp_path,
+        [(1, gen_row(usage_message(uncached=10, output=40), model="gemini-3.8-flash", timing=timing, error=error))],
+    )
+    assert len(calls) == 1
+    assert calls[0].ttft_seconds is None
+    assert (calls[0].uncached_input, calls[0].output) == (10, 40)
+
+
 def test_calls_are_ordered_by_gen_index_and_paired_by_refs_not_order(tmp_path):
     gen_rows = [_row(9, [20]), _row(2, [30]), _row(5, [10])]
     steps = [_planner(10, SECONDS + 1), _planner(20, SECONDS + 2), _planner(30, SECONDS + 3)]

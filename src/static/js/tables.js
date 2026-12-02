@@ -39,6 +39,13 @@
 
   const SPEED_HEADER_TITLE = 'Effective output speed: output tokens, including reasoning, divided by the time from request to completed response. Includes queueing and time to first token.';
   const SPEED_UNAVAILABLE_TITLE = 'No calls with usable timing for this model in the selected range.';
+  const TTFT_HEADER_TITLE = 'Median time from a model request to its first streamed token. ≈ marks timing estimated from logs or measured from turn start.';
+  const TTFT_UNAVAILABLE_TITLE = 'No calls with a usable first-token time for this model in the selected range.';
+  const TTFT_BASIS = {
+    derived: 'Estimated from the first streamed block in local logs.',
+    recorded: 'Recorded by the provider for each request.',
+    turn: 'Measured from turn start and may include work before the first request.',
+  };
 
   const MODELS_SORT_KEY = 'aiud.modelsSort';
   // Matches the existing table's column order; token totals remain the default.
@@ -174,6 +181,34 @@
     return { text, title, label: `${text}. ${title}`, available: true };
   }
 
+  function formatTtft(seconds) {
+    if (seconds < 0.05) return '<0.1 s';
+    return `${seconds.toFixed(seconds < 10 ? 1 : 0)} s`;
+  }
+
+  function describeTtft(m) {
+    const { formatInt } = window.DashboardUtils;
+    const approximate = m.ttft_status === 'approximate';
+    const median = finiteNumber(m.ttft_median_seconds);
+    const samples = finiteNumber(m.ttft_samples);
+    if ((!approximate && m.ttft_status !== 'recorded') || median === null || median < 0 || samples === null || samples <= 0) {
+      return { text: '–', title: TTFT_UNAVAILABLE_TITLE, label: TTFT_UNAVAILABLE_TITLE, available: false };
+    }
+
+    const count = `${formatInt(samples)} ${samples === 1 ? 'call' : 'calls'}`;
+    const value = formatTtft(median);
+    const p10 = finiteNumber(m.ttft_p10_seconds);
+    const p90 = finiteNumber(m.ttft_p90_seconds);
+    const range = p10 === null || p90 === null ? '' : ` (p10 ${formatTtft(p10)}, p90 ${formatTtft(p90)})`;
+    const kinds = Array.isArray(m.ttft_kinds) ? m.ttft_kinds : [];
+    const basis = Object.entries(TTFT_BASIS)
+      .filter(([kind]) => kinds.includes(kind))
+      .map(([, description]) => description)
+      .join(' ') || (approximate ? 'Approximate.' : 'Recorded by the provider.');
+    const title = `Median time to first token ${value} over ${count}${range}. ${basis}`;
+    return { text: `${approximate ? '≈' : ''}${value}`, count, title, label: title, available: true };
+  }
+
   /**
    * Render the model ledger: one row per model, sorted by cost, with a stacked
    * token bar (cached input, fresh input, output) and the per-1M blended rate.
@@ -248,6 +283,10 @@
       const breakdown = segments.map(([, label, value]) => `${label} ${formatCompactNumber(value)}`).join(', ');
 
       const speed = describeSpeed(m);
+      const ttft = describeTtft(m);
+      const ttftCountHtml = ttft.available
+        ? `<span class="ledger__ttft-count">${escapeHtml(ttft.count)}</span>`
+        : '';
 
       const rateHtml = unpriced
         ? '<span class="ledger__rate-num">Unpriced</span>'
@@ -268,14 +307,15 @@
             </div>
           </div>
           <div class="ledger__tokens" role="cell">
-            <div class="ledger__track">
-              <div class="tokbar" style="width:${barWidth}%" aria-hidden="true">${segmentsHtml}</div>
-              <span class="visually-hidden">${escapeHtml(breakdown)}</span>
-            </div>
             <span class="ledger__total">${escapeHtml(formatCompactNumber(tokens))}</span>
+            <div class="tokbar" style="width:${barWidth}%" aria-hidden="true">${segmentsHtml}</div>
+            <span class="visually-hidden">${escapeHtml(breakdown)}</span>
           </div>
           <div class="ledger__cache" role="cell">${(Number(m.cache_hit_rate) || 0).toFixed(1)}%</div>
           <div class="ledger__speed${speed.available ? '' : ' ledger__speed--none'}" role="cell" title="${escapeHtml(speed.title)}" aria-label="${escapeHtml(speed.label)}">${escapeHtml(speed.text)}</div>
+          <div class="ledger__ttft${ttft.available ? '' : ' ledger__ttft--none'}" role="cell" title="${escapeHtml(ttft.title)}" aria-label="${escapeHtml(ttft.label)}">
+            <span class="ledger__ttft-value"><span class="ledger__ttft-tag" aria-hidden="true">TTFT </span>${escapeHtml(ttft.text)}</span>${ttftCountHtml}
+          </div>
           <div class="ledger__rate${rate === null ? ' ledger__rate--none' : ''}" role="cell"${!unpriced && rate === null ? ' title="No tokens in this period"' : ''}>${rateHtml}</div>
           <div class="ledger__cost${unpriced ? ' ledger__cost--none' : ''}" role="cell">${costHtml}</div>
         </div>`;
@@ -289,6 +329,7 @@
         <span role="columnheader">Tokens</span>
         <span role="columnheader" class="ledger__hcache">Cache hits</span>
         <span role="columnheader" class="ledger__hspeed" title="${escapeHtml(SPEED_HEADER_TITLE)}">Speed</span>
+        <span role="columnheader" class="ledger__httft" title="${escapeHtml(TTFT_HEADER_TITLE)}" aria-label="Time to first token">TTFT</span>
         <span role="columnheader">Per 1M tokens</span>
         <span role="columnheader" class="ledger__hcost">Cost</span>
       </div>${rowsHtml}`;
