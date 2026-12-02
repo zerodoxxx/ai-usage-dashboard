@@ -85,6 +85,24 @@ class _InProcessASGITestClient:
 TestClient = _InProcessASGITestClient
 
 
+def _get_revalidated_usage(client: TestClient, url: str, monkeypatch) -> _Response:
+    jobs = []
+    real_submit = app_module._USAGE_REFRESH_POOL.submit
+
+    def record_submit(*args, **kwargs):
+        job = real_submit(*args, **kwargs)
+        jobs.append(job)
+        return job
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app_module._USAGE_REFRESH_POOL, "submit", record_submit)
+        response = client.get(url)
+    assert response.status_code == 200
+    for job in jobs:
+        job.result(timeout=5)
+    return client.get(url)
+
+
 USAGE_RESPONSE_KEYS = {
     "tool",
     "timezone",
@@ -454,7 +472,7 @@ def test_antigravity_store_defaults_to_estimated_token_provenance(monkeypatch):
             json.dumps({"estimated": False, "token_source": "reported"}),
         ))
     with TestClient(app_module.app) as client:
-        payload = client.get("/api/usage?tool=agy").json()
+        payload = _get_revalidated_usage(client, "/api/usage?tool=agy", monkeypatch).json()
     assert payload["sessions"][0]["estimated"] is False
     assert payload["sessions"][0]["token_source"] == "reported"
 

@@ -15,7 +15,8 @@ import uvicorn
 
 import src.app as app_module
 from src.app import NO_STORE_HEADERS, _static_asset_version, version_static_assets
-from test_store_read_path import TestClient
+from src.usage_store import write_usage_sessions
+from test_store_read_path import TestClient, _make_session
 from tests_agy_support import write_conversation
 
 # Pinned byte for byte: the estimated-token copy shown for AGY sessions with no
@@ -116,21 +117,46 @@ def test_dashboard_lifespan_retries_t3_antigravity_sync(tmp_path, monkeypatch) -
 def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
     calls: list[tuple] = []
     monkeypatch.setattr(app_module, "refresh_pricing", lambda: calls.append(("refresh_pricing",)))
+    write_usage_sessions("codex", [_make_session(
+        "codex", "prewarm", "Prewarm", "gpt-6-luna",
+        input_tokens=10, cached_tokens=0, output_tokens=1,
+    )])
+    real_usage = app_module.get_tool_usage
+    real_key = app_module.usage_cache_key
+    real_prewarm = app_module._prewarm_usage_caches
+
+    def fixed_minute(*args):
+        return real_key(*args)._replace(minute=1)
+
+    def get_tool_usage(tool, **kwargs):
+        calls.append(("get_tool_usage", tool, kwargs))
+        return real_usage(tool, **kwargs)
+
+    monkeypatch.setattr(app_module, "usage_cache_key", fixed_minute)
+    monkeypatch.setattr(app_module, "get_tool_usage", get_tool_usage)
 
     async def run_lifespan() -> None:
         loop = asyncio.get_running_loop()
         warmed = asyncio.Event()
 
-        def get_tool_usage(tool, **kwargs) -> None:
-            calls.append(("get_tool_usage", tool, kwargs))
+        def prewarm() -> None:
+            real_prewarm()
             loop.call_soon_threadsafe(warmed.set)
 
-        monkeypatch.setattr(app_module, "get_tool_usage", get_tool_usage)
+        monkeypatch.setattr(app_module, "_prewarm_usage_caches", prewarm)
         async with app_module.app.router.lifespan_context(app_module.app):
             await asyncio.wait_for(warmed.wait(), timeout=5)
 
     asyncio.run(run_lifespan())
-    assert calls == [("refresh_pricing",), ("get_tool_usage", "all", {"time_range": "all"})]
+    with TestClient(app_module.app) as client:
+        response = client.get("/api/usage")
+    assert response.status_code == 200
+    assert response.json()["sessions"][0]["id"] == "prewarm"
+    assert calls == [
+        ("refresh_pricing",),
+        ("get_tool_usage", "all", {"time_range": "all", "start": None, "end": None}),
+        ("refresh_pricing",),
+    ]
 
 
 def test_dashboard_lifespan_skips_usage_prewarm_when_disabled(monkeypatch) -> None:

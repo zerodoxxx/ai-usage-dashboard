@@ -2573,29 +2573,39 @@ def _store_signature(sources) -> tuple[Any, ...] | None:
     return tuple(signatures)
 
 
+class UsageCacheKey(NamedTuple):
+    view: tuple[Any, ...]
+    store: tuple[Any, ...]
+    pricing: tuple[Any, ...]
+    minute: int
+
+
 def usage_cache_key(
     tool: str = "all", time_range: str = "all", start: str | None = None, end: str | None = None,
-) -> tuple[Any, ...] | None:
-    """Identity for HTTP responses; all windows advance at least every minute."""
+) -> UsageCacheKey | None:
+    """Identify an HTTP view and the inputs used to compute its response."""
     from ..usage_store import read_store_health
 
     normalized_range = _normalize_time_range(time_range)
+    bounds = None
     if normalized_range == "custom":
-        _parse_custom_range(start, end)
+        start_dt, end_dt = _parse_custom_range(start, end)
+        bounds = (start_dt.date(), end_dt.date() if end else None)
     normalized_tool = normalize_source_key(tool or "all")
     if normalized_tool == "all":
         sources = DEFAULT_SOURCE_REGISTRY.list_sources()
     else:
         source = DEFAULT_SOURCE_REGISTRY.lookup(normalized_tool)
         if source is None:
-            raise ValueError(f"Unsupported tool: {tool!r}.")
+            supported = ", ".join(("all", *DEFAULT_SOURCE_REGISTRY.keys()))
+            raise ValueError(f"Unsupported tool: {tool!r}. Expected one of: {supported}.")
         sources = (source,)
         normalized_tool = normalize_source_key(source.key)
-    signature = _store_signature(sources)
-    if signature is None:
-        return None
     health = read_store_health()
     if not health["database_exists"] or not health["readable"]:
+        return None
+    signature = _store_signature(sources)
+    if signature is None:
         return None
     # Store health describes the whole database even for a filtered response.
     health_path = Path(health["path"])
@@ -2609,13 +2619,15 @@ def usage_cache_key(
                 health_stats.append(None)
     except OSError:
         return None
-    signature = (*signature, (health["path"], *health_stats))
-    tz = local_timezone()
+    # Keep cached responses separate across store paths, source registrations,
+    # filters and timezones, so stale data still belongs to the requested view.
+    source_paths = tuple((source, path) for source, path, *_ in signature)
+    view = (normalized_tool, normalized_range, bounds, timezone_name(local_timezone()), health["path"], source_paths)
+    store = (*signature, tuple(health_stats))
     # Even all/custom responses include a moving analytics window or a current
     # heatmap. This also handles local midnight and month rollover.
     minute = int(datetime.now(timezone.utc).timestamp() // 60)
-    return (signature, PRICING_CATALOG, PRICING_CATALOG.version, normalized_tool,
-            normalized_range, start, end, timezone_name(tz), minute)
+    return UsageCacheKey(view, store, (PRICING_CATALOG, PRICING_CATALOG.version), minute)
 
 
 def _session_entry_context() -> tuple[Any, ...]:

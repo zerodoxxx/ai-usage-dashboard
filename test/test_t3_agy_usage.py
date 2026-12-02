@@ -16,7 +16,7 @@ from src import t3_agy_usage as capture
 from src.agy_conversation_usage import AgyCall, read_conversation_calls
 from src.agy_usage import build_recorded_session
 from src.usage_store import read_usage_sessions, write_usage_sessions
-from test_store_read_path import TestClient
+from test_store_read_path import TestClient, _get_revalidated_usage
 from tests_agy_support import (
     PLANNER,
     create_conversation_db,
@@ -96,7 +96,7 @@ def test_replay_adds_speed_to_existing_antigravity_usage(tmp_path, monkeypatch):
         importer = capture.T3AntigravityCapture(state_dir, db_path)
         assert importer.sync() == 1
         assert importer.sync() == 0
-        response = client.get(query)
+        response = _get_revalidated_usage(client, query, monkeypatch)
 
     assert response.status_code == 200
     (model,) = response.json()["models"]
