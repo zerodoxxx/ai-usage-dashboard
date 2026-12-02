@@ -21,6 +21,7 @@ from ..pricing import (
     calculate_cost_strict,
 )
 from ..timezones import local_timezone, timezone_name
+from .compact_events import CompactUsageEvents
 from .contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession, UsageSource, cache_hit_rate
 from .source_registry import SOURCE_REGISTRY, SourceRegistry, normalize_source_key
 from .store_source import (
@@ -29,6 +30,8 @@ from .store_source import (
 
 _CANONICAL_MODELS: dict[str, str] = {k.lower(): k for k in MODEL_PRICING}
 _TIME_RANGES = {"all", "month", "30d", "7d", "24h", "custom"}
+# Priced sessions hold events compactly; sliced and hand-built sessions hold dict lists.
+_EVENT_SEQUENCES = (list, CompactUsageEvents)
 _WEEKDAY_LABELS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _SESSION_CACHE: OrderedDict[tuple[Any, ...], _PricedSessions] = OrderedDict()
 _SESSION_CACHE_LOCK = RLock()
@@ -630,7 +633,7 @@ def _slice_session(
     """Slice a session to usage events inside a time interval."""
     local_tz = start.tzinfo
     raw_events = session.get("usage_events")
-    has_events = isinstance(raw_events, list) and bool(raw_events)
+    has_events = isinstance(raw_events, _EVENT_SEQUENCES) and bool(raw_events)
 
     if not has_events:
         session_timestamp = _session_timestamp(session, local_tz)
@@ -1027,7 +1030,7 @@ def _session_model_contributions(
 ) -> list[dict[str, Any]]:
     """Split one session into model-specific usage and cost contributions."""
     raw_events = session.get("usage_events")
-    events = [event for event in raw_events if isinstance(event, dict)] if isinstance(raw_events, list) else []
+    events = [event for event in raw_events if isinstance(event, dict)] if isinstance(raw_events, _EVENT_SEQUENCES) else []
     contributions: list[dict[str, Any]] = []
 
     if not events:
@@ -1479,7 +1482,7 @@ def _aggregate_usage_history(
         event_rows: list[tuple[dict[str, Any], datetime]] = []
         fallback_event_time = _session_timestamp(session, local_tz)
         raw_events = session.get("usage_events")
-        if isinstance(raw_events, list):
+        if isinstance(raw_events, _EVENT_SEQUENCES):
             for event in raw_events:
                 if not isinstance(event, dict):
                     continue
@@ -2027,7 +2030,7 @@ def _build_heatmap_daily(
         event_rows: list[tuple[dict[str, Any], datetime]] = []
         fallback_event_time = _session_timestamp(session, local_tz)
         raw_events = session.get("usage_events")
-        if isinstance(raw_events, list):
+        if isinstance(raw_events, _EVENT_SEQUENCES):
             for event in raw_events:
                 if not isinstance(event, dict):
                     continue
@@ -2615,6 +2618,25 @@ def _memoize_serialized_costs(session: UsageSession, serialized: dict[str, Any])
         serialized["_usage_bounds"] = (min(timestamps), max(timestamps))
 
 
+def _finalize_serialized_events(session: UsageSession, serialized: dict[str, Any]) -> None:
+    """Memoize event prices, then replace the per-call dicts with compact storage."""
+    _memoize_serialized_costs(session, serialized)
+    rows = serialized.get("usage_events")
+    if not rows:
+        return
+    try:
+        serialized["usage_events"] = CompactUsageEvents.pack(
+            (
+                (row, _event_call_count(row), _event_timing(serialized, row), _event_ttft(serialized, row))
+                for row in rows
+            ),
+            fallback_time=serialized.get("created_at") or serialized.get("start_time"),
+        )
+    except (OverflowError, TypeError, ValueError):
+        # A row outside the packed columns stays a plain dict list.
+        pass
+
+
 def _serialize_extracted_session(session: UsageSession) -> dict[str, Any]:
     """Convert a normalized session into the dashboard's stable JSON shape.
 
@@ -2642,7 +2664,7 @@ def _serialize_extracted_session(session: UsageSession) -> dict[str, Any]:
     serialized["cost_source"] = session.cost.source if session.cost is not None else "unavailable"
     if session.cost is not None:
         serialized["pricing_status"] = session.cost.source
-        _memoize_serialized_costs(session, serialized)
+        _finalize_serialized_events(session, serialized)
         return serialized
 
     usage = session.usage
@@ -2666,7 +2688,7 @@ def _serialize_extracted_session(session: UsageSession) -> dict[str, Any]:
     serialized["cost_uncached_usd"] = resolved.get("cost_uncached_usd") or 0.0
     serialized["savings_usd"] = resolved.get("savings_usd") or 0.0
     serialized["total_cost_usd"] = serialized["cost_cached_usd"]
-    _memoize_serialized_costs(session, serialized)
+    _finalize_serialized_events(session, serialized)
     return serialized
 
 
