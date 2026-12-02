@@ -18,7 +18,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Collection, Iterable
 from urllib.parse import quote
 
 from src.parsers.contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession
@@ -550,14 +550,19 @@ def _token_provenance(metadata: dict[str, Any], provider: str) -> dict[str, Any]
 def read_usage_sessions(
     provider: str,
     db_path: str | Path | None = None,
+    *,
+    session_ids: Collection[str] | None = None,
 ) -> list[UsageSession]:
     """Read normalized sessions for one provider without creating or migrating.
 
     Missing databases and older schemas return an empty list. If the provider
     column has not yet been added, existing rows are recognized only as legacy
-    Antigravity records; other providers never claim those rows.
+    Antigravity records; other providers never claim those rows. ``session_ids``
+    restricts the read to the given stored ids (``sessions.session_id``).
     """
     canonical = _canonical_provider(provider)
+    if session_ids is not None and not session_ids:
+        return []
     path = resolve_db_path(db_path)
     if not path.is_file():
         return []
@@ -573,16 +578,29 @@ def read_usage_sessions(
         selection = ", ".join(sorted(row_keys))
         has_provider = "provider" in session_columns
         if has_provider:
-            session_rows = connection.execute(
-                f"SELECT {selection} FROM sessions WHERE provider = ? ORDER BY timestamp, session_id",
-                (canonical,),
-            ).fetchall()
+            filters = ["provider = ?"]
+            filter_parameters: list[Any] = [canonical]
         elif canonical == "antigravity":
-            session_rows = connection.execute(
-                f"SELECT {selection} FROM sessions ORDER BY timestamp, session_id"
-            ).fetchall()
+            filters = []
+            filter_parameters = []
         else:
             return []
+        id_batches: list[list[str] | None] = [None]
+        if session_ids is not None:
+            stored_ids = list(session_ids)
+            id_batches = [stored_ids[offset:offset + 500] for offset in range(0, len(stored_ids), 500)]
+        session_rows: list[sqlite3.Row] = []
+        for batch in id_batches:
+            batch_filters = list(filters)
+            batch_parameters = list(filter_parameters)
+            if batch is not None:
+                batch_filters.append(f"session_id IN ({','.join('?' for _ in batch)})")
+                batch_parameters.extend(batch)
+            where = f" WHERE {' AND '.join(batch_filters)}" if batch_filters else ""
+            session_rows.extend(connection.execute(
+                f"SELECT {selection} FROM sessions{where} ORDER BY timestamp, session_id",
+                tuple(batch_parameters),
+            ).fetchall())
 
         if not session_rows:
             return []
@@ -658,6 +676,51 @@ def read_usage_sessions(
     except sqlite3.Error:
         # Readers must be safe against an absent or older optional database.
         return []
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def read_usage_session_markers(
+    provider: str,
+    *,
+    db_path: str | Path | None = None,
+) -> list[tuple[str, str, tuple]] | None:
+    """Return ``(stored_id, original_id, marker)`` per session, in read order.
+
+    The marker is ``(updated_at, event_count, max_event_id)`` from one query.
+    Event ids are reassigned whenever a session's events are rewritten and
+    folds can change events without touching ``updated_at``, so the pair is
+    needed to notice every change. Returns None when the database is missing
+    or unreadable so callers can fall back to a full read.
+    """
+    canonical = _canonical_provider(provider)
+    path = resolve_db_path(db_path)
+    if not path.is_file():
+        return None
+
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = _connect_read_only(path)
+        connection.execute("BEGIN")
+        rows = connection.execute(
+            "SELECT s.session_id, s.updated_at, COALESCE(e.n, 0) AS event_count, "
+            "COALESCE(e.m, 0) AS max_event_id "
+            "FROM sessions AS s LEFT JOIN ("
+            "SELECT session_id, COUNT(*) AS n, MAX(id) AS m FROM token_events "
+            "WHERE provider = ? GROUP BY session_id"
+            ") AS e ON e.session_id = s.session_id "
+            "WHERE s.provider = ? ORDER BY s.timestamp, s.session_id",
+            (canonical, canonical),
+        ).fetchall()
+        markers: list[tuple[str, str, tuple]] = []
+        for row in rows:
+            stored_id = str(row["session_id"] or "")
+            marker = (row["updated_at"], row["event_count"], row["max_event_id"])
+            markers.append((stored_id, _original_id(canonical, stored_id), marker))
+        return markers
+    except sqlite3.Error:
+        return None
     finally:
         if connection is not None:
             connection.close()

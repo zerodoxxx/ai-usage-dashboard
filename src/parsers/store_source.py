@@ -8,9 +8,13 @@ normalized sessions into ``src.usage_store``; these adapters only read them.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Iterable
+from typing import Collection, Iterable
 
 from .contracts import UsageSession
+
+
+def session_sort_key(session: UsageSession) -> str:
+    return str(session.activity_at or session.created_at or session.id)
 
 
 class StoreUsageSource:
@@ -39,20 +43,33 @@ class StoreUsageSource:
         self.aliases = tuple(aliases)
         self.usage_db_path = usage_db_path
 
+    def extract_session_markers(self) -> list[tuple[str, str, tuple]] | None:
+        from src.usage_store import read_usage_session_markers
+
+        return read_usage_session_markers(self.store_provider, db_path=self.usage_db_path)
+
+    def extract_sessions_by_ids(self, stored_ids: Collection[str]) -> list[UsageSession]:
+        from src.usage_store import read_usage_sessions
+
+        return self._tag_sessions(
+            read_usage_sessions(self.store_provider, db_path=self.usage_db_path, session_ids=stored_ids)
+        )
+
     def extract_sessions(self, root: str | Path | None = None) -> list[UsageSession]:
         from src.usage_store import read_usage_sessions
 
+        sessions = self._tag_sessions(read_usage_sessions(self.store_provider, db_path=self.usage_db_path))
+        sessions.sort(key=session_sort_key, reverse=True)
+        return sessions
+
+    def _tag_sessions(self, candidates: Iterable[object]) -> list[UsageSession]:
         sessions = []
-        for session in read_usage_sessions(self.store_provider, db_path=self.usage_db_path):
+        for session in candidates:
             if not isinstance(session, UsageSession):
                 continue
             session.tool = self.session_tool
             session.provider = self.provider
             sessions.append(session)
-        sessions.sort(
-            key=lambda s: str(s.activity_at or s.created_at or s.id),
-            reverse=True,
-        )
         return sessions
 
 
