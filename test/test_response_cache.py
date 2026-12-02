@@ -319,8 +319,33 @@ def test_response_cache_respects_byte_budget(monkeypatch):
     cache("d", 2)
     assert list(app_module._USAGE_RESPONSE_CACHE) == [("c",), ("b",), ("d",)]
     cache("c", 11)
-    assert list(app_module._USAGE_RESPONSE_CACHE) == [("b",), ("d",)]
-    assert sum(len(item.body) for item in app_module._USAGE_RESPONSE_CACHE.values()) == 4
+    assert list(app_module._USAGE_RESPONSE_CACHE) == [("c",), ("b",), ("d",)]
+    assert sum(len(item.body) for item in app_module._USAGE_RESPONSE_CACHE.values()) == 10
+
+
+def test_oversize_body_keeps_prior_entry_for_view(monkeypatch):
+    monkeypatch.setattr(app_module, "_USAGE_RESPONSE_CACHE", app_module.OrderedDict())
+    monkeypatch.setattr(app_module, "_USAGE_RESPONSE_CACHE_BYTES", 10)
+    key = app_module.UsageCacheKey(("a",), (), (), 1)
+    prior = app_module._UsageResponse(key, {}, b"x" * 4, '"prior"')
+    oversize = app_module._UsageResponse(key, {}, b"x" * 11, '"oversize"')
+
+    app_module._cache_usage_response(prior)
+    app_module._cache_usage_response(oversize)
+
+    assert app_module._USAGE_RESPONSE_CACHE[("a",)] is prior
+
+
+def test_sessions_refresh_failure_returns_structured_error(monkeypatch) -> None:
+    def refresh_fails():
+        raise RuntimeError("pricing offline")
+
+    monkeypatch.setattr(app_module, "refresh_pricing", refresh_fails)
+    with TestClient(app_module.app) as client:
+        response = client.get("/api/usage/sessions?tool=codex&time_range=all")
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Error loading sessions: pricing offline"}
 
 
 def test_resolve_memo_matches_uncached_and_tracks_catalog_changes() -> None:

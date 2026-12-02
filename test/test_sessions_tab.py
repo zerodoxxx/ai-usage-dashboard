@@ -198,7 +198,7 @@ async function run(scenario) {
     // Next is in flight at offset 100 when a poll's background refresh supersedes it and fails.
     listeners['sessions-next:click']();
     await flush();
-    usageScript.push({ status: 'not-modified' });
+    usageScript.push(ok('U0', '"U0"'));
     await firePoll();
     steps.refreshOffset = sessionCalls[sessionCalls.length - 1].params.offset;
     steps.nextAborted = sessionCalls[1].signal.aborted;
@@ -213,7 +213,7 @@ async function run(scenario) {
       nextDisabled: elementsById['sessions-next'].disabled,
     };
     // The next refresh asks for the shown page again, and success clears the note.
-    usageScript.push({ status: 'not-modified' });
+    usageScript.push(ok('U1', '"U1"'));
     await firePoll();
     steps.retryOffset = sessionCalls[sessionCalls.length - 1].params.offset;
     await respond(sessionCalls.length - 1, makePage('P0b', 0, 100, 1234));
@@ -260,7 +260,7 @@ async function run(scenario) {
     busy: elementsById['sessions-table-body'].attributes['aria-busy'] || null,
   };
 
-  // Next page, then a poll (304) keeps the offset and refetches the open tab.
+  // Next page. A 304 poll leaves the open tab alone; a 200 poll keeps the offset and refetches it.
   listeners['sessions-next:click']();
   await flush();
   steps.nextCall = sessionCalls[1].params;
@@ -268,6 +268,9 @@ async function run(scenario) {
   await respond(1, makePage('P1', 100));
   steps.secondPage = elementsById['sessions-range'].textContent;
   usageScript.push({ status: 'not-modified' });
+  await firePoll();
+  steps.notModifiedCalls = sessionCalls.length;
+  usageScript.push(ok('U2', '"U2"'));
   await firePoll();
   steps.pollRefresh = { calls: sessionCalls.length, params: sessionCalls[2].params };
   await respond(2, makePage('P1b', 100));
@@ -281,7 +284,7 @@ async function run(scenario) {
   await respond(3, makePage('F0', 0));
 
   // The page empties beneath the reader (total shrank to 90): step back to the last page.
-  usageScript.push({ status: 'not-modified' });
+  usageScript.push(ok('U3', '"U3"'));
   await firePoll();
   listeners['sessions-next:click']();
   await flush();
@@ -315,9 +318,9 @@ async function run(scenario) {
   steps.superseded.rendered = renderedPages.slice(renderedBefore).map((page) => page.marker);
 
   // Two refreshes of the same page: only the newest answer is committed, even if it lands first.
-  usageScript.push({ status: 'not-modified' });
+  usageScript.push(ok('U4', '"U4"'));
   await firePoll();
-  usageScript.push({ status: 'not-modified' });
+  usageScript.push(ok('U5', '"U5"'));
   await firePoll();
   const olderIndex = sessionCalls.length - 2;
   const newerIndex = sessionCalls.length - 1;
@@ -365,14 +368,14 @@ async function run(scenario) {
   steps.errorPagerHidden = elementsById['sessions-pager'].hidden;
 
   // Recover with a valid page, then fail a background refresh: the rows stay, a note appears.
-  usageScript.push({ status: 'not-modified' });
+  usageScript.push(ok('U6', '"U6"'));
   await firePoll();
   await respond(sessionCalls.length - 1, makePage('R', 0, 100, 120));
   steps.recovered = {
     html: elementsById['sessions-table-body'].innerHTML,
     noteHidden: elementsById['sessions-note'].hidden,
   };
-  usageScript.push({ status: 'not-modified' });
+  usageScript.push(ok('U7', '"U7"'));
   await firePoll();
   sessionCalls[sessionCalls.length - 1].pending.reject(new Error('refresh failed'));
   await flush();
@@ -397,7 +400,7 @@ async function run(scenario) {
   };
 
   // The next successful refresh (same offset as the shown page) clears the note.
-  usageScript.push({ status: 'not-modified' });
+  usageScript.push(ok('U8', '"U8"'));
   await firePoll();
   steps.retryOffset = sessionCalls[sessionCalls.length - 1].params.offset;
   await respond(sessionCalls.length - 1, makePage('R2', 0, 100, 120));
@@ -479,7 +482,9 @@ def test_paging_and_polls_preserve_the_offset_and_step_back_on_empty_pages() -> 
     assert steps["nextCall"]["offset"] == 100
     assert steps["nextLocked"] is True
     assert steps["secondPage"] == "101–200 of 250"
-    # A completed poll (even a 304) refetches the open tab at the same offset.
+    # A 304 poll (store unchanged) never refetches the open tab.
+    assert steps["notModifiedCalls"] == 2
+    # A poll that renders (200) refetches the open tab at the same offset.
     assert steps["pollRefresh"]["calls"] == 3
     assert steps["pollRefresh"]["params"]["offset"] == 100
     # Filters reset to the first page and use the newly applied range.

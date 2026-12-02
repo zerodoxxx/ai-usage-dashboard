@@ -89,17 +89,18 @@ def _etag_matches(if_none_match: str | None, etag: str) -> bool:
 def _cache_usage_response(entry: _UsageResponse) -> None:
     view = entry.key.view
     with _USAGE_RESPONSE_CACHE_LOCK:
-        _USAGE_RESPONSE_CACHE.pop(view, None)
+        # The prior entry must survive an oversize body so allow_stale polls still have a body to serve.
         if len(entry.body) > _USAGE_RESPONSE_CACHE_BYTES:
             return
 
+        _USAGE_RESPONSE_CACHE.pop(view, None)
         _USAGE_RESPONSE_CACHE[view] = entry
         body_bytes = sum(len(item.body) for item in _USAGE_RESPONSE_CACHE.values())
         while len(_USAGE_RESPONSE_CACHE) > _USAGE_RESPONSE_CACHE_LIMIT or body_bytes > _USAGE_RESPONSE_CACHE_BYTES:
             # Prefer retaining views that are serving stale data during refresh.
-            oldest = next(iter(_USAGE_RESPONSE_CACHE))
+            oldest = next(key for key in _USAGE_RESPONSE_CACHE if key != view)
             victim = next(
-                (key for key in _USAGE_RESPONSE_CACHE if key not in _USAGE_RESPONSE_JOBS),
+                (key for key in _USAGE_RESPONSE_CACHE if key != view and key not in _USAGE_RESPONSE_JOBS),
                 oldest,
             )
             body_bytes -= len(_USAGE_RESPONSE_CACHE.pop(victim).body)
@@ -501,8 +502,8 @@ def api_usage_sessions(
     limit: int = Query(default=100, ge=1, le=100, description="Maximum sessions to return."),
 ) -> Response:
     """Return one page of sessions, searched and sorted across the whole store."""
-    refresh_pricing()
     try:
+        refresh_pricing()
         payload = get_tool_sessions(
             tool, time_range=time_range, start=start, end=end, q=q, offset=offset, limit=limit,
         )
@@ -516,8 +517,11 @@ def api_usage_sessions(
 @app.get("/api/pricing")
 def api_pricing() -> dict[str, Any]:
     """Return active model rates ($/1M tokens) and provenance metadata."""
-    refresh_pricing()
-    return active_pricing_payload(refresh=False)
+    try:
+        refresh_pricing()
+        return active_pricing_payload(refresh=False)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error loading pricing: {e}")
 
 
 @app.get("/api/health")

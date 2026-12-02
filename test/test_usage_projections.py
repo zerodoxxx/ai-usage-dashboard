@@ -195,3 +195,61 @@ def test_sessions_page_skips_dashboard_aggregation(monkeypatch, seeded_store):
     page["sessions"][0]["metadata"]["page_test"] = "mutated"
     fresh = aggregator.get_tool_sessions(time_range="all", limit=1)
     assert "page_test" not in fresh["sessions"][0]["metadata"]
+
+
+@pytest.fixture
+def two_store_sources(monkeypatch):
+    from src.parsers.store_source import claude_store_source, codex_store_source
+
+    write_usage_sessions("codex", [_session("codex", "codex-1", [(RECENT, None)], model="gpt-6-luna")])
+    write_usage_sessions("claude-code", [_session("claude-code", "claude-1", [(RECENT, None)], model="claude-test-model")])
+    monkeypatch.setattr(aggregator, "_SESSION_ENTRY_CACHE", {})
+    catalog = aggregator.PRICING_CATALOG
+    monkeypatch.setattr(catalog, "_version", catalog._version)  # restored after the test
+    return [codex_store_source(), claude_store_source()]
+
+
+def _bump_catalog() -> None:
+    aggregator.PRICING_CATALOG._version += 1
+
+
+def test_incremental_read_accepts_the_last_allowed_repricing_pass(monkeypatch, two_store_sources):
+    fetches = Mock(wraps=aggregator._fetch_stale_sessions)
+    monkeypatch.setattr(aggregator, "_fetch_stale_sessions", fetches)
+    real_apply = aggregator.apply_used_model_rates
+
+    def apply(models):
+        real_apply(models)
+        # Fetches 2..5 each supersede the other chunk's pricing context; fetch 6 is the final allowed pass and settles.
+        if models and 2 <= fetches.call_count <= 1 + aggregator._MAX_PRICING_PASSES:
+            _bump_catalog()
+
+    monkeypatch.setattr(aggregator, "apply_used_model_rates", apply)
+
+    result = aggregator._read_priced_sessions_incremental(two_store_sources)
+
+    assert result is not None
+    assert {session["id"] for session in result} == {"codex-1", "claude-1"}
+    assert fetches.call_count == 2 + aggregator._MAX_PRICING_PASSES
+
+
+def test_incremental_read_learns_models_up_front_across_sources(monkeypatch, two_store_sources):
+    fetches = Mock(wraps=aggregator._fetch_stale_sessions)
+    monkeypatch.setattr(aggregator, "_fetch_stale_sessions", fetches)
+    real_apply = aggregator.apply_used_model_rates
+    discovered: set[str] = set()
+
+    def apply(models):
+        real_apply(models)
+        new = {model for _provider, model in models} - discovered
+        if new:
+            discovered.update(new)
+            _bump_catalog()  # a newly discovered model changes the catalog
+
+    monkeypatch.setattr(aggregator, "apply_used_model_rates", apply)
+
+    result = aggregator._read_priced_sessions_incremental(two_store_sources)
+
+    assert result is not None
+    assert len(result) == 2
+    assert fetches.call_count == 2  # one fetch per stale session, no repricing pass

@@ -324,7 +324,6 @@
         } else {
           markUsageSynced('');
         }
-        refreshSessionsAfterUsage();
         return;
       }
       if (result.status !== 'ok') {
@@ -922,7 +921,7 @@
     }
   }
 
-  /** Refetch the open Sessions tab after the dashboard summary settled (rendered or 304). */
+  /** Refetch the open Sessions tab after the dashboard summary settled (rendered). */
   function refreshSessionsAfterUsage() {
     if (!sessionsCanFetch()) return;
     fetchSessions().catch((err) => console.error('Error refreshing sessions:', err));

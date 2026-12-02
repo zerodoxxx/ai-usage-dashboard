@@ -2920,9 +2920,10 @@ def _read_priced_sessions_incremental(sources) -> list[dict[str, Any]] | None:
     # Cached entries priced the models they hold; apply those rates up front.
     apply_used_model_rates({model for entry in entries.values() for model in entry.used_models})
 
-    if len(stale) > _STALE_FETCH_CHUNK:
-        # Learn every model before the first chunk so one rate application covers
-        # the whole read instead of repricing finished chunks after each discovery.
+    if len(stale) > _STALE_FETCH_CHUNK or len({id(sources_by_key[key]) for key, _ in stale}) > 1:
+        # Chunks are formed per source, so this is more than one chunk. Learn every
+        # model before the first chunk so one rate application covers the whole
+        # read instead of repricing finished chunks after each discovery.
         for source in sources:
             models = source.extract_used_models()
             if models:
@@ -2974,7 +2975,9 @@ def _read_priced_sessions_incremental(sources) -> list[dict[str, Any]] | None:
             return None
         ctx_applied = _session_entry_context()
     else:
-        return None
+        # The last allowed pass was never checked at the top of an iteration.
+        if any(entry.ctx != ctx_applied for entry in entries.values()):
+            return None
 
     if _session_entry_context() == ctx_applied:
         for source, db_path, _keys in plans:
