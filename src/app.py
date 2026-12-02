@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import sqlite3
 from collections import OrderedDict
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
@@ -67,10 +68,27 @@ async def _sync_t3_agy(capture: T3AntigravityCapture, stop: asyncio.Event) -> No
             continue
 
 
+def _prewarm_usage_caches() -> None:
+    # Same order as api_usage so the pricing revision matches the first request.
+    refresh_pricing()
+    get_tool_usage("all", time_range="all")
+
+
+async def _prewarm_usage() -> None:
+    try:
+        await asyncio.to_thread(_prewarm_usage_caches)
+    except Exception as exc:
+        logger.warning("Usage cache prewarm failed: %s", exc)
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     stop = asyncio.Event()
     sync = asyncio.create_task(_sync_t3_agy(T3AntigravityCapture(), stop))
+    prewarm: asyncio.Task[None] | None = None
+    # Never awaited before yield: the cold store read must not delay serving.
+    if os.environ.get("AI_USAGE_PREWARM", "1") != "0":
+        prewarm = asyncio.create_task(_prewarm_usage())
     try:
         yield
     finally:
@@ -79,6 +97,11 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
             await sync
         except Exception:
             logger.exception("T3 Code Antigravity usage sync stopped with an error")
+        if prewarm is not None and not prewarm.done():
+            # The worker thread cannot be interrupted; cancelling only stops us waiting on it.
+            prewarm.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await prewarm
 
 
 app = FastAPI(

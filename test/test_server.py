@@ -113,6 +113,44 @@ def test_dashboard_lifespan_retries_t3_antigravity_sync(tmp_path, monkeypatch) -
     assert session["estimated"] is False
 
 
+def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
+    calls: list[tuple] = []
+    monkeypatch.setattr(app_module, "refresh_pricing", lambda: calls.append(("refresh_pricing",)))
+
+    async def run_lifespan() -> None:
+        loop = asyncio.get_running_loop()
+        warmed = asyncio.Event()
+
+        def get_tool_usage(tool, **kwargs) -> None:
+            calls.append(("get_tool_usage", tool, kwargs))
+            loop.call_soon_threadsafe(warmed.set)
+
+        monkeypatch.setattr(app_module, "get_tool_usage", get_tool_usage)
+        async with app_module.app.router.lifespan_context(app_module.app):
+            await asyncio.wait_for(warmed.wait(), timeout=5)
+
+    asyncio.run(run_lifespan())
+    assert calls == [("refresh_pricing",), ("get_tool_usage", "all", {"time_range": "all"})]
+
+
+def test_dashboard_lifespan_skips_usage_prewarm_when_disabled(monkeypatch) -> None:
+    monkeypatch.setenv("AI_USAGE_PREWARM", "0")
+    prewarm_started: list[str] = []
+
+    async def record_prewarm() -> None:
+        prewarm_started.append("prewarm")
+
+    monkeypatch.setattr(app_module, "_prewarm_usage", record_prewarm)
+
+    async def run_lifespan() -> None:
+        async with app_module.app.router.lifespan_context(app_module.app):
+            # One loop turn lets a task created by the lifespan run its first step.
+            await asyncio.sleep(0)
+
+    asyncio.run(run_lifespan())
+    assert prewarm_started == []
+
+
 TEST_HOST = "127.0.0.1"
 TEST_PORT = 8799
 BASE_URL = f"http://{TEST_HOST}:{TEST_PORT}"
