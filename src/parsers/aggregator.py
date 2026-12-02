@@ -21,7 +21,7 @@ from ..pricing import (
     calculate_cost_strict,
 )
 from ..timezones import local_timezone, timezone_name
-from .contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession, cache_hit_rate
+from .contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession, UsageSource, cache_hit_rate
 from .source_registry import SOURCE_REGISTRY, SourceRegistry, normalize_source_key
 from .store_source import (
     StoreUsageSource, antigravity_store_source, claude_store_source, codex_store_source, session_sort_key,
@@ -206,6 +206,10 @@ def _strip_usage_events(session: dict[str, Any]) -> dict[str, Any]:
     public_session.pop("usage_events", None)
     public_session.pop("_usage_bounds", None)
     return public_session
+
+
+def _session_response_sort_key(session: dict[str, Any]) -> str:
+    return str(session.get("activity_at") or session.get("created_at") or session.get("start_time") or "")
 
 
 def _event_metrics(event: dict[str, Any]) -> tuple[int, int, int, int, int, int]:
@@ -1222,12 +1226,7 @@ def _aggregate_usage_history(
     """Accumulate session, model, and sparse calendar data from usage events."""
     local_tz = reference_now.tzinfo
     sessions_combined = [s for s in sessions if isinstance(s, dict)]
-    sessions_combined.sort(
-        key=lambda s: str(
-            s.get("activity_at") or s.get("created_at") or s.get("start_time") or ""
-        ),
-        reverse=True,
-    )
+    sessions_combined.sort(key=_session_response_sort_key, reverse=True)
 
     models_map: dict[tuple[str, str], dict[str, Any]] = {}
     model_statuses: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -2157,6 +2156,22 @@ def _get_fixed_range_usage(
         return cached[0].copy(), cached[1]
 
 
+def _project_tool_costs(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    totals: dict[tuple[str, str], float] = {}
+    for session in sessions:
+        key = (str(session.get("tool") or ""), str(session.get("provider") or ""))
+        raw_cost = session.get("cost_cached_usd")
+        if raw_cost is None:
+            raw_cost = session.get("est_cost_cached_usd")
+        cost = float(raw_cost or 0.0)
+        # The donut uses the last tool it encounters for each displayed group.
+        totals[key] = totals.pop(key, 0.0) + (cost if math.isfinite(cost) else 0.0)
+    return [
+        {"tool": tool, "provider": provider, "cost_cached_usd": cost}
+        for (tool, provider), cost in totals.items()
+    ]
+
+
 def _filter_usage_data(
     data: dict[str, Any],
     time_range: str,
@@ -2165,6 +2180,7 @@ def _filter_usage_data(
     end: str | None = None,
     *,
     snapshot: _PricedSessions | None = None,
+    include_sessions: bool = True,
 ) -> dict[str, Any]:
     """Apply a time range and rebuild all derived metrics."""
     normalized = _normalize_time_range(time_range)
@@ -2247,6 +2263,8 @@ def _filter_usage_data(
     result["analytics"] = analytics if analytics is not None else _build_analytics(
         result, normalized, source_sessions, analytics_now, start, end
     )
+    if not include_sessions:
+        result["tool_costs"] = _project_tool_costs(result.pop("sessions"))
     # Library callers can mutate the returned payload without touching cached aggregates.
     return deepcopy(result) if uses_cache else result
 
@@ -2672,6 +2690,17 @@ def _source_roots(
     return roots
 
 
+def _resolve_usage_sources(tool: str, registry: SourceRegistry) -> tuple[str, tuple[UsageSource, ...]]:
+    normalized = normalize_source_key(tool or "all")
+    if normalized == "all":
+        return normalized, registry.list_sources()
+    source = registry.lookup(normalized)
+    if source is None:
+        supported = ", ".join(("all", *registry.keys()))
+        raise ValueError(f"Unsupported tool: {tool!r}. Expected one of: {supported}.")
+    return normalize_source_key(source.key), (source,)
+
+
 def _store_file_stats(path: Path) -> tuple[Any, ...]:
     stats = []
     for candidate in (path, Path(str(path) + "-wal")):
@@ -2712,6 +2741,7 @@ class UsageCacheKey(NamedTuple):
 
 def usage_cache_key(
     tool: str = "all", time_range: str = "all", start: str | None = None, end: str | None = None,
+    *, include_sessions: bool = True,
 ) -> UsageCacheKey | None:
     """Identify an HTTP view and the inputs used to compute its response."""
     from ..usage_store import read_store_health
@@ -2721,16 +2751,7 @@ def usage_cache_key(
     if normalized_range == "custom":
         start_dt, end_dt = _parse_custom_range(start, end)
         bounds = (start_dt.date(), end_dt.date() if end else None)
-    normalized_tool = normalize_source_key(tool or "all")
-    if normalized_tool == "all":
-        sources = DEFAULT_SOURCE_REGISTRY.list_sources()
-    else:
-        source = DEFAULT_SOURCE_REGISTRY.lookup(normalized_tool)
-        if source is None:
-            supported = ", ".join(("all", *DEFAULT_SOURCE_REGISTRY.keys()))
-            raise ValueError(f"Unsupported tool: {tool!r}. Expected one of: {supported}.")
-        sources = (source,)
-        normalized_tool = normalize_source_key(source.key)
+    normalized_tool, sources = _resolve_usage_sources(tool, DEFAULT_SOURCE_REGISTRY)
     health = read_store_health()
     if not health["database_exists"] or not health["readable"]:
         return None
@@ -2746,7 +2767,10 @@ def usage_cache_key(
     # Keep cached responses separate across store paths, source registrations,
     # filters and timezones, so stale data still belongs to the requested view.
     source_paths = tuple((source, path) for source, path, *_ in signature)
-    view = (normalized_tool, normalized_range, bounds, timezone_name(local_timezone()), health["path"], source_paths)
+    view = (
+        normalized_tool, normalized_range, bounds, timezone_name(local_timezone()),
+        health["path"], source_paths, include_sessions,
+    )
     store = (*signature, health_stats)
     # Even all/custom responses include a moving analytics window or a current
     # heatmap. This also handles local midnight and month rollover.
@@ -2916,6 +2940,11 @@ def _discard_superseded_snapshots(key: tuple[Any, ...]) -> None:
 
 
 def _read_cached_priced_sessions(sources, roots) -> tuple[list[dict[str, Any]], _PricedSessions | None]:
+    from ..usage_store import read_store_health
+
+    if not read_store_health()["readable"]:
+        return _read_priced_sessions(sources, roots), None
+
     with _SESSION_CACHE_LOCK:
         signature = _store_signature(sources)
         if signature is not None:
@@ -2951,6 +2980,7 @@ def get_tool_usage(
     registry: SourceRegistry | None = None,
     start: str | None = None,
     end: str | None = None,
+    include_sessions: bool = True,
 ) -> dict[str, Any]:
     """Extract and aggregate usage through registered provider adapters.
 
@@ -2959,6 +2989,8 @@ def get_tool_usage(
     ``time_range=custom`` requires a local-calendar ``start`` date
     (YYYY-MM-DD); the optional ``end`` date is inclusive and defaults to the
     current instant in the dashboard timezone.
+    Set ``include_sessions=False`` to return per-tool costs in place of session
+    rows while keeping the full analytics.
     """
     from ..usage_store import get_usage_store_status, read_store_health
 
@@ -2966,27 +2998,10 @@ def get_tool_usage(
     if time_range_normalized == "custom":
         # Validate early so callers get a 400 before expensive parsing.
         _parse_custom_range(start, end)
-    tool_normalized = normalize_source_key(tool or "all")
     active_registry = registry or DEFAULT_SOURCE_REGISTRY
-
-    if tool_normalized == "all":
-        sources = active_registry.list_sources()
-        result_tool = "all"
-    else:
-        source = active_registry.lookup(tool_normalized)
-        if source is None:
-            supported = ", ".join(("all", *active_registry.keys()))
-            raise ValueError(
-                f"Unsupported tool: {tool!r}. Expected one of: {supported}."
-            )
-        sources = (source,)
-        result_tool = normalize_source_key(source.key)
-
+    result_tool, sources = _resolve_usage_sources(tool, active_registry)
     roots = _source_roots(codex_dir, agy_dir, claude_dir, source_dirs, active_registry)
-    if read_store_health()["readable"]:
-        sessions, snapshot = _read_cached_priced_sessions(sources, roots)
-    else:
-        sessions, snapshot = _read_priced_sessions(sources, roots), None
+    sessions, snapshot = _read_cached_priced_sessions(sources, roots)
 
     result = _filter_usage_data(
         {"tool": result_tool, "sessions": sessions},
@@ -2994,6 +3009,7 @@ def get_tool_usage(
         start=start,
         end=end,
         snapshot=snapshot,
+        include_sessions=include_sessions,
     )
     store = read_store_health()
     store["providers"] = {}
@@ -3016,3 +3032,41 @@ def get_tool_usage(
             }
     result["store"] = store
     return result
+
+
+def get_tool_sessions(
+    tool: str = "all",
+    *,
+    time_range: str = "30d",
+    start: str | None = None,
+    end: str | None = None,
+    q: str = "",
+    offset: int = 0,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Return a page of matching sessions and the total before pagination."""
+    normalized = _normalize_time_range(time_range)
+    if normalized == "custom":
+        _parse_custom_range(start, end)
+    if offset < 0 or limit < 0:
+        raise ValueError("Session offset and limit must be non-negative.")
+
+    result_tool, sources = _resolve_usage_sources(tool, DEFAULT_SOURCE_REGISTRY)
+    sessions, _ = _read_cached_priced_sessions(sources, {})
+    query = q.strip().lower()
+    if query:
+        sessions = [
+            session for session in sessions
+            if any(query in str(session.get(field) or "").lower() for field in ("title", "model", "tool", "id"))
+        ]
+    selected = _filter_sessions(sessions, normalized, start=start, end=end)
+    selected.sort(key=_session_response_sort_key, reverse=True)
+    return {
+        "tool": result_tool,
+        "time_range": normalized,
+        "timezone": timezone_name(local_timezone()),
+        "sessions": [deepcopy(_strip_usage_events(session)) for session in selected[offset:offset + limit]],
+        "total": len(selected),
+        "offset": offset,
+        "limit": limit,
+    }
