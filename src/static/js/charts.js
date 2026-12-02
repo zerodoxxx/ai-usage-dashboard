@@ -260,6 +260,11 @@
     palette = next;
   }
 
+  // Canvas backing stores above 2x add GPU memory and fill cost without visible gain on Retina.
+  function cappedDpr() {
+    return Math.min(window.devicePixelRatio || 1, 2);
+  }
+
   function applyChartDefaults() {
     if (typeof Chart === 'undefined') return;
     const defaults = Chart.defaults;
@@ -272,6 +277,7 @@
     defaults.borderColor = palette.line;
     defaults.responsive = true;
     defaults.maintainAspectRatio = false;
+    defaults.devicePixelRatio = cappedDpr();
     defaults.plugins.legend.display = false;
     defaults.plugins.tooltip.enabled = false;
     defaults.elements.line.borderDash = [];
@@ -282,6 +288,23 @@
       duration: 520,
       easing: 'easeOutCubic',
     };
+  }
+
+  // Chart.js only re-reads devicePixelRatio on window resize, so a display move that changes the
+  // capped ratio needs its own media query. The listener is one-shot and re-armed for the new ratio.
+  function watchDevicePixelRatio() {
+    if (typeof Chart === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const query = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+    if (!query.addEventListener) return;
+    query.addEventListener('change', () => {
+      Chart.defaults.devicePixelRatio = cappedDpr();
+      Object.values(charts).forEach((inst) => {
+        if (!inst || !inst.chart) return;
+        inst.chart.options.devicePixelRatio = cappedDpr();
+        inst.chart.resize();
+      });
+      watchDevicePixelRatio();
+    }, { once: true });
   }
 
   function refreshTheme() {
@@ -2240,6 +2263,7 @@
     } catch {
       /* matchMedia unavailable */
     }
+    watchDevicePixelRatio();
     window.addEventListener('scroll', () => hideTooltip(), { passive: true });
     if (document.fonts && document.fonts.ready) {
       // Canvas text needs the web font before the first measured draw; redraw once it is ready.

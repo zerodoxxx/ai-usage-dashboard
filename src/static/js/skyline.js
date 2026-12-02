@@ -779,6 +779,11 @@
     };
   }
 
+  // Backing stores above 2x cost GPU memory and fill time with no visible gain on Retina.
+  function cappedDpr() {
+    return Math.min(window.devicePixelRatio || 1, 2);
+  }
+
   function syncCanvasSize() {
     if (!dom.canvas || !dom.stage) return false;
     const width = dom.stage.clientWidth;
@@ -788,7 +793,7 @@
       state.height = 0;
       return false;
     }
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = cappedDpr();
     const bitmapW = Math.round(width * dpr);
     const bitmapH = Math.round(height * dpr);
     if (dom.canvas.width !== bitmapW || dom.canvas.height !== bitmapH) {
