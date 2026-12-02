@@ -82,7 +82,6 @@ def test_dashboard_lifespan_retries_t3_antigravity_sync(tmp_path, monkeypatch) -
     }])
     monkeypatch.setenv("T3CODE_HOME", str(t3_home))
     monkeypatch.setattr(app_module, "refresh_pricing", lambda: None)
-    monkeypatch.setattr(app_module, "_T3_AGY_SYNC_INTERVAL_SECONDS", 0.01)
     original_sync = app_module.T3AntigravityCapture.sync
 
     async def start_and_wait_for_import() -> None:
@@ -94,6 +93,7 @@ def test_dashboard_lifespan_retries_t3_antigravity_sync(tmp_path, monkeypatch) -
             nonlocal first_attempt
             if first_attempt:
                 first_attempt = False
+                capture.next_sync_delay_seconds = 0.01
                 raise sqlite3.OperationalError("database is locked")
             count = original_sync(capture)
             if count:
@@ -115,16 +115,18 @@ def test_dashboard_lifespan_retries_t3_antigravity_sync(tmp_path, monkeypatch) -
 
 
 def test_prewarm_usage_caches_prioritizes_the_dashboard_default(monkeypatch) -> None:
-    calls: list[tuple[str, str]] = []
+    calls: list[tuple[str, str, bool, bool]] = []
 
-    def get_usage_response(tool: str, time_range: str, *, include_sessions: bool = True) -> bytes:
-        calls.append((tool, time_range, include_sessions))
+    def get_usage_response(
+        tool: str, time_range: str, *, include_sessions: bool = True, include_window_bounds: bool = True,
+    ) -> bytes:
+        calls.append((tool, time_range, include_sessions, include_window_bounds))
         return b"{}"
 
     monkeypatch.setattr(app_module, "_get_usage_response", get_usage_response)
     app_module._prewarm_usage_caches()
 
-    assert calls == [("all", "30d", False), ("all", "all", False)]
+    assert calls == [("all", "30d", False, False)]
 
 
 def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
@@ -162,8 +164,9 @@ def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
 
     asyncio.run(run_lifespan())
     with TestClient(app_module.app) as client:
-        dashboard_response = client.get("/api/usage?tool=all&time_range=30d&view=summary")
-        response = client.get("/api/usage?view=summary")
+        dashboard_response = client.get("/api/usage?tool=all&time_range=30d&view=summary&include_window_bounds=false")
+        response = client.get("/api/usage?view=summary&include_window_bounds=false")
+        assert [call[2]["time_range"] for call in calls if call[0] == "get_tool_usage"] == ["30d"]
         all_time_response = client.get("/api/usage?time_range=all&view=summary")
     assert dashboard_response.status_code == 200
     dashboard_usage = dashboard_response.json()
@@ -178,15 +181,7 @@ def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
     all_time_usage = all_time_response.json()
     assert all_time_usage["time_range"] == "all"
     assert all_time_usage["summary"]["session_count"] == 1
-    assert calls == [
-        ("refresh_pricing",),
-        ("get_tool_usage", "all", {"time_range": "30d", "start": None, "end": None, "include_sessions": False}),
-        ("refresh_pricing",),
-        ("get_tool_usage", "all", {"time_range": "all", "start": None, "end": None, "include_sessions": False}),
-        ("refresh_pricing",),
-        ("refresh_pricing",),
-        ("refresh_pricing",),
-    ]
+    assert [call[2]["time_range"] for call in calls if call[0] == "get_tool_usage"] == ["30d", "all"]
 
 
 def test_dashboard_lifespan_skips_usage_prewarm_when_disabled(monkeypatch) -> None:

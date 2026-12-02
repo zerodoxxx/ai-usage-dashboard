@@ -1,0 +1,184 @@
+"""Exercise the detached launcher with a temporary Conda environment and server."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from textwrap import dedent
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+pytestmark = pytest.mark.skipif(
+    any(shutil.which(command) is None for command in ("bash", "curl", "lsof", "shlock")),
+    reason="launcher requires the macOS command-line tools",
+)
+
+
+@pytest.fixture
+def launcher(tmp_path):
+    project = tmp_path / "test checkout"
+    project.mkdir()
+    for script in ("launch.sh", "launch_background.sh"):
+        shutil.copy2(ROOT / script, project)
+
+    conda_base = tmp_path / "conda"
+    env_bin = conda_base / "envs" / "ai-usage-dashboard" / "bin"
+    env_bin.mkdir(parents=True)
+    (env_bin / "python").symlink_to(sys.executable)
+
+    (project / "requirements.txt").write_text("test-package==1\n", encoding="utf-8")
+    pip = project / "pip"
+    pip.mkdir()
+    (pip / "__init__.py").touch()
+    (pip / "__main__.py").write_text(
+        'import os\n'
+        'import time\n'
+        'from pathlib import Path\n'
+        'if os.environ.get("TEST_WAIT_IN_PIP"):\n'
+        '    Path("pip-running").write_text(str(os.getpid()))\n'
+        '    time.sleep(30)\n'
+        'with Path("pip.log").open("a") as log:\n'
+        '    log.write(Path("requirements.txt").read_text())\n',
+        encoding="utf-8",
+    )
+    (project / "run.py").write_text(
+        dedent(
+            """
+            import os
+            import sys
+            import json
+            from http.server import BaseHTTPRequestHandler, HTTPServer
+            from pathlib import Path
+
+            class Handler(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200 if self.path == "/api/health" else 404)
+                    self.end_headers()
+
+            with Path("servers.log").open("a") as log:
+                log.write(json.dumps([os.getpid(), os.environ.get("AI_USAGE_PREWARM")]) + "\\n")
+
+            HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
+            """
+        ),
+        encoding="utf-8",
+    )
+    state = tmp_path / "state"
+    env = {
+        **os.environ,
+        "AI_USAGE_CONDA_BASE": str(conda_base),
+        "AI_USAGE_DASHBOARD_STATE_DIR": str(state),
+        "DASHBOARD_NICE": "0",
+    }
+    env.pop("AI_USAGE_PREWARM", None)
+
+    def run(*args, wait=True, **env_overrides):
+        command = ["bash", str(project / "launch_background.sh"), *args]
+        launch_env = {**env, **env_overrides}
+        if not wait:
+            return subprocess.Popen(
+                command, cwd=project, env=launch_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        return subprocess.run(
+            command,
+            cwd=project,
+            env=launch_env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+
+    yield run, project, state
+    run("--stop")
+
+
+def test_reuse_restart_and_sync_only_changed_requirements(launcher):
+    run, project, state = launcher
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    started = run("--port", str(port), "--no-browser")
+    assert started.returncode == 0, started.stderr
+    old_pid, prewarm = json.loads((project / "servers.log").read_text())
+    assert prewarm == "0"
+
+    # An installation from the previous launcher only records the PID.
+    (state / "dashboard.pid").write_text(str(old_pid), encoding="utf-8")
+    status = run("--status")
+    assert status.returncode == 0, status.stderr
+    assert f"http://127.0.0.1:{port}" in status.stdout
+
+    reused = run("--no-browser")
+    assert reused.returncode == 0, reused.stderr
+    assert f"PID {old_pid}" in reused.stdout
+    assert len((project / "servers.log").read_text().splitlines()) == 1
+    assert (project / "pip.log").read_text().splitlines() == ["test-package==1"]
+
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        conflict = run("--restart", "--port", str(occupied.getsockname()[1]), "--no-browser")
+    assert conflict.returncode == 1
+    assert "already in use" in conflict.stderr
+    assert f"PID {old_pid}" in run("--status").stdout
+
+    restarted = run("--restart", "--no-browser", AI_USAGE_PREWARM="1")
+    assert restarted.returncode == 0, restarted.stderr
+    new_pid, prewarm = json.loads((project / "servers.log").read_text().splitlines()[-1])
+    assert new_pid != old_pid
+    assert prewarm == "1"
+    assert f"http://127.0.0.1:{port}" in restarted.stdout
+    assert (project / "pip.log").read_text().splitlines() == ["test-package==1"]
+
+    (project / "requirements.txt").write_text("test-package==2\n", encoding="utf-8")
+    restarted = run("--restart", "--no-browser")
+    assert restarted.returncode == 0, restarted.stderr
+    assert (project / "pip.log").read_text().splitlines() == ["test-package==1", "test-package==2"]
+
+    restarted = run("--restart", "--setup", "--no-browser")
+    assert restarted.returncode == 0, restarted.stderr
+    assert (project / "pip.log").read_text().splitlines() == ["test-package==1", "test-package==2", "test-package==2"]
+
+
+def test_stop_does_not_signal_an_unrelated_pid(launcher):
+    run, _project, state = launcher
+    state.mkdir()
+    with subprocess.Popen(["sleep", "30"]) as sleeper:
+        try:
+            (state / "dashboard.pid").write_text(f"{sleeper.pid} 8765\n", encoding="utf-8")
+            result = run("--stop")
+            assert result.returncode == 0, result.stderr
+            assert sleeper.poll() is None
+            assert not (state / "dashboard.pid").exists()
+        finally:
+            sleeper.terminate()
+
+
+def test_stop_recovers_an_interrupted_startup(launcher):
+    run, project, state = launcher
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    start = run("--port", str(port), "--no-browser", wait=False, TEST_WAIT_IN_PIP="1")
+    try:
+        deadline = time.monotonic() + 5
+        child_marker = project / "pip-running"
+        while not child_marker.exists() and start.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        pip_pid = child_marker.read_text()
+    finally:
+        start.terminate()
+        start.wait(timeout=5)
+
+    result = run("--stop")
+    assert result.returncode == 0, result.stderr
+    assert not (state / "dashboard.pid").exists()
+    assert subprocess.run(["ps", "-p", pip_pid], capture_output=True).returncode != 0

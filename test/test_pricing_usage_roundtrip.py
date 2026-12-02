@@ -257,7 +257,9 @@ async function runApi() {
   responses.push(okResponse('"sha256-b"', '{"marker":1}'));
   const manual = await api.requestUsage('all', '7d', true);
   responses.push(okResponse(null, '{"marker":2}'));
-  const legacy = await api.requestUsage('all', '7d', true, {}, { view: 'summary' });
+  const legacy = await api.requestUsage('all', '7d', true, {}, {
+    view: 'summary', includeWindowBounds: false,
+  });
   return {
     poll, manual, legacy, decoded, calls,
   };
@@ -284,7 +286,7 @@ async function runDashboard() {
     querySelector() { return null; },
   });
   const elementsById = {};
-  for (const id of ['refresh-btn', 'time-range-select', 'auto-refresh-toggle']) {
+  for (const id of ['refresh-btn', 'time-range-select', 'auto-refresh-toggle', 'refresh-interval']) {
     elementsById[id] = makeElement(id);
   }
 
@@ -295,7 +297,12 @@ async function runDashboard() {
   const sandbox = {
     console, Promise, URLSearchParams, Intl, setInterval, clearInterval,
     Date: FakeDate,
-    setTimeout(callback) { const id = nextTimer; nextTimer += 1; timers.set(id, callback); return id; },
+    setTimeout(callback, delay) {
+      const id = nextTimer;
+      nextTimer += 1;
+      timers.set(id, { callback, delay });
+      return id;
+    },
     clearTimeout(id) { timers.delete(id); },
   };
 
@@ -343,9 +350,9 @@ async function runDashboard() {
   });
   const ok = (marker, etag) => ({ status: 'ok', data: payload(marker), etag });
   const firePoll = async () => {
-    const [id, callback] = Array.from(timers.entries()).pop();
+    const [id, timer] = Array.from(timers.entries()).pop();
     timers.delete(id);
-    callback();
+    timer.callback();
     await flush();
   };
   const sent = (index) => ({
@@ -360,6 +367,12 @@ async function runDashboard() {
   ready();
   await flush();
   steps.afterInit = { rendered: rendered.slice(), sent: sent(0) };
+  const scheduledDelay = () => Array.from(timers.values()).at(-1)?.delay;
+  steps.refreshIntervals = { initial: scheduledDelay() };
+  listeners['refresh-interval:change']({ target: { value: '300000' } });
+  steps.refreshIntervals.selected = scheduledDelay();
+  listeners['refresh-interval:change']({ target: { value: '' } });
+  steps.refreshIntervals.fallback = scheduledDelay();
 
   // Poll -> 304: no render, no pricing work.
   const pricingBefore = pricingFetches;
@@ -394,7 +407,7 @@ async function runDashboard() {
   hidden.resolve(ok('D', '"D"'));
   await flush();
   const renderedWhileHidden = rendered.slice();
-  clock += 31000;
+  clock += 601000;
   script.push({ status: 'not-modified' });
   active = true;
   activityCallback(true);
@@ -435,6 +448,7 @@ async function runDashboard() {
   script.push({ status: 'not-modified' });
   await firePoll();
   steps.filterEtag = { sent: sent(12), range: calls[12].timeRange };
+  steps.omitsWindowBounds = calls.every((call) => call.options.includeWindowBounds === false);
   return steps;
 }
 
@@ -478,6 +492,11 @@ def test_dashboard_usage_304_skips_decode_and_render() -> None:
     assert dashboard["notModified"]["rendered"] == ["A"]
     assert dashboard["notModified"]["pricingFetchDelta"] == 0
     assert dashboard["notModified"]["timerRearmed"] == 1
+    assert dashboard["refreshIntervals"] == {
+        "initial": 600_000,
+        "selected": 300_000,
+        "fallback": 600_000,
+    }
 
 
 def test_dashboard_sends_poll_flag_and_only_committed_etag() -> None:
@@ -489,7 +508,8 @@ def test_dashboard_sends_poll_flag_and_only_committed_etag() -> None:
     poll_url, manual_url, summary_url = (call["url"] for call in api["calls"])
     assert poll_url == "/api/usage?tool=all&time_range=7d&allow_stale=true"
     assert manual_url == "/api/usage?tool=all&time_range=7d"
-    assert summary_url == "/api/usage?tool=all&time_range=7d&view=summary"
+    assert summary_url == "/api/usage?tool=all&time_range=7d&view=summary&include_window_bounds=false"
+    assert dashboard["omitsWindowBounds"] is True
     assert all(call["cache"] == "no-store" for call in api["calls"])
 
     # init and manual refresh send no validator and no poll flag.

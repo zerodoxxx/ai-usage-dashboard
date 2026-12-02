@@ -105,9 +105,8 @@ def test_summary_matches_full_except_session_projection(monkeypatch, seeded_stor
     monkeypatch.setattr(aggregator, "deepcopy", copy)
 
     summary = aggregator.get_tool_usage(time_range=time_range, include_sessions=False, **dates)
-    if time_range != "7d":
-        copy.assert_called_once()
-        assert "sessions" not in copy.call_args.args[0]
+    (response_copy,) = [call.args[0] for call in copy.call_args_list if "summary" in call.args[0]]
+    assert "sessions" not in response_copy
     full = aggregator.get_tool_usage(time_range=time_range, **dates)
 
     assert "sessions" not in summary
@@ -132,13 +131,72 @@ def test_summary_matches_full_except_session_projection(monkeypatch, seeded_stor
     assert full_key.store == summary_key.store
     read.assert_called_once()
 
-    if time_range != "7d":
-        seeded_store.current += timedelta(minutes=1)
-        after = aggregator.get_tool_usage(time_range=time_range, include_sessions=False, **dates)
-        assert after["tool_costs"] == summary["tool_costs"]
-        assert aggregate.call_count == (1 if time_range == "all" else 2)
-        if time_range == "all":
-            assert after["analytics"]["window_end"] != summary["analytics"]["window_end"]
+    seeded_store.current += timedelta(minutes=1)
+    after = aggregator.get_tool_usage(time_range=time_range, include_sessions=False, **dates)
+    assert after["tool_costs"] == summary["tool_costs"]
+    aggregate.assert_called_once()
+    if time_range != "custom":
+        assert after["analytics"]["window_end"] != summary["analytics"]["window_end"]
+
+
+def test_rolling_projection_caches_each_window_until_membership_changes(monkeypatch):
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "America/New_York")
+    current = datetime(2026, 11, 1, 5, tzinfo=timezone.utc)
+    previous_cutoff = current - timedelta(days=14)
+    cutoff = current - timedelta(days=7)
+    sessions = [
+        aggregator._serialize_extracted_session(_session("codex", label, [(instant, 0.125)]))
+        for label, instant in [
+            ("previous-edge", previous_cutoff + timedelta(seconds=15)),
+            ("current-edge", cutoff + timedelta(seconds=45)),
+            ("keep-current", current - timedelta(hours=6)),
+            ("future", current + timedelta(minutes=3)),
+        ]
+    ]
+    snapshot = aggregator._PricedSessions(sessions)
+    raw = {"tool": "codex", "sessions": sessions}
+    aggregate = Mock(wraps=aggregator._aggregate_usage_history)
+    comparison = Mock(wraps=aggregator._previous_summary)
+    heatmap = Mock(wraps=aggregator._build_heatmap_daily)
+    monkeypatch.setattr(aggregator, "_aggregate_usage_history", aggregate)
+    monkeypatch.setattr(aggregator, "_previous_summary", comparison)
+    monkeypatch.setattr(aggregator, "_build_heatmap_daily", heatmap)
+
+    def usage(offset):
+        return aggregator._filter_usage_data(raw, "7d", current + offset, snapshot=snapshot)
+
+    first = usage(timedelta(0))
+    assert first["summary"]["call_count"] == 2
+    assert first["analytics"]["comparison"]["previous"]["call_count"] == 1
+    first["heatmap_daily"][-1]["call_count"] = 999
+    first["analytics"]["comparison"]["previous"]["call_count"] = 999
+    first["models"][0]["call_count"] = 999
+
+    stable = usage(timedelta(seconds=10))
+    assert stable["analytics"]["window_end"] != first["analytics"]["window_end"]
+    assert stable["heatmap_daily"][-1]["call_count"] == 1  # future call on the same day
+    assert stable["analytics"]["comparison"]["previous"]["call_count"] == 1
+    assert stable["models"][0]["call_count"] == 2
+    aggregate.assert_called_once()
+    comparison.assert_called_once()
+    heatmap.assert_called_once()
+
+    previous_expired = usage(timedelta(seconds=20))
+    assert previous_expired["summary"]["call_count"] == 2
+    assert previous_expired["analytics"]["comparison"]["previous"]["call_count"] == 0
+    aggregate.assert_called_once()
+    assert comparison.call_count == 2
+
+    edge_included = usage(timedelta(seconds=45))
+    assert edge_included["summary"]["call_count"] == 2
+    aggregate.assert_called_once()
+    edge_expired = usage(timedelta(seconds=46))
+    assert edge_expired["summary"]["call_count"] == 1
+    assert edge_expired["analytics"]["comparison"]["previous"]["call_count"] == 1
+    assert aggregate.call_count == 2
+
+    for offset in (timedelta(minutes=3), timedelta(minutes=65), timedelta(days=1), timedelta(days=-14)):
+        assert usage(offset) == aggregator._filter_usage_data(raw, "7d", current + offset)
 
 
 def test_sessions_search_matches_beyond_first_page(seeded_store):

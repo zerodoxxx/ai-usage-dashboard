@@ -1069,6 +1069,37 @@ def test_store_health_distinguishes_missing_unreadable_and_empty(tmp_path):
     assert status["providers"]["codex"]["events"] == 1
 
 
+def test_dashboard_health_reads_provider_chips_without_accessing_events(tmp_path, monkeypatch):
+    import src.usage_store as store
+
+    db = tmp_path / "usage.db"
+    write_usage_sessions("codex", [_session()], db)
+    mark_provider_capture_enabled("claude-code", db)
+    detailed = store.get_usage_store_status(db)
+    open_read_only = store._connect_read_only
+
+    def open_without_event_reads(path):
+        connection = open_read_only(path)
+        connection.set_authorizer(
+            lambda action, table, *_: (
+                sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_READ and table == "token_events"
+                else sqlite3.SQLITE_OK
+            )
+        )
+        return connection
+
+    monkeypatch.setattr(store, "_connect_read_only", open_without_event_reads)
+    health = store.read_dashboard_store_health(db)
+
+    assert health["readable"] is True
+    assert health["error"] is None
+    assert health["providers"] == {
+        name: {"sessions": row["sessions"], "last_write_at": row["last_write_at"]}
+        for name, row in detailed["providers"].items()
+    }
+
+
 def test_read_projects_only_needed_columns_and_decodes_metadata_once(tmp_path, monkeypatch):
     import src.usage_store as store
 

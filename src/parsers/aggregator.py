@@ -37,6 +37,7 @@ _SESSION_CACHE: OrderedDict[tuple[Any, ...], _PricedSessions] = OrderedDict()
 _SESSION_CACHE_LOCK = RLock()
 _SESSION_CACHE_LIMIT = 4
 _FIXED_RANGE_CACHE_LIMIT = 2
+_ROLLING_RANGE_CACHE_LIMIT = 2
 
 
 class _SessionEntry(NamedTuple):
@@ -624,20 +625,67 @@ def _timestamp_in_bounds(
     return timestamp <= end if include_end else timestamp < end
 
 
+@dataclass
+class _WindowMembership:
+    """Nearest timestamps on each side of a window's inclusion boundaries."""
+
+    start: datetime
+    end: datetime
+    include_end: bool = True
+    last_before: datetime | None = None
+    first_inside: datetime | None = None
+    last_inside: datetime | None = None
+    first_after: datetime | None = None
+
+    def includes(self, timestamp: datetime) -> bool:
+        if timestamp < self.start:
+            if self.last_before is None or timestamp > self.last_before:
+                self.last_before = timestamp
+            return False
+        if timestamp > self.end or (not self.include_end and timestamp == self.end):
+            if self.first_after is None or timestamp < self.first_after:
+                self.first_after = timestamp
+            return False
+        if self.first_inside is None or timestamp < self.first_inside:
+            self.first_inside = timestamp
+        if self.last_inside is None or timestamp > self.last_inside:
+            self.last_inside = timestamp
+        return True
+
+    def matches(self, start: datetime, end: datetime) -> bool:
+        return (
+            (self.last_before is None or self.last_before < start)
+            and (self.first_inside is None or self.first_inside >= start)
+            and (self.last_inside is None or _timestamp_in_bounds(self.last_inside, start, end, self.include_end))
+            and (
+                self.first_after is None
+                or end < self.first_after
+                or (not self.include_end and end == self.first_after)
+            )
+        )
+
+
 def _slice_session(
     session: dict[str, Any],
     start: datetime,
     end: datetime,
     include_end: bool,
+    *,
+    membership: _WindowMembership | None = None,
 ) -> dict[str, Any] | None:
     """Slice a session to usage events inside a time interval."""
     local_tz = start.tzinfo
     raw_events = session.get("usage_events")
     has_events = isinstance(raw_events, _EVENT_SEQUENCES) and bool(raw_events)
 
+    def includes(timestamp: datetime) -> bool:
+        return membership.includes(timestamp) if membership is not None else _timestamp_in_bounds(
+            timestamp, start, end, include_end,
+        )
+
     if not has_events:
         session_timestamp = _session_timestamp(session, local_tz)
-        if session_timestamp is None or not _timestamp_in_bounds(session_timestamp, start, end, include_end):
+        if session_timestamp is None or not includes(session_timestamp):
             return None
         sliced = _strip_usage_events(session)
         sliced["activity_at"] = session_timestamp.isoformat()
@@ -656,7 +704,7 @@ def _slice_session(
             unplaced_events.append((position, event))
             continue
         timestamped_event_count += 1
-        if _timestamp_in_bounds(event_timestamp, start, end, include_end):
+        if includes(event_timestamp):
             selected_events.append((event, event_timestamp))
             selected_positions.append(position)
 
@@ -665,9 +713,7 @@ def _slice_session(
     # This keeps the full-session residual used by all-time totals visible in
     # the matching bounded range.
     fallback_timestamp = _session_timestamp(session, local_tz)
-    if timestamped_event_count and fallback_timestamp is not None and _timestamp_in_bounds(
-        fallback_timestamp, start, end, include_end
-    ):
+    if timestamped_event_count and unplaced_events and fallback_timestamp is not None and includes(fallback_timestamp):
         for position, event in unplaced_events:
             placed_event = dict(event)
             placed_event["timestamp"] = fallback_timestamp.isoformat()
@@ -681,7 +727,7 @@ def _slice_session(
         if timestamped_event_count:
             return None
         session_timestamp = _session_timestamp(session, local_tz)
-        if session_timestamp is None or not _timestamp_in_bounds(session_timestamp, start, end, include_end):
+        if session_timestamp is None or not includes(session_timestamp):
             return None
         sliced = _strip_usage_events(session)
         sliced["activity_at"] = session_timestamp.isoformat()
@@ -753,6 +799,8 @@ def _filter_sessions_between(
     start: datetime,
     end: datetime,
     include_end: bool = True,
+    *,
+    membership: _WindowMembership | None = None,
 ) -> list[dict[str, Any]]:
     """Return session aggregates sliced to a specific interval."""
     filtered: list[dict[str, Any]] = []
@@ -761,8 +809,10 @@ def _filter_sessions_between(
             continue
         bounds = session.get("_usage_bounds")
         if bounds is not None and (bounds[1] < start or bounds[0] > end or (not include_end and bounds[0] == end)):
+            if membership is not None:
+                membership.includes(bounds[1] if bounds[1] < start else bounds[0])
             continue
-        sliced = _slice_session(session, start, end, include_end)
+        sliced = _slice_session(session, start, end, include_end, membership=membership)
         if sliced is not None:
             filtered.append(sliced)
     return filtered
@@ -1197,6 +1247,18 @@ class _UsageHistory(NamedTuple):
     model_days: dict[str, dict[str, dict[str, Any]]]
 
 
+class _RollingUsage(NamedTuple):
+    membership: _WindowMembership
+    plausibility: _UsageTimeBounds
+    history: _UsageHistory
+
+
+class _HeatmapUsage(NamedTuple):
+    daily: list[dict[str, Any]]
+    model_days: dict[str, dict[str, dict[str, Any]]]
+    model_index: dict[str, dict[str, str]]
+
+
 @dataclass
 class _PricedSessions:
     sessions: list[dict[str, Any]]
@@ -1204,6 +1266,11 @@ class _PricedSessions:
     fixed_ranges: OrderedDict[tuple[str, datetime, datetime], tuple[dict[str, Any], dict[str, Any]]] = field(
         default_factory=OrderedDict,
     )
+    rolling_ranges: OrderedDict[tuple[str, str, str | None], _RollingUsage] = field(default_factory=OrderedDict)
+    comparison_ranges: OrderedDict[
+        tuple[str, str, str | None], tuple[_WindowMembership, dict[str, Any]]
+    ] = field(default_factory=OrderedDict)
+    heatmap: tuple[str, date, _HeatmapUsage] | None = None
     history_lock: RLock = field(default_factory=RLock)
 
 
@@ -1604,14 +1671,14 @@ def _aggregate_usage_history(
     total_input = uncached_input + cached_input + cache_write
     output = sum(int(s.get("output") or 0) for s in sessions_combined)
     reasoning_output = sum(int(s.get("reasoning_output") or 0) for s in sessions_combined)
-    total_tokens = sum(int(s.get("total_tokens") or 0) for s in sessions_combined)
-    cost_cached = round(sum(float(s.get("cost_cached_usd") or 0.0) for s in sessions_combined), 6)
+    comparison_metrics = _sum_comparison_metrics(sessions_combined)
+    cost_cached = comparison_metrics["cost_cached_usd"]
     cost_uncached = round(sum(float(s.get("cost_uncached_usd") or 0.0) for s in sessions_combined), 6)
     savings = round(sum(float(s.get("savings_usd") or 0.0) for s in sessions_combined), 6)
     unpriced_count = sum(1 for m in models_list if m.get("unpriced"))
 
     summary = {
-        "total_tokens": total_tokens,
+        "total_tokens": comparison_metrics["total_tokens"],
         "uncached_input": uncached_input,
         "cached_input": cached_input,
         "total_input": total_input,
@@ -1624,7 +1691,7 @@ def _aggregate_usage_history(
         "total_cost_usd": cost_cached,
         "cache_hit_rate": cache_hit_rate(uncached_input, cached_input, cache_write),
         "session_count": len(sessions_combined),
-        "call_count": sum(int(s.get("call_count") or 0) for s in sessions_combined),
+        "call_count": comparison_metrics["call_count"],
         "unpriced_model_count": unpriced_count,
         "cost_complete": unpriced_count == 0,
         "unpriced_models": sorted(
@@ -1700,6 +1767,31 @@ def _get_all_time_history(
         return history
 
 
+def _get_rolling_history(
+    snapshot: _PricedSessions,
+    tool: str,
+    time_range: str,
+    start: str | None,
+    cutoff: datetime,
+    current: datetime,
+) -> _UsageHistory:
+    key = (tool, time_range, start)
+    with snapshot.history_lock:
+        cached = snapshot.rolling_ranges.get(key)
+        if cached is None or not (
+            cached.membership.matches(cutoff, current) and cached.plausibility.is_current(current)
+        ):
+            membership = _WindowMembership(cutoff, current)
+            plausibility = _UsageTimeBounds()
+            selected = _filter_sessions_between(snapshot.sessions, cutoff, current, membership=membership)
+            history = _aggregate_usage_history(selected, tool, current, plausibility)
+            cached = snapshot.rolling_ranges[key] = _RollingUsage(membership, plausibility, history)
+        snapshot.rolling_ranges.move_to_end(key)
+        if len(snapshot.rolling_ranges) > _ROLLING_RANGE_CACHE_LIMIT:
+            snapshot.rolling_ranges.popitem(last=False)
+        return cached.history
+
+
 def _previous_time_bounds(
     time_range: str,
     now: datetime | None = None,
@@ -1724,6 +1816,47 @@ def _previous_time_bounds(
     window_length = current.astimezone(timezone.utc) - cutoff.astimezone(timezone.utc)
     previous_start = (cutoff.astimezone(timezone.utc) - window_length).astimezone(current.tzinfo)
     return previous_start, cutoff
+
+
+def _sum_comparison_metrics(sessions: list[dict[str, Any]]) -> dict[str, int | float]:
+    """The comparison needs only session totals, independent of chart aggregates."""
+    return {
+        "total_tokens": sum(int(session.get("total_tokens") or 0) for session in sessions),
+        "cost_cached_usd": round(sum(float(session.get("cost_cached_usd") or 0.0) for session in sessions), 6),
+        "call_count": sum(int(session.get("call_count") or 0) for session in sessions),
+    }
+
+
+def _previous_summary(
+    sessions: list[dict[str, Any]],
+    start: datetime,
+    end: datetime,
+    membership: _WindowMembership | None = None,
+) -> dict[str, Any]:
+    selected = _filter_sessions_between(sessions, start, end, include_end=False, membership=membership)
+    selected.sort(key=_session_response_sort_key, reverse=True)
+    return _sum_comparison_metrics(selected)
+
+
+def _get_rolling_comparison(
+    snapshot: _PricedSessions,
+    tool: str,
+    time_range: str,
+    start: str | None,
+    previous_start: datetime,
+    previous_end: datetime,
+) -> dict[str, Any]:
+    key = (tool, time_range, start)
+    with snapshot.history_lock:
+        cached = snapshot.comparison_ranges.get(key)
+        if cached is None or not cached[0].matches(previous_start, previous_end):
+            membership = _WindowMembership(previous_start, previous_end, include_end=False)
+            summary = _previous_summary(snapshot.sessions, previous_start, previous_end, membership)
+            cached = snapshot.comparison_ranges[key] = (membership, summary)
+        snapshot.comparison_ranges.move_to_end(key)
+        if len(snapshot.comparison_ranges) > _ROLLING_RANGE_CACHE_LIMIT:
+            snapshot.comparison_ranges.popitem(last=False)
+        return cached[1]
 
 
 def _percentage_change(current: float, previous: float) -> float | None:
@@ -1835,6 +1968,8 @@ def _build_analytics(
     now: datetime | None = None,
     start: str | None = None,
     end: str | None = None,
+    *,
+    snapshot: _PricedSessions | None = None,
 ) -> dict[str, Any]:
     """Build secondary analytics from the already-filtered dashboard data."""
     normalized = _normalize_time_range(time_range)
@@ -1904,17 +2039,11 @@ def _build_analytics(
     comparison = None
     previous_start, previous_end = _previous_time_bounds(normalized, now, start, end)
     if previous_start is not None and previous_end is not None:
-        previous_sessions = _filter_sessions_between(
-            source_sessions,
-            previous_start,
-            previous_end,
-            include_end=False,
-        )
-        previous_data = _build_usage_data(
-            previous_sessions,
-            str(data.get("tool") or "all"),
-            window_start=previous_start,
-            window_end=previous_end,
+        previous_summary = (
+            _previous_summary(source_sessions, previous_start, previous_end)
+            if snapshot is None else _get_rolling_comparison(
+                snapshot, str(data.get("tool") or "all"), normalized, start, previous_start, previous_end,
+            )
         )
         labels = {
             "month": "previous calendar month",
@@ -1928,7 +2057,7 @@ def _build_analytics(
             labels["custom"] = f"previous {inclusive_days} {unit}"
         comparison = _build_comparison(
             summary,
-            previous_data["summary"],
+            previous_summary,
             labels[normalized],
         )
 
@@ -2168,6 +2297,32 @@ def _get_fixed_range_usage(
         return cached[0].copy(), cached[1]
 
 
+def _get_heatmap_usage(
+    sessions: list[dict[str, Any]],
+    tool: str,
+    start: date,
+    end: date,
+    current: datetime,
+    snapshot: _PricedSessions | None,
+) -> _HeatmapUsage:
+    def build() -> _HeatmapUsage:
+        model_days: dict[str, dict[str, dict[str, Any]]] = {}
+        model_index: dict[str, dict[str, str]] = {}
+        daily = _build_heatmap_daily(
+            sessions, start, end, current.tzinfo, current,
+            model_days=model_days, model_index=model_index, tool=tool,
+        )
+        return _HeatmapUsage(daily, model_days, model_index)
+
+    if snapshot is None:
+        return build()
+    with snapshot.history_lock:
+        cached = snapshot.heatmap
+        if cached is None or cached[:2] != (tool, end):
+            cached = snapshot.heatmap = (tool, end, build())
+        return cached[2]
+
+
 def _project_tool_costs(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
     totals: dict[tuple[str, str], float] = {}
     for session in sessions:
@@ -2196,7 +2351,10 @@ def _filter_usage_data(
 ) -> dict[str, Any]:
     """Apply a time range and rebuild all derived metrics."""
     normalized = _normalize_time_range(time_range)
-    source_sessions = [s for s in (data.get("sessions") or []) if isinstance(s, dict)]
+    source_sessions = (
+        snapshot.sessions if snapshot is not None
+        else [s for s in (data.get("sessions") or []) if isinstance(s, dict)]
+    )
     tool = str(data.get("tool") or "all")
 
     # The activity heatmap always describes the current local calendar date
@@ -2212,7 +2370,7 @@ def _filter_usage_data(
         heatmap_now = now.astimezone(heatmap_tz)
     heatmap_end_day = heatmap_now.date()
     heatmap_start_day = heatmap_end_day - timedelta(days=29)
-    cutoff, current = _time_range_cutoff(normalized, now, start, end)
+    cutoff, current = _time_range_cutoff(normalized, heatmap_now, start, end)
     analytics = None
     uses_cache = False
     if normalized == "all":
@@ -2225,9 +2383,12 @@ def _filter_usage_data(
     elif snapshot is not None and normalized == "custom" and start and end and cutoff is not None:
         result, analytics = _get_fixed_range_usage(snapshot, tool, cutoff, current, start, end)
         uses_cache = True
+    elif snapshot is not None and cutoff is not None:
+        history = _get_rolling_history(snapshot, tool, normalized, start, cutoff, current)
+        result = _render_usage_history(history, cutoff, current, heatmap_tz)
+        uses_cache = True
     else:
-        range_now = current if normalized == "custom" and not end else now
-        filtered_sessions = _filter_sessions(source_sessions, normalized, range_now, start, end)
+        filtered_sessions = _filter_sessions(source_sessions, normalized, heatmap_now, start, end)
         result = _build_usage_data(
             filtered_sessions,
             tool,
@@ -2251,19 +2412,15 @@ def _filter_usage_data(
             for key, series in result["timeline_by_model"].items()
         }
     else:
-        heatmap_model_days: dict[str, dict[str, dict[str, Any]]] = {}
-        result["heatmap_daily"] = _build_heatmap_daily(
-            source_sessions,
-            heatmap_start_day,
-            heatmap_end_day,
-            heatmap_tz,
-            heatmap_now,
-            model_days=heatmap_model_days,
-            model_index=heatmap_model_index,
-            tool=tool,
+        heatmap = _get_heatmap_usage(
+            source_sessions, tool, heatmap_start_day, heatmap_end_day, heatmap_now, snapshot,
         )
-        keys = list(dict.fromkeys([model["key"] for model in result["models"]] + list(heatmap_model_days)))
-        result["heatmap_by_model"] = _aligned_model_days(result["heatmap_daily"], heatmap_model_days, keys)
+        result["heatmap_daily"] = heatmap.daily
+        heatmap_model_index = heatmap.model_index
+        keys = list(dict.fromkeys([model["key"] for model in result["models"]] + list(heatmap.model_days)))
+        result["heatmap_by_model"] = _aligned_model_days(
+            result["heatmap_daily"], heatmap.model_days, keys,
+        )
     # Selected model rows take precedence over metadata from the wider
     # heatmap window, which can contain additional tools for the same key.
     result["model_index"] = {
@@ -2271,9 +2428,8 @@ def _filter_usage_data(
         **{model["key"]: {"tool": model["tool"], "model": model["model"]} for model in result["models"]},
     }
     result["time_range"] = normalized
-    analytics_now = current if normalized == "custom" and not end else now
     result["analytics"] = analytics if analytics is not None else _build_analytics(
-        result, normalized, source_sessions, analytics_now, start, end
+        result, normalized, source_sessions, heatmap_now, start, end, snapshot=snapshot,
     )
     if not include_sessions:
         result["tool_costs"] = _project_tool_costs(result.pop("sessions"))
@@ -2732,23 +2888,30 @@ def _resolve_usage_sources(tool: str, registry: SourceRegistry) -> tuple[str, tu
     return normalize_source_key(source.key), (source,)
 
 
+_STORE_STATUS_CACHE: OrderedDict[tuple[str, tuple[Any, ...]], dict[str, Any]] = OrderedDict()
+_STORE_STATUS_LOCK = RLock()
+
+
 def _store_file_stats(path: Path) -> tuple[Any, ...]:
     stats = []
     for candidate in (path, Path(str(path) + "-wal")):
         try:
             stat = candidate.stat()
-            stats.append((stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size))
+            stats.append((stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
         except FileNotFoundError:
             stats.append(None)
     return tuple(stats)
 
 
-def _store_signature(sources) -> tuple[Any, ...] | None:
+def _store_signature(
+    sources, stats_by_path: dict[Path, tuple[Any, ...]] | None = None,
+) -> tuple[Any, ...] | None:
     """Resolve store paths at request time, including writes still in the WAL."""
     from src.usage_store import resolve_db_path
 
     signatures = []
-    stats_by_path: dict[Path, tuple[Any, ...]] = {}
+    if stats_by_path is None:
+        stats_by_path = {}
     for source in sources:
         # Arbitrary registered adapters can change without a database write.
         if type(source) is not StoreUsageSource:
@@ -2763,6 +2926,40 @@ def _store_signature(sources) -> tuple[Any, ...] | None:
     return tuple(signatures)
 
 
+def _dashboard_store_status(health: dict[str, Any]) -> dict[str, Any]:
+    """Cache provider summaries by database/WAL revision after a live readability probe."""
+    if not health["readable"]:
+        return {**health, "providers": {}}
+
+    from ..usage_store import read_dashboard_store_health
+
+    path = Path(health["path"])
+    try:
+        physical_path = path.resolve()
+        before = _store_file_stats(physical_path)
+    except OSError:
+        return read_dashboard_store_health(path)
+
+    key = (str(path.absolute()), before)
+    with _STORE_STATUS_LOCK:
+        cached = _STORE_STATUS_CACHE.get(key)
+        if cached is not None:
+            _STORE_STATUS_CACHE.move_to_end(key)
+            return deepcopy(cached)
+
+        status = read_dashboard_store_health(path)
+        if status["readable"]:
+            try:
+                stable = path.resolve() == physical_path and _store_file_stats(physical_path) == before
+            except OSError:
+                stable = False
+            if stable:
+                _STORE_STATUS_CACHE[key] = deepcopy(status)
+                while len(_STORE_STATUS_CACHE) > 4:
+                    _STORE_STATUS_CACHE.popitem(last=False)
+        return status
+
+
 class UsageCacheKey(NamedTuple):
     view: tuple[Any, ...]
     store: tuple[Any, ...]
@@ -2772,10 +2969,10 @@ class UsageCacheKey(NamedTuple):
 
 def usage_cache_key(
     tool: str = "all", time_range: str = "all", start: str | None = None, end: str | None = None,
-    *, include_sessions: bool = True,
+    *, include_sessions: bool = True, include_window_bounds: bool = True, check_health: bool = True,
 ) -> UsageCacheKey | None:
     """Identify an HTTP view and the inputs used to compute its response."""
-    from ..usage_store import read_store_health
+    from ..usage_store import read_store_health, resolve_db_path
 
     normalized_range = _normalize_time_range(time_range)
     bounds = None
@@ -2783,24 +2980,25 @@ def usage_cache_key(
         start_dt, end_dt = _parse_custom_range(start, end)
         bounds = (start_dt.date(), end_dt.date() if end else None)
     normalized_tool, sources = _resolve_usage_sources(tool, DEFAULT_SOURCE_REGISTRY)
-    health = read_store_health()
-    if not health["database_exists"] or not health["readable"]:
+    health_path = resolve_db_path()
+    if check_health and not read_store_health(health_path)["readable"]:
         return None
-    signature = _store_signature(sources)
+    try:
+        physical_path = health_path.resolve()
+        health_stats = _store_file_stats(physical_path)
+    except OSError:
+        return None
+    if health_stats[0] is None:
+        return None
+    signature = _store_signature(sources, {physical_path: health_stats})
     if signature is None:
         return None
     # Store health describes the whole database even for a filtered response.
-    health_path = Path(health["path"])
-    try:
-        health_stats = _store_file_stats(health_path)
-    except OSError:
-        return None
-    # Keep cached responses separate across store paths, source registrations,
-    # filters and timezones, so stale data still belongs to the requested view.
+    # Keep stale responses isolated by query and representation.
     source_paths = tuple((source, path) for source, path, *_ in signature)
     view = (
         normalized_tool, normalized_range, bounds, timezone_name(local_timezone()),
-        health["path"], source_paths, include_sessions,
+        str(health_path), source_paths, include_sessions, include_window_bounds,
     )
     store = (*signature, health_stats)
     # Even all/custom responses include a moving analytics window or a current
@@ -3006,10 +3204,10 @@ def _discard_superseded_snapshots(key: tuple[Any, ...]) -> None:
             del _SESSION_CACHE[cached]
 
 
-def _read_cached_priced_sessions(sources, roots) -> tuple[list[dict[str, Any]], _PricedSessions | None]:
-    from ..usage_store import read_store_health
-
-    if not read_store_health()["readable"]:
+def _read_cached_priced_sessions(
+    sources, roots, *, store_readable: bool,
+) -> tuple[list[dict[str, Any]], _PricedSessions | None]:
+    if not store_readable:
         return _read_priced_sessions(sources, roots), None
 
     with _SESSION_CACHE_LOCK:
@@ -3059,7 +3257,7 @@ def get_tool_usage(
     Set ``include_sessions=False`` to return per-tool costs in place of session
     rows while keeping the full analytics.
     """
-    from ..usage_store import get_usage_store_status, read_store_health
+    from ..usage_store import read_store_health
 
     time_range_normalized = _normalize_time_range(time_range)
     if time_range_normalized == "custom":
@@ -3068,7 +3266,8 @@ def get_tool_usage(
     active_registry = registry or DEFAULT_SOURCE_REGISTRY
     result_tool, sources = _resolve_usage_sources(tool, active_registry)
     roots = _source_roots(codex_dir, agy_dir, claude_dir, source_dirs, active_registry)
-    sessions, snapshot = _read_cached_priced_sessions(sources, roots)
+    health = read_store_health()
+    sessions, snapshot = _read_cached_priced_sessions(sources, roots, store_readable=health["readable"])
 
     result = _filter_usage_data(
         {"tool": result_tool, "sessions": sessions},
@@ -3078,26 +3277,7 @@ def get_tool_usage(
         snapshot=snapshot,
         include_sessions=include_sessions,
     )
-    store = read_store_health()
-    store["providers"] = {}
-    if store["readable"]:
-        status = get_usage_store_status(store["path"])
-        if status.get("read_error"):
-            # The store may have become unreadable between the two probes.
-            store = read_store_health(store["path"])
-            store["readable"] = False
-            store["error"] = store["error"] or "Couldn't read provider capture status"
-            store["providers"] = {}
-        else:
-            store["providers"] = {
-                provider: {
-                    "last_write_at": details.get("last_write_at"),
-                    "sessions": details["sessions"],
-                }
-                for provider, details in status["providers"].items()
-                if provider in {"codex", "claude-code", "antigravity"}
-            }
-    result["store"] = store
+    result["store"] = _dashboard_store_status(health)
     return result
 
 
@@ -3112,6 +3292,8 @@ def get_tool_sessions(
     limit: int = 100,
 ) -> dict[str, Any]:
     """Return a page of matching sessions and the total before pagination."""
+    from ..usage_store import read_store_health
+
     normalized = _normalize_time_range(time_range)
     if normalized == "custom":
         _parse_custom_range(start, end)
@@ -3119,7 +3301,7 @@ def get_tool_sessions(
         raise ValueError("Session offset and limit must be non-negative.")
 
     result_tool, sources = _resolve_usage_sources(tool, DEFAULT_SOURCE_REGISTRY)
-    sessions, _ = _read_cached_priced_sessions(sources, {})
+    sessions, _ = _read_cached_priced_sessions(sources, {}, store_readable=read_store_health()["readable"])
     query = q.strip().lower()
     if query:
         sessions = [

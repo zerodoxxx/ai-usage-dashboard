@@ -8,7 +8,7 @@ A local dashboard for OpenAI Codex, Claude Code, and Google Antigravity (AGY). I
 - Model and session tables, session search, charts, and activity heatmaps
 - Tool filters and all-time, month, rolling, and custom date ranges
 - Analytics, period comparisons, and cost projections
-- Auto-refresh at 10, 30, or 60 seconds
+- Auto-refresh every 1, 5, 10, 30, or 60 minutes (default 10 minutes)
 - Token and cost provenance, capture-status chips, and database-health messages
 
 ## Setup
@@ -100,7 +100,9 @@ Run these commands from the repository root. Use Python 3.12 or newer. Hook inst
 
    `run.py` also accepts `--host`, `--port` (default 8765), and `--no-reload`. Pricing rates are cached at `~/.cache/ai-usage-dashboard/litellm-pricing.json`; set `AI_USAGE_PRICING_CACHE` to move it.
 
-   `launch.sh` and `launch_background.sh` are conda-based shortcuts: they create or update the `ai-usage-dashboard` conda environment, then start the server in the foreground or detached (`launch_background.sh --status` or `--stop` to manage it; logs go to `~/.ai-usage-dashboard/`). Set `DASHBOARD_NICE` to an integer from 0 to 20 to choose the background server's scheduling priority (default: 10).
+   `launch.sh` starts the server in the foreground. `launch_background.sh` starts it detached or reuses the instance it already manages. Use `--status`, `--stop`, or `--log` to manage it, and `--restart` to apply code or configuration changes. Both launchers install dependencies when the conda environment is created or `requirements.txt` changes. Use `--setup` to force a dependency sync, with `--restart --setup` for an already-running background instance.
+
+   Use `launch_background.sh --no-browser` for a headless launch. It skips startup prewarming unless `AI_USAGE_PREWARM=1` is set. Logs go to `~/.ai-usage-dashboard/`. Set `DASHBOARD_NICE` to an integer from 0 to 20 to choose the background server's scheduling priority (default 10).
 
 ## Data sources
 
@@ -116,7 +118,7 @@ Standalone AGY capture checks `antigravity-cli`, `antigravity`, `antigravity-ide
 
 ### T3 Code
 
-Codex and Claude Code `delegate_task` runs use the usual provider hooks. Antigravity runs, including delegates, are imported from `~/.t3/userdata/providers/antigravity/*/antigravity-acp/conversations/` when the dashboard starts and every 30 seconds while it runs. If T3 Code uses a custom `T3CODE_HOME`, set it in the dashboard's environment too. The importer sees the conversation files on the host where it runs.
+Codex and Claude Code `delegate_task` runs use the usual provider hooks. Antigravity runs, including delegates, are imported from `~/.t3/userdata/providers/antigravity/*/antigravity-acp/conversations/` when the dashboard starts and periodically while it runs. Checks run every 30 seconds during capture and slow down when history is unchanged or absent. If T3 Code uses a custom `T3CODE_HOME`, set it in the dashboard's environment too. The importer sees the conversation files on the host where it runs.
 
 To import retained T3 Code Antigravity history without starting the dashboard, run `python -m src.t3_agy_usage`. Use `--t3-state-dir` for a custom T3 state directory or `--db` for a custom usage database.
 
@@ -136,7 +138,7 @@ python -m pytest
 | `GET /api/usage?tool=agy&time_range=month` | AGY usage for the current calendar month |
 | `GET /api/usage?tool=claude-code&time_range=7d` | Claude Code usage for the past 7 days |
 | `GET /api/usage?tool=all&time_range=custom&start=2026-10-01&end=2026-10-15` | Inclusive local-date range; `end` is optional |
-| `GET /api/usage?view=summary` | Same analytics without session rows; per-tool costs are returned as `tool_costs`. `view=full` (default) is cached separately |
+| `GET /api/usage?view=summary` | Same analytics without session rows. Per-tool costs are returned as `tool_costs`. `view=full` (default) is cached separately. Use `include_window_bounds=false` to omit the exact analytics timestamps |
 | `GET /api/usage/sessions` | One page of sessions searched across the store. `q` matches title, model, tool, or id (case-insensitive); `offset` ≥ 0 and `limit` 1–100 (default 100); the response includes `total` |
 | `GET /api/pricing` | Model rates and `__meta__` source/freshness |
 | `GET /api/health` | Server health check |

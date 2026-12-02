@@ -145,7 +145,7 @@ def test_no_source_files_does_not_create_usage_database(tmp_path):
     assert not db_path.exists()
 
 
-def test_undated_calls_use_conversation_file_time_after_restart(tmp_path):
+def test_restart_reuses_checkpoint_for_undated_conversation(tmp_path, monkeypatch):
     state_dir = tmp_path / "userdata"
     db_path = tmp_path / "usage.db"
     path = _profile(state_dir, "account", "conversation-undated")
@@ -155,11 +155,80 @@ def test_undated_calls_use_conversation_file_time_after_restart(tmp_path):
     stamp = 1_800_000_000
     os.utime(path, (stamp, stamp))
 
-    for _ in range(2):
-        assert capture.T3AntigravityCapture(state_dir, db_path).sync() == 1
-        (session,) = _sessions(db_path)
-        assert session.start_time == datetime.fromtimestamp(stamp, tz=timezone.utc)
-        assert session.events[0].timestamp is None
+    assert capture.T3AntigravityCapture(state_dir, db_path).sync() == 1
+    (session,) = _sessions(db_path)
+    assert session.start_time == datetime.fromtimestamp(stamp, tz=timezone.utc)
+    assert session.events[0].timestamp is None
+
+    def unexpected_read(_path):
+        pytest.fail("An unchanged conversation was decoded again")
+
+    monkeypatch.setattr(capture, "read_conversation_calls", unexpected_read)
+    assert capture.T3AntigravityCapture(state_dir, db_path).sync() == 0
+
+
+def test_replay_and_decoder_changes_reimport_existing_checkpoints(tmp_path, monkeypatch):
+    state_dir = tmp_path / "userdata"
+    db_path = tmp_path / "usage.db"
+    path = _profile(state_dir, "account", "conversation")
+    write_conversation(path.parents[1], path.stem, [{"uncached": 10, "output": 2}])
+
+    assert capture.T3AntigravityCapture(state_dir, db_path).sync() == 1
+    assert capture.T3AntigravityCapture(state_dir, db_path, replay=True).sync() == 1
+    monkeypatch.setattr(capture, "_CAPTURE_VERSION", capture._CAPTURE_VERSION + 1)
+    assert capture.T3AntigravityCapture(state_dir, db_path).sync() == 1
+    assert capture.T3AntigravityCapture(state_dir, db_path).sync() == 0
+
+
+def test_store_removal_invalidates_process_local_checkpoints(tmp_path):
+    state_dir = tmp_path / "userdata"
+    db_path = tmp_path / "usage.db"
+    path = _profile(state_dir, "account", "conversation")
+    write_conversation(path.parents[1], path.stem, [{"uncached": 10, "output": 2}])
+    importer = capture.T3AntigravityCapture(state_dir, db_path)
+    assert importer.sync() == 1
+    assert importer.sync() == 0
+
+    db_path.rename(tmp_path / "moved.db")
+
+    assert importer.sync() == 1
+    assert _sessions(db_path)[0].usage.total_tokens == 12
+
+
+def test_title_only_update_reimports_only_that_conversation(tmp_path, monkeypatch):
+    state_dir = tmp_path / "userdata"
+    db_path = tmp_path / "usage.db"
+    first = _profile(state_dir, "account", "first")
+    second = first.with_name("second.db")
+    calls = [{"uncached": 10, "output": 2}]
+    write_conversation(first.parents[1], first.stem, calls)
+    write_conversation(second.parents[1], second.stem, calls)
+    summary = first.parents[1] / "conversation_summaries.db"
+    with closing(sqlite3.connect(summary)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT)"
+        )
+        connection.execute("INSERT INTO conversation_summaries VALUES ('first', 'Old title', NULL)")
+        connection.execute("INSERT INTO conversation_summaries VALUES ('second', 'Other title', NULL)")
+
+    assert capture.T3AntigravityCapture(state_dir, db_path).sync() == 2
+    resolved = []
+
+    def track_reads(path):
+        resolved.append(path)
+        return read_conversation_calls(path)
+
+    monkeypatch.setattr(capture, "read_conversation_calls", track_reads)
+    importer = capture.T3AntigravityCapture(state_dir, db_path)
+    assert importer.sync() == 0
+    for title in ("New title", "Old title"):
+        with closing(sqlite3.connect(summary)) as connection, connection:
+            connection.execute("UPDATE conversation_summaries SET title = ? WHERE conversation_id = 'first'", (title,))
+        assert importer.sync() == 1
+        assert {session.id: session.title for session in _sessions(db_path)} == {
+            "first": title, "second": "Other title",
+        }
+    assert resolved == [first, first]
 
 
 def test_wal_only_change_is_imported(tmp_path):
@@ -179,13 +248,13 @@ def test_wal_only_change_is_imported(tmp_path):
     ], [(3, PLANNER, planner_metadata(1_800_000_060))])):
         assert path.stat().st_mtime_ns == initial_main_stat.st_mtime_ns
         assert Path(f"{path}-wal").stat().st_size > 0
-        assert importer.sync() == 1
+        assert capture.T3AntigravityCapture(state_dir, db_path).sync() == 1
         session = _sessions(db_path)[0]
         assert session.call_count == 2
         assert session.usage.total_tokens == 47
 
 
-def test_unreadable_conversation_retries_on_next_sync(tmp_path, monkeypatch):
+def test_unreadable_conversation_retries_after_backoff(tmp_path, monkeypatch):
     state_dir = tmp_path / "userdata"
     db_path = tmp_path / "usage.db"
     path = _profile(state_dir, "account", "conversation-retry")
@@ -193,12 +262,18 @@ def test_unreadable_conversation_retries_on_next_sync(tmp_path, monkeypatch):
         {"uncached": 10, "output": 2, "model": "gemini-3.8-flash"},
     ])
     real_reader = capture.read_conversation_calls
+    now = capture.monotonic()
+    monkeypatch.setattr(capture, "monotonic", lambda: now)
     monkeypatch.setattr(capture, "read_conversation_calls", lambda _path: None)
     importer = capture.T3AntigravityCapture(state_dir, db_path)
     assert importer.sync() == 0
     assert not db_path.exists()
     monkeypatch.setattr(capture, "read_conversation_calls", real_reader)
+    assert importer.next_sync_delay_seconds == 60
+    assert importer.sync() == 0
+    now += 60
     assert importer.sync() == 1
+    assert importer.next_sync_delay_seconds == 30
 
 
 def test_store_failure_retries_without_marking_revision_captured(tmp_path, monkeypatch):
@@ -235,6 +310,7 @@ def test_empty_readable_database_is_cached_without_creating_store(tmp_path):
     importer = capture.T3AntigravityCapture(state_dir, db_path)
     assert importer.sync() == 0
     assert importer.sync() == 0
+    assert importer.next_sync_delay_seconds == 60
     assert not db_path.exists()
 
 
@@ -262,14 +338,16 @@ def test_failing_conversation_is_skipped_and_retried_without_blocking_others(tmp
     assert [session.id for session in _sessions(db_path)] == ["conversation-healthy"]
 
     monkeypatch.setattr(capture, "read_conversation_calls", real_reader)
+    # A changed source revision may be retried immediately.
+    write_conversation(broken.parents[1], broken.stem, [{"uncached": 20, "output": 2}])
     assert importer.sync() == 1
     assert {session.id for session in _sessions(db_path)} == {"conversation-broken", "conversation-healthy"}
 
 
-def test_t3_agy_sync_loop_keeps_running_after_unexpected_error(monkeypatch):
-    monkeypatch.setattr(app_module, "_T3_AGY_SYNC_INTERVAL_SECONDS", 0.01)
-
+def test_t3_agy_sync_loop_keeps_running_after_unexpected_error():
     class FlakyCapture:
+        next_sync_delay_seconds = 0.01
+
         def __init__(self, loop, stop):
             self.loop = loop
             self.stop = stop
