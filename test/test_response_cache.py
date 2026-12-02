@@ -53,6 +53,10 @@ def changed_usage(cached_usage):
     return cached_usage
 
 
+def _poll(client) -> dict:
+    return _usage(client, "tool=codex&time_range=all&allow_stale=true")
+
+
 def _refresh_job():
     with app_module._USAGE_RESPONSE_CACHE_LOCK:
         (job,) = app_module._USAGE_RESPONSE_JOBS.values()
@@ -94,10 +98,10 @@ def test_cache_hit_skips_recomputation(monkeypatch, cached_usage) -> None:
     submit.assert_not_called()
 
 
-def test_changed_inputs_return_stale_while_recompute_is_blocked(monkeypatch, changed_usage) -> None:
+def test_changed_inputs_return_stale_to_polls_while_recompute_is_blocked(monkeypatch, changed_usage) -> None:
     client, before = changed_usage
     with _blocked_refresh(monkeypatch) as (started, _release):
-        assert _usage(client) == before
+        assert _poll(client) == before
         assert started.wait(timeout=5)
         assert not _refresh_job().done()
 
@@ -110,7 +114,7 @@ def test_concurrent_stale_requests_start_one_recompute(monkeypatch, changed_usag
 
     def request_usage():
         ready.wait(timeout=5)
-        return _usage(client)
+        return _poll(client)
 
     with _blocked_refresh(monkeypatch) as (started, _release), ThreadPoolExecutor(max_workers=8) as clients:
         responses = [clients.submit(request_usage) for _ in range(8)]
@@ -122,7 +126,7 @@ def test_concurrent_stale_requests_start_one_recompute(monkeypatch, changed_usag
 def test_next_request_returns_fresh_data_after_recompute(monkeypatch, changed_usage) -> None:
     client, before = changed_usage
     with _blocked_refresh(monkeypatch) as (started, release):
-        assert _usage(client) == before
+        assert _poll(client) == before
         assert started.wait(timeout=5)
         job = _refresh_job()
         release.set()
@@ -137,15 +141,18 @@ def test_failed_recompute_keeps_stale_data_and_next_request_retries(monkeypatch,
     client, before = changed_usage
     failure = RuntimeError("refresh failed in test")
     with _blocked_refresh(monkeypatch, error=failure) as (started, release):
-        assert _usage(client) == before
+        assert _poll(client) == before
         assert started.wait(timeout=5)
         job = _refresh_job()
         release.set()
         assert job.exception(timeout=5) is failure
         assert "Usage cache refresh failed for tool=codex time_range=all" in caplog.text
 
+    # The failed view is left alone for a while, then polls retry.
+    real_monotonic = app_module.monotonic
+    monkeypatch.setattr(app_module, "monotonic", lambda: real_monotonic() + app_module._USAGE_REFRESH_BACKOFF_SECONDS + 1)
     with _blocked_refresh(monkeypatch) as (started, release):
-        assert _usage(client) == before
+        assert _poll(client) == before
         assert started.wait(timeout=5)
         retry = _refresh_job()
         release.set()
@@ -329,3 +336,177 @@ def test_resolve_memo_matches_uncached_and_tracks_catalog_changes() -> None:
     catalog.register("claude", "brand-new", {"uncached_input": 1.0, "cached_input": 0.1, "output": 2.0})
     assert catalog.version != version
     assert catalog.resolve("brand-new").rates == PricingRates(1.0, 0.1, 2.0)
+
+
+def _session(session_id: str):
+    return _make_session(
+        "codex", session_id, session_id, "gpt-6-luna",
+        input_tokens=500, cached_tokens=0, output_tokens=50, reported_cost=0.1,
+    )
+
+
+@contextmanager
+def _count_result_waiters(monkeypatch):
+    """Track callers blocked on a rebuild; the thread running the build never waits."""
+    waiters = Mock(wraps=lambda: None)
+    reached = Event()
+    real_result = app_module._UsageJob.result
+
+    def result(self, timeout=None):
+        waiters()
+        reached.set()
+        return real_result(self, timeout)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app_module._UsageJob, "result", result)
+        yield waiters, reached
+
+
+def _cached_entry():
+    return app_module._USAGE_RESPONSE_CACHE[app_module.usage_cache_key("codex", "all", None, None).view]
+
+
+def _wait_for_calls(mock: Mock, count: int) -> None:
+    done = Event()
+    mock.side_effect = lambda *_: done.set() if mock.call_count >= count else None
+    if mock.call_count >= count:
+        done.set()
+    assert done.wait(timeout=5), f"Expected {count} calls, saw {mock.call_count}"
+
+
+def test_fresh_request_waits_for_running_poll_job(monkeypatch, changed_usage) -> None:
+    client, before = changed_usage
+    with _count_result_waiters(monkeypatch) as (waiters, reached), _blocked_refresh(monkeypatch) as (started, release):
+        assert _poll(client) == before
+        assert started.wait(timeout=5)
+        poll_job = _refresh_job()
+        with ThreadPoolExecutor(max_workers=1) as clients:
+            fresh = clients.submit(_usage, client)
+            assert reached.wait(timeout=5)
+            assert not fresh.done()
+            release.set()
+            after = fresh.result(timeout=5)
+        waiters.assert_called_once()
+        assert poll_job.done()
+    assert len(after["sessions"]) == len(before["sessions"]) + 1
+
+
+def test_concurrent_cold_requests_share_one_build(monkeypatch, cached_usage) -> None:
+    client, before = cached_usage
+    with app_module._USAGE_RESPONSE_CACHE_LOCK:
+        app_module._USAGE_RESPONSE_CACHE.clear()
+    ready = Barrier(8)
+
+    def request_usage():
+        ready.wait(timeout=5)
+        return _usage(client)
+
+    with _count_result_waiters(monkeypatch) as (waiters, _reached), _blocked_refresh(monkeypatch) as (started, release):
+        build = Mock(wraps=app_module.get_tool_usage)
+        monkeypatch.setattr(app_module, "get_tool_usage", build)
+        with ThreadPoolExecutor(max_workers=8) as clients:
+            responses = [clients.submit(request_usage) for _ in range(8)]
+            assert started.wait(timeout=5)
+            _wait_for_calls(waiters, 7)
+            release.set()
+            results = [response.result(timeout=5) for response in responses]
+        assert all(result == results[0] for result in results)
+        assert len(results[0]["sessions"]) == len(before["sessions"])
+        build.assert_called_once()
+
+
+def test_changed_store_revision_discards_rebuild_before_publication(monkeypatch, cached_usage) -> None:
+    client, before = cached_usage
+    write_usage_sessions("codex", [_session("changed-1")])
+    real_usage = app_module.get_tool_usage
+    computed, hold, release = [], Event(), Event()
+
+    def usage_then_change(*args, **kwargs):
+        payload = real_usage(*args, **kwargs)
+        computed.append(len(payload["sessions"]))
+        if len(computed) == 1:
+            hold.set()
+            assert release.wait(timeout=5)
+        return payload
+
+    monkeypatch.setattr(app_module, "get_tool_usage", usage_then_change)
+    with ThreadPoolExecutor(max_workers=1) as clients:
+        fresh = clients.submit(_usage, client)
+        assert hold.wait(timeout=5)
+        write_usage_sessions("codex", [_session("changed-2")])
+        release.set()
+        after = fresh.result(timeout=5)
+
+    # The first build saw two sessions, was discarded, and a retry saw all three.
+    assert computed == [2, 3]
+    assert len(after["sessions"]) == 3
+    assert _cached_entry().key.store == app_module.usage_cache_key("codex", "all", None, None).store
+    assert not app_module._USAGE_RESPONSE_JOBS
+
+
+def test_sustained_writes_return_last_snapshot_and_publish_it_under_its_start_key(monkeypatch, cached_usage) -> None:
+    client, before = cached_usage
+    write_usage_sessions("codex", [_session("changed-1")])
+    real_usage = app_module.get_tool_usage
+    builds = Mock()
+
+    def usage_with_concurrent_writes(*args, **kwargs):
+        payload = real_usage(*args, **kwargs)
+        builds()
+        write_usage_sessions("codex", [_session(f"churn-{builds.call_count}")])
+        return payload
+
+    monkeypatch.setattr(app_module, "get_tool_usage", usage_with_concurrent_writes)
+    response = client.get("/api/usage?tool=codex&time_range=all")
+
+    assert response.status_code == 200
+    assert builds.call_count == app_module._USAGE_BUILD_ATTEMPTS
+    entry = _cached_entry()
+    assert entry.body == response.content
+    assert entry.key.store != app_module.usage_cache_key("codex", "all", None, None).store
+    assert not app_module._USAGE_RESPONSE_JOBS
+
+    # A poll takes the snapshot immediately; the next fresh request rebuilds.
+    monkeypatch.setattr(app_module, "get_tool_usage", real_usage)
+    jobs = []
+    real_submit = app_module._USAGE_REFRESH_POOL.submit
+
+    def record_submit(*args, **kwargs):
+        jobs.append(real_submit(*args, **kwargs))
+        return jobs[-1]
+
+    monkeypatch.setattr(app_module._USAGE_REFRESH_POOL, "submit", record_submit)
+    assert _poll(client) == response.json()
+    (poll_job,) = jobs
+    poll_job.result(timeout=5)
+    fresh = _usage(client)
+    assert len(fresh["sessions"]) > len(response.json()["sessions"])
+
+
+def test_background_failure_backs_off_polls_but_not_fresh_requests(monkeypatch, changed_usage) -> None:
+    client, before = changed_usage
+    with _blocked_refresh(monkeypatch, error=RuntimeError("refresh failed in test")) as (started, release):
+        assert _poll(client) == before
+        assert started.wait(timeout=5)
+        job = _refresh_job()
+        release.set()
+        job.exception(timeout=5)
+
+    submit = Mock(wraps=app_module._USAGE_REFRESH_POOL.submit)
+    monkeypatch.setattr(app_module._USAGE_REFRESH_POOL, "submit", submit)
+    assert _poll(client) == before
+    submit.assert_not_called()
+    assert len(_usage(client)["sessions"]) == len(before["sessions"]) + 1
+    submit.assert_not_called()
+
+
+@pytest.mark.parametrize(("query", "expected"), [
+    ("", False), ("&allow_stale=true", True), ("&allow_stale=1", True), ("&allow_stale=false", False),
+])
+def test_allow_stale_query_param_parsed(monkeypatch, query, expected) -> None:
+    get_usage = Mock(return_value=b"{}")
+    monkeypatch.setattr(app_module, "_get_usage_response", get_usage)
+    with TestClient(app_module.app) as client:
+        assert client.get(f"/api/usage?tool=codex{query}").status_code == 200
+        assert get_usage.call_args.kwargs == {"allow_stale": expected}
+        assert client.get("/api/usage?allow_stale=maybe").status_code == 422
