@@ -38,6 +38,14 @@
   const NO_USAGE = 'No usage in this period';
   let hasRenderedOnce = false;
   let lastUsageRender = null;
+  // ETag of the payload currently on screen, keyed by the request that produced it.
+  // Only a payload that finished rendering is committed; sent as If-None-Match by polls.
+  let committedUsage = null;
+  const USAGE_VIEW = 'full';
+
+  function usageValidatorKey(request) {
+    return JSON.stringify([request.tool, request.timeRange, request.start, request.end, USAGE_VIEW]);
+  }
 
   // Global Dashboard State
   const state = {
@@ -248,8 +256,10 @@
   /**
    * Fetch usage data from /api/usage?tool=...&time_range=...[&start=...&end=...]
    * @param {boolean} [isUserInitiated=false]
+   * @param {boolean} [allowInactiveRender=false]
+   * @param {boolean} [isPoll=false] scheduled auto-refresh: send allow_stale and the committed ETag
    */
-  async function fetchUsageData(isUserInitiated = false, allowInactiveRender = false) {
+  async function fetchUsageData(isUserInitiated = false, allowInactiveRender = false, isPoll = false) {
     if (state.customPending) {
       if (isUserInitiated) {
         window.DashboardUtils.showToast('Apply a custom date range before refreshing.', 'info');
@@ -285,8 +295,35 @@
         request.timeRange,
         isUserInitiated,
         { start: request.start, end: request.end },
+        {
+          allowStale: isPoll,
+          etag: isPoll && committedUsage && committedUsage.key === usageValidatorKey(request)
+            ? committedUsage.etag
+            : null,
+          view: USAGE_VIEW,
+        },
       );
       if (!isCurrentUsageRequest(generation)) return;
+      if (result.status === 'not-modified') {
+        // The committed render is still current: no decode, pricing or redraw.
+        state.lastFetchAt = Date.now();
+        state.pendingRender = null;
+        if (lastUsageRender && committedUsage) {
+          const data = lastUsageRender.data;
+          const calendarKey = usageCalendarKey(data.timezone);
+          if (lastUsageRender.calendarKey !== calendarKey) {
+            // The day rolled over: redraw the cached payload so date-based views refresh.
+            if (PageActivity.isActive() || allowInactiveRender) {
+              renderUsagePayload(data, request, true, false, committedUsage.etag);
+            }
+          } else {
+            markUsageSynced(data.timezone || '');
+          }
+        } else {
+          markUsageSynced('');
+        }
+        return;
+      }
       if (result.status !== 'ok') {
         // 'skipped' (background poll while fetching) or 'aborted'
         // (superseded by a newer user-initiated fetch): silently exit.
@@ -304,11 +341,11 @@
 
       state.lastFetchAt = Date.now();
       if (!isUserInitiated && !allowInactiveRender && !PageActivity.isActive()) {
-        state.pendingRender = { data, request, hasUsagePricing, isUserInitiated };
+        state.pendingRender = { data, request, hasUsagePricing, isUserInitiated, etag: result.etag || null };
         return;
       }
       state.pendingRender = null;
-      renderUsagePayload(data, request, hasUsagePricing, isUserInitiated);
+      renderUsagePayload(data, request, hasUsagePricing, isUserInitiated, result.etag || null);
     } catch (err) {
       if (!isCurrentUsageRequest(generation)) return;
       console.warn('Failed to fetch usage metrics:', err);
@@ -326,7 +363,7 @@
   }
 
 
-  function renderUsagePayload(data, request, hasUsagePricing, isUserInitiated) {
+  function renderUsagePayload(data, request, hasUsagePricing, isUserInitiated, etag = null) {
     const ctx = {
       boot: !hasRenderedOnce,
       queryKey: JSON.stringify([request.tool, request.timeRange, request.start, request.end]),
@@ -339,10 +376,12 @@
     if (!isUserInitiated && hasUsagePricing && lastUsageRender?.data === data
       && lastUsageRender.queryKey === ctx.queryKey && lastUsageRender.calendarKey === calendarKey) {
       markUsageSynced(data.timezone || '');
+      committedUsage = etag ? { key: usageValidatorKey(request), etag } : null;
       return;
     }
 
     lastUsageRender = null;
+    committedUsage = null;
     state.currentUsageData = data;
     state.allSessions = Array.isArray(data.sessions) ? data.sessions : [];
 
@@ -421,6 +460,7 @@
 
     hasRenderedOnce = true;
     lastUsageRender = { data, queryKey: ctx.queryKey, calendarKey };
+    committedUsage = etag ? { key: usageValidatorKey(request), etag } : null;
   }
 
   /* -------------------------------------------------- meter and readout */
@@ -603,7 +643,7 @@
 
     state.autoRefreshInFlight = true;
     try {
-      await fetchUsageData();
+      await fetchUsageData(false, false, true);
     } catch (err) {
       console.error('Error in auto-refresh fetchUsageData:', err);
     } finally {
@@ -644,7 +684,13 @@
       const pending = state.pendingRender;
       state.pendingRender = null;
       try {
-        renderUsagePayload(pending.data, pending.request, pending.hasUsagePricing, pending.isUserInitiated);
+        renderUsagePayload(
+          pending.data,
+          pending.request,
+          pending.hasUsagePricing,
+          pending.isUserInitiated,
+          pending.etag || null,
+        );
       } catch (err) {
         console.error('Error rendering deferred usage payload:', err);
       }

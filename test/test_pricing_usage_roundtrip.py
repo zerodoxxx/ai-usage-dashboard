@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import shutil
 import subprocess
@@ -200,3 +201,317 @@ def test_dashboard_uses_embedded_pricing_with_generation_protection_and_legacy_f
     assert observed["legacyPricingRevisions"] == ["fallback"]
     assert observed["legacyRenderedRates"] == [2]
     assert observed["legacyPricingFetches"] == 1
+
+
+NODE_POLL_HARNESS = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const apiSource = fs.readFileSync(process.argv[1], 'utf8');
+const dashboardSource = fs.readFileSync(process.argv[2], 'utf8');
+
+async function flush() {
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+// ---- api.js: request shape and 304 handling -------------------------------
+async function runApi() {
+  const calls = [];
+  let decoded = 0;
+  const responses = [];
+  const window = {};
+  const sandbox = {
+    window,
+    URLSearchParams,
+    AbortController,
+    Date,
+    fetch: async (url, init) => {
+      calls.push({ url, headers: init.headers || null, cache: init.cache });
+      return responses.shift();
+    },
+  };
+  vm.runInNewContext(apiSource, sandbox, { filename: 'api.js' });
+  const api = window.DashboardApi;
+  const notModified = {
+    status: 304,
+    ok: false,
+    headers: { get: () => '"sha256-a"' },
+    text: async () => { decoded += 1; return ''; },
+    json: async () => { decoded += 1; return {}; },
+  };
+  const okResponse = (etag, body) => ({
+    status: 200,
+    ok: true,
+    headers: { get: (name) => (name.toLowerCase() === 'etag' ? etag : null) },
+    text: async () => { decoded += 1; return body; },
+  });
+
+  responses.push(notModified);
+  const poll = await api.requestUsage('all', '7d', false, {}, { allowStale: true, etag: '"sha256-a"' });
+  responses.push(okResponse('"sha256-b"', '{"marker":1}'));
+  const manual = await api.requestUsage('all', '7d', true);
+  responses.push(okResponse(null, '{"marker":2}'));
+  const legacy = await api.requestUsage('all', '7d', true, {}, { view: 'summary' });
+  return {
+    poll, manual, legacy, decoded, calls,
+  };
+}
+
+// ---- dashboard.js: validator bookkeeping ----------------------------------
+async function runDashboard() {
+  const BASE = Date.UTC(2026, 5, 15, 12, 0, 0);
+  const realNow = Date.now.bind(Date);
+  let clock = 0;
+  class FakeDate extends Date {
+    constructor(...args) { if (args.length) super(...args); else super(BASE + clock); }
+    static now() { return BASE + clock; }
+  }
+  void realNow;
+
+  const listeners = {};
+  const makeElement = (id) => ({
+    id,
+    checked: true,
+    value: '',
+    options: [],
+    addEventListener(name, callback) { listeners[`${id}:${name}`] = callback; },
+    querySelector() { return null; },
+  });
+  const elementsById = {};
+  for (const id of ['refresh-btn', 'time-range-select', 'auto-refresh-toggle']) {
+    elementsById[id] = makeElement(id);
+  }
+
+  let active = true;
+  let activityCallback = null;
+  const timers = new Map();
+  let nextTimer = 1;
+  const sandbox = {
+    console, Promise, URLSearchParams, Intl, setInterval, clearInterval,
+    Date: FakeDate,
+    setTimeout(callback) { const id = nextTimer; nextTimer += 1; timers.set(id, callback); return id; },
+    clearTimeout(id) { timers.delete(id); },
+  };
+
+  const calls = [];
+  const rendered = [];
+  const script = [];
+  const requestUsage = async (tool, timeRange, isUserInitiated, custom, options) => {
+    calls.push({ tool, timeRange, isUserInitiated, options: { ...options } });
+    return script.shift();
+  };
+  let pricingFetches = 0;
+  let ready;
+  const document = {
+    readyState: 'loading',
+    documentElement: { getAttribute() { return null; }, setAttribute() {} },
+    addEventListener(name, callback) { if (name === 'DOMContentLoaded') ready = callback; },
+    getElementById: (id) => elementsById[id] || null,
+    querySelectorAll() { return []; },
+    dispatchEvent() {},
+  };
+  const window = {
+    PageActivity: {
+      isActive: () => active,
+      onChange(callback) { activityCallback = callback; return () => {}; },
+    },
+    DashboardApi: {
+      requestUsage,
+      fetchPricing: async () => { pricingFetches += 1; return {}; },
+      updatePricingStatus() {},
+    },
+    DashboardUtils: {
+      formatUsd: String, formatRate: String, formatInt: String, formatCompactSig: String,
+      formatDateTime: () => 'date 12:34',
+      showToast() {},
+    },
+    DashboardAnalytics: { updateAnalytics() {} },
+    DashboardTables: { renderModelLedger() {}, renderModelTable() {}, renderSessionsTable() {} },
+    DashboardCharts: { updateCharts(data) { rendered.push(data.marker); } },
+  };
+  Object.assign(sandbox, { window, document });
+  vm.runInNewContext(dashboardSource, sandbox, { filename: 'dashboard.js' });
+
+  const payload = (marker) => ({
+    summary: {}, analytics: {}, models: [], sessions: [], timezone: 'UTC', marker, pricing: { __meta__: {} },
+  });
+  const ok = (marker, etag) => ({ status: 'ok', data: payload(marker), etag });
+  const firePoll = async () => {
+    const [id, callback] = Array.from(timers.entries()).pop();
+    timers.delete(id);
+    callback();
+    await flush();
+  };
+  const sent = (index) => ({
+    allowStale: calls[index].options.allowStale,
+    etag: calls[index].options.etag,
+    isUserInitiated: calls[index].isUserInitiated,
+  });
+  const steps = {};
+
+  // init: no validator yet; commits "A".
+  script.push(ok('A', '"A"'));
+  ready();
+  await flush();
+  steps.afterInit = { rendered: rendered.slice(), sent: sent(0) };
+
+  // Poll -> 304: no render, no pricing work.
+  const pricingBefore = pricingFetches;
+  script.push({ status: 'not-modified' });
+  await firePoll();
+  steps.notModified = {
+    sent: sent(1),
+    rendered: rendered.slice(),
+    pricingFetchDelta: pricingFetches - pricingBefore,
+    timerRearmed: timers.size,
+  };
+
+  // Poll -> 200 "B" renders and commits; the next poll sends it.
+  script.push(ok('B', '"B"'));
+  await firePoll();
+  script.push({ status: 'not-modified' });
+  await firePoll();
+  steps.afterChange = { rendered: rendered.slice(), sent: sent(3) };
+
+  // Manual refresh sends neither flag and commits "C".
+  script.push(ok('C', '"C"'));
+  listeners['refresh-btn:click']();
+  await flush();
+  steps.manual = { sent: sent(4), rendered: rendered.slice() };
+
+  // A poll answered while the page is hidden is stashed, then discarded by a
+  // catch-up fetch: its ETag must never be sent.
+  const hidden = deferred();
+  script.push(hidden.promise);
+  await firePoll();
+  active = false;
+  hidden.resolve(ok('D', '"D"'));
+  await flush();
+  const renderedWhileHidden = rendered.slice();
+  clock += 31000;
+  script.push({ status: 'not-modified' });
+  active = true;
+  activityCallback(true);
+  await flush();
+  steps.discarded = {
+    renderedWhileHidden,
+    rendered: rendered.slice(),
+    sent: sent(6),
+  };
+
+  // A stashed payload that is rendered on return becomes the validator.
+  const hidden2 = deferred();
+  script.push(hidden2.promise);
+  await firePoll();
+  active = false;
+  hidden2.resolve(ok('E', '"E"'));
+  await flush();
+  active = true;
+  activityCallback(true);
+  await flush();
+  script.push({ status: 'not-modified' });
+  await firePoll();
+  steps.committedAfterStash = { rendered: rendered.slice(), sent: sent(8) };
+
+  // A filter change is a fresh request: no validator, and a response without an
+  // ETag leaves nothing to send on the next poll.
+  script.push(ok('F', null));
+  elementsById['time-range-select'].value = '7d';
+  listeners['time-range-select:change']({ target: { value: '7d' } });
+  await flush();
+  script.push({ status: 'not-modified' });
+  await firePoll();
+  steps.filter = { change: sent(9), nextPoll: sent(10), range: calls[9].timeRange };
+
+  // After the new range commits an ETag it is sent again.
+  script.push(ok('G', '"G"'));
+  await firePoll();
+  script.push({ status: 'not-modified' });
+  await firePoll();
+  steps.filterEtag = { sent: sent(12), range: calls[12].timeRange };
+  return steps;
+}
+
+(async () => {
+  process.stdout.write(JSON.stringify({ api: await runApi(), dashboard: await runDashboard() }));
+})();
+"""
+
+
+@functools.lru_cache(maxsize=1)
+def _run_poll_harness() -> dict[str, object]:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for the dashboard integration harness")
+
+    js_dir = Path(__file__).resolve().parents[1] / "src" / "static" / "js"
+    result = subprocess.run(
+        [node, "-e", NODE_POLL_HARNESS, str(js_dir / "api.js"), str(js_dir / "dashboard.js")],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    return json.loads(result.stdout)
+
+
+def test_dashboard_usage_304_skips_decode_and_render() -> None:
+    observed = _run_poll_harness()
+    api = observed["api"]
+    dashboard = observed["dashboard"]
+
+    # api.js: a 304 never reads the body and reports not-modified.
+    assert api["poll"] == {"status": "not-modified"}
+    assert api["calls"][0]["headers"] == {"If-None-Match": '"sha256-a"'}
+    assert api["decoded"] == 2  # only the two 200 responses were decoded
+    assert api["manual"]["etag"] == '"sha256-b"'
+    assert api["legacy"]["etag"] is None
+
+    # dashboard.js: a 304 poll renders nothing, fetches no pricing, and re-arms the timer.
+    assert dashboard["afterInit"]["rendered"] == ["A"]
+    assert dashboard["notModified"]["rendered"] == ["A"]
+    assert dashboard["notModified"]["pricingFetchDelta"] == 0
+    assert dashboard["notModified"]["timerRearmed"] == 1
+
+
+def test_dashboard_sends_poll_flag_and_only_committed_etag() -> None:
+    observed = _run_poll_harness()
+    api = observed["api"]
+    dashboard = observed["dashboard"]
+
+    # Request shape: no cache-busting timestamp, allow_stale only on polls, view only when not full.
+    poll_url, manual_url, summary_url = (call["url"] for call in api["calls"])
+    assert poll_url == "/api/usage?tool=all&time_range=7d&allow_stale=true"
+    assert manual_url == "/api/usage?tool=all&time_range=7d"
+    assert summary_url == "/api/usage?tool=all&time_range=7d&view=summary"
+    assert all(call["cache"] == "no-store" for call in api["calls"])
+
+    # init and manual refresh send no validator and no poll flag.
+    assert dashboard["afterInit"]["sent"] == {"allowStale": False, "etag": None, "isUserInitiated": False}
+    assert dashboard["manual"]["sent"] == {"allowStale": False, "etag": None, "isUserInitiated": True}
+
+    # Polls send the flag and the ETag of the last committed render.
+    assert dashboard["notModified"]["sent"] == {"allowStale": True, "etag": '"A"', "isUserInitiated": False}
+    assert dashboard["afterChange"]["rendered"] == ["A", "B"]
+    assert dashboard["afterChange"]["sent"]["etag"] == '"B"'
+
+    # A stashed-then-discarded response is never committed; the poll falls back to "C".
+    assert dashboard["discarded"]["renderedWhileHidden"] == dashboard["manual"]["rendered"]
+    assert dashboard["discarded"]["rendered"] == dashboard["manual"]["rendered"]
+    assert dashboard["discarded"]["sent"] == {"allowStale": True, "etag": '"C"', "isUserInitiated": False}
+
+    # A stashed response that is rendered on return does become the validator.
+    assert dashboard["committedAfterStash"]["rendered"][-1] == "E"
+    assert dashboard["committedAfterStash"]["sent"]["etag"] == '"E"'
+
+    # A filter change is fresh, and the old range's validator does not survive it.
+    assert dashboard["filter"]["change"] == {"allowStale": False, "etag": None, "isUserInitiated": True}
+    assert dashboard["filter"]["range"] == "7d"
+    assert dashboard["filter"]["nextPoll"]["etag"] is None
+    assert dashboard["filterEtag"]["sent"]["etag"] == '"G"'
