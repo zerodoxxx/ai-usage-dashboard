@@ -805,6 +805,9 @@ input[type="date"].control {
 
 .odometer-ribbon {
   display: block;
+}
+
+.odometer-ribbon.is-rolling {
   will-change: transform;
 }
 
@@ -1969,4 +1972,15 @@ th[aria-sort="ascending"] .model-sort__chevron {
     animation: none !important;
     transition: none !important;
   }
+}
+
+html.page-inactive *,
+html.page-inactive *::before,
+html.page-inactive *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+
+html.page-inactive .odometer-ribbon {
+  will-change: auto !important;
 }

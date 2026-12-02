@@ -103,6 +103,10 @@
       : Date.now();
   }
 
+  function pageIsActive() {
+    return !global.PageActivity || global.PageActivity.isActive();
+  }
+
   class RollingOdometer {
     /**
      * @param {Object} options
@@ -136,6 +140,12 @@
       this.slots = []; // Mounted slot descriptors: { type: 'digit'|'sep', char, element, ribbon, ... }
       this._nixie = false;
       this._boot = null;
+      this._pendingRafs = new Set();
+      if (global.PageActivity && typeof global.PageActivity.onChange === 'function') {
+        this._activityUnsubscribe = global.PageActivity.onChange((active) => {
+          if (!active) this._deactivate();
+        });
+      }
 
       this._init();
     }
@@ -249,7 +259,9 @@
       const num = Number.isFinite(parsed) ? parsed : 0;
       const formatted = this._formatValue(num);
 
-      let forced = forceImmediate;
+      const inactive = !pageIsActive();
+      let forced = forceImmediate || inactive;
+      if (inactive && this._boot) this._cancelBoot();
       if (this._boot) {
         if (formatted === this._boot.target) {
           // Same reading as the sequence is already settling on.
@@ -291,11 +303,47 @@
 
     _rollTo(slot, delay, immediate) {
       if (immediate) {
+        slot.ribbon.classList.remove('is-rolling');
         slot.ribbon.style.transition = 'none';
       } else {
         slot.ribbon.style.transition = `transform ${this.duration}ms ${ROLL_EASING} ${delay}ms`;
       }
       slot.ribbon.style.transform = `translateY(-${slot.currentDigit * 10}%)`;
+    }
+
+    _requestFrame(callback) {
+      let raf = 0;
+      raf = global.requestAnimationFrame(() => {
+        this._pendingRafs.delete(raf);
+        if (pageIsActive()) callback();
+      });
+      this._pendingRafs.add(raf);
+      return raf;
+    }
+
+    _deactivate() {
+      this._cancelBoot();
+      this._pendingRafs.forEach((raf) => global.cancelAnimationFrame(raf));
+      this._pendingRafs.clear();
+      this.slots.forEach((slot) => {
+        if (slot.type !== 'digit') return;
+        if (slot.ribbon) {
+          slot.ribbon.classList.remove('is-rolling');
+          slot.ribbon.style.transition = 'none';
+        }
+        if (slot.surge) {
+          try { slot.surge.cancel(); } catch (err) { /* already gone */ }
+          slot.surge = null;
+        }
+        if (slot.animation) {
+          try { slot.animation.cancel(); } catch (err) { /* already gone */ }
+          slot.animation = null;
+        }
+        if (slot.nums) slot.nums.forEach((num) => { num.style.transitionDelay = ''; });
+        if (slot.bloom) slot.bloom.style.transitionDelay = '';
+        if (slot.element) slot.element.classList.remove('is-cycling');
+      });
+      this.update(this.currentValue, true);
     }
 
     _animateExistingSlots(descs, immediate) {
@@ -435,6 +483,14 @@
           const ribbon = document.createElement('span');
           ribbon.className = 'odometer-ribbon';
           ribbon.setAttribute('aria-hidden', 'true');
+          ribbon.addEventListener('transitionrun', (event) => {
+            if (event.propertyName === 'transform') ribbon.classList.add('is-rolling');
+          });
+          const clearRolling = (event) => {
+            if (event.propertyName === 'transform') ribbon.classList.remove('is-rolling');
+          };
+          ribbon.addEventListener('transitionend', clearRolling);
+          ribbon.addEventListener('transitioncancel', clearRolling);
           for (let i = 0; i <= 9; i++) {
             ribbon.appendChild(this._numSpan(i));
           }
@@ -490,8 +546,8 @@
       if (immediate) {
         digitSlots.forEach((slot) => this._rollTo(slot, 0, true));
       } else {
-        requestAnimationFrame(() => {
-          requestAnimationFrame(() => {
+        this._requestFrame(() => {
+          this._requestFrame(() => {
             digitSlots.forEach((slot, idx) => {
               this._rollTo(slot, (totalDigits - 1 - idx) * STAGGER_MS, false);
             });
@@ -517,7 +573,7 @@
     boot(value) {
       this._cancelBoot();
       this.update(value, true);
-      if (prefersReducedMotion()) return;
+      if (prefersReducedMotion() || !pageIsActive()) return;
       if (!this.slots.some((s) => s.type === 'digit')) return;
 
       const target = this._formatValue(this.currentValue);
@@ -644,12 +700,14 @@
           ],
           { duration: settleAt, easing: BOOT_DRUM_EASING, fill: 'forwards' },
         );
+        slot.animation = spin;
         boot.anims.push(spin);
 
         spin.onfinish = () => {
           if (this._boot !== boot) return;
           collapse(slot);
           spin.cancel();
+          slot.animation = null;
           // A tiny mechanical clunk: 1px past the stop, settling back.
           const rest = `-${digit * 10}%`;
           const clunk = ribbon.animate(
@@ -659,6 +717,8 @@
             ],
             { duration: CLUNK_MS, easing: 'ease-out' },
           );
+          slot.animation = clunk;
+          clunk.onfinish = () => { if (slot.animation === clunk) slot.animation = null; };
           boot.anims.push(clunk);
           remaining--;
           if (remaining === 0) this._boot = null;

@@ -4,11 +4,14 @@
  * theme toggle and UI dispatch. Data fetching lives in api.js, rendering in
  * charts.js / tables.js / analytics.js, shared helpers in utils.js.
  *
- * Load order (see index.html): odometer.js, utils.js, api.js, charts.js,
+ * Load order (see index.html): activity.js, odometer.js, utils.js, api.js, charts.js,
  * tables.js, analytics.js, then this file.
  */
 (function () {
   'use strict';
+
+  // activity.js is always loaded first on the page; harnesses that omit it get an always-active stub.
+  const PageActivity = window.PageActivity || { isActive: () => true, onChange: () => () => {} };
 
   const THEME_KEY = 'aiud.theme';
   const DEFAULT_TIME_RANGE = '30d';
@@ -48,6 +51,9 @@
     customDraftTool: null,
     autoRefreshInterval: 30000,
     refreshTimer: null,
+    lastFetchAt: null,
+    pendingRender: null,
+    autoRefreshInFlight: false,
     pricingData: null,
     currentUsageData: null,
     allSessions: [],
@@ -243,13 +249,14 @@
    * Fetch usage data from /api/usage?tool=...&time_range=...[&start=...&end=...]
    * @param {boolean} [isUserInitiated=false]
    */
-  async function fetchUsageData(isUserInitiated = false) {
+  async function fetchUsageData(isUserInitiated = false, allowInactiveRender = false) {
     if (state.customPending) {
       if (isUserInitiated) {
         window.DashboardUtils.showToast('Apply a custom date range before refreshing.', 'info');
       }
       return;
     }
+    if (isUserInitiated) state.pendingRender = null;
 
     // A skipped poll must not supersede the request whose result is still pending.
     // Keep the guard through pricing and rendering, while user requests may abort it.
@@ -295,100 +302,13 @@
 
       if (!isCurrentUsageRequest(generation)) return;
 
-      const ctx = {
-        boot: !hasRenderedOnce,
-        queryKey: JSON.stringify([request.tool, request.timeRange, request.start, request.end]),
-        tool: request.tool,
-        timeRange: request.timeRange,
-      };
-      updateStoreHealth(data.store);
-      // Keep badges and calendar labels current even when the data is unchanged.
-      const calendarKey = usageCalendarKey(data.timezone);
-      if (!isUserInitiated && hasUsagePricing && lastUsageRender?.data === data
-        && lastUsageRender.queryKey === ctx.queryKey && lastUsageRender.calendarKey === calendarKey) {
-        markUsageSynced(data.timezone || '');
+      state.lastFetchAt = Date.now();
+      if (!isUserInitiated && !allowInactiveRender && !PageActivity.isActive()) {
+        state.pendingRender = { data, request, hasUsagePricing, isUserInitiated };
         return;
       }
-
-      lastUsageRender = null;
-      state.currentUsageData = data;
-      state.allSessions = Array.isArray(data.sessions) ? data.sessions : [];
-
-      // Update UI components
-      updateMeter(data.summary || {}, data.analytics || {}, request, ctx);
-      const rangeLabel = describeRangeLabel(request.timeRange, request.start, request.end);
-      const timezoneSuffix = data.timezone ? ` (${data.timezone})` : '';
-      window.DashboardAnalytics.updateAnalytics(data.analytics || {}, data.summary || {}, {
-        analyticsWindowBadge: elements.analyticsWindowBadge,
-        analyticsCallCount: elements.analyticsCallCount,
-        analyticsAvgCost: elements.analyticsAvgCost,
-        analyticsAvgTokens: elements.analyticsAvgTokens,
-        analyticsMonthlyProjection: elements.analyticsMonthlyProjection,
-        analyticsProjectionBasis: elements.analyticsProjectionBasis,
-        analyticsPeakDayCost: elements.analyticsPeakDayCost,
-        analyticsPeakDayDetail: elements.analyticsPeakDayDetail,
-        analyticsActiveDays: elements.analyticsActiveDays,
-        topSessionsTableBody: elements.topSessionsTableBody,
-        comparisonSubtitle: elements.comparisonSubtitle,
-        comparisonContent: elements.comparisonContent,
-        selectedRangeLabel: `${rangeLabel}${timezoneSuffix}`,
-        timezone: data.timezone || '',
-      });
-      window.DashboardTables.renderModelLedger(data.models || [], elements.modelLedger);
-      window.DashboardTables.renderModelTable(data.models || [], {
-        tbody: elements.modelsTableBody,
-        countBadge: elements.modelsCountBadge,
-        pricingData: state.pricingData,
-        unpricedBanner: elements.unpricedBanner,
-      });
-      window.DashboardTables.renderSessionsTable(state.allSessions, state.searchQuery, {
-        tbody: elements.sessionsTableBody,
-        countBadge: elements.sessionsCountBadge,
-        timezone: data.timezone || '',
-      });
-      try {
-        window.DashboardCharts.updateCharts(data, ctx);
-      } catch (chartErr) {
-        // A chart failure must not take down the meter, ledger and tables.
-        console.error('Failed to render charts:', chartErr);
-      }
-
-      if (window.DashboardMilestones && typeof window.DashboardMilestones.update === 'function') {
-        try {
-          window.DashboardMilestones.update(data, ctx);
-        } catch (featureErr) {
-          console.error('Failed to update milestones:', featureErr);
-        }
-      }
-      if (window.DashboardReceipt && typeof window.DashboardReceipt.update === 'function') {
-        try {
-          window.DashboardReceipt.update(data, ctx);
-          if (elements.storeHealthBanner && !elements.storeHealthBanner.hidden) {
-            const receipt = document.getElementById('receipt');
-            if (receipt) receipt.hidden = true;
-          }
-        } catch (featureErr) {
-          console.error('Failed to update receipt:', featureErr);
-        }
-      }
-      if (window.DashboardSkyline && typeof window.DashboardSkyline.update === 'function') {
-        try {
-          window.DashboardSkyline.update(data, ctx);
-        } catch (featureErr) {
-          console.error('Failed to update skyline:', featureErr);
-        }
-      }
-      if (window.DashboardLinked && typeof window.DashboardLinked.update === 'function') {
-        try {
-          window.DashboardLinked.update(data, ctx);
-        } catch (featureErr) {
-          console.error('Failed to update linked views:', featureErr);
-        }
-      }
-
-      markUsageSynced(data.timezone || '');
-      hasRenderedOnce = true;
-      lastUsageRender = { data, queryKey: ctx.queryKey, calendarKey };
+      state.pendingRender = null;
+      renderUsagePayload(data, request, hasUsagePricing, isUserInitiated);
     } catch (err) {
       if (!isCurrentUsageRequest(generation)) return;
       console.warn('Failed to fetch usage metrics:', err);
@@ -403,6 +323,104 @@
     } finally {
       if (state.activeUsageRequest === generation) state.activeUsageRequest = null;
     }
+  }
+
+
+  function renderUsagePayload(data, request, hasUsagePricing, isUserInitiated) {
+    const ctx = {
+      boot: !hasRenderedOnce,
+      queryKey: JSON.stringify([request.tool, request.timeRange, request.start, request.end]),
+      tool: request.tool,
+      timeRange: request.timeRange,
+    };
+    updateStoreHealth(data.store);
+    // Keep badges and calendar labels current even when the data is unchanged.
+    const calendarKey = usageCalendarKey(data.timezone);
+    if (!isUserInitiated && hasUsagePricing && lastUsageRender?.data === data
+      && lastUsageRender.queryKey === ctx.queryKey && lastUsageRender.calendarKey === calendarKey) {
+      markUsageSynced(data.timezone || '');
+      return;
+    }
+
+    lastUsageRender = null;
+    state.currentUsageData = data;
+    state.allSessions = Array.isArray(data.sessions) ? data.sessions : [];
+
+    // Update UI components
+    updateMeter(data.summary || {}, data.analytics || {}, request, ctx);
+    const rangeLabel = describeRangeLabel(request.timeRange, request.start, request.end);
+    const timezoneSuffix = data.timezone ? ` (${data.timezone})` : '';
+    window.DashboardAnalytics.updateAnalytics(data.analytics || {}, data.summary || {}, {
+      analyticsWindowBadge: elements.analyticsWindowBadge,
+      analyticsCallCount: elements.analyticsCallCount,
+      analyticsAvgCost: elements.analyticsAvgCost,
+      analyticsAvgTokens: elements.analyticsAvgTokens,
+      analyticsMonthlyProjection: elements.analyticsMonthlyProjection,
+      analyticsProjectionBasis: elements.analyticsProjectionBasis,
+      analyticsPeakDayCost: elements.analyticsPeakDayCost,
+      analyticsPeakDayDetail: elements.analyticsPeakDayDetail,
+      analyticsActiveDays: elements.analyticsActiveDays,
+      topSessionsTableBody: elements.topSessionsTableBody,
+      comparisonSubtitle: elements.comparisonSubtitle,
+      comparisonContent: elements.comparisonContent,
+      selectedRangeLabel: `${rangeLabel}${timezoneSuffix}`,
+      timezone: data.timezone || '',
+    });
+    window.DashboardTables.renderModelLedger(data.models || [], elements.modelLedger);
+    window.DashboardTables.renderModelTable(data.models || [], {
+      tbody: elements.modelsTableBody,
+      countBadge: elements.modelsCountBadge,
+      pricingData: state.pricingData,
+      unpricedBanner: elements.unpricedBanner,
+    });
+    window.DashboardTables.renderSessionsTable(state.allSessions, state.searchQuery, {
+      tbody: elements.sessionsTableBody,
+      countBadge: elements.sessionsCountBadge,
+      timezone: data.timezone || '',
+    });
+    try {
+      window.DashboardCharts.updateCharts(data, ctx);
+    } catch (chartErr) {
+      // A chart failure must not take down the meter, ledger and tables.
+      console.error('Failed to render charts:', chartErr);
+    }
+
+    if (window.DashboardMilestones && typeof window.DashboardMilestones.update === 'function') {
+      try {
+        window.DashboardMilestones.update(data, ctx);
+      } catch (featureErr) {
+        console.error('Failed to update milestones:', featureErr);
+      }
+    }
+    if (window.DashboardReceipt && typeof window.DashboardReceipt.update === 'function') {
+      try {
+        window.DashboardReceipt.update(data, ctx);
+        if (elements.storeHealthBanner && !elements.storeHealthBanner.hidden) {
+          const receipt = document.getElementById('receipt');
+          if (receipt) receipt.hidden = true;
+        }
+      } catch (featureErr) {
+        console.error('Failed to update receipt:', featureErr);
+      }
+    }
+    if (window.DashboardSkyline && typeof window.DashboardSkyline.update === 'function') {
+      try {
+        window.DashboardSkyline.update(data, ctx);
+      } catch (featureErr) {
+        console.error('Failed to update skyline:', featureErr);
+      }
+    }
+    if (window.DashboardLinked && typeof window.DashboardLinked.update === 'function') {
+      try {
+        window.DashboardLinked.update(data, ctx);
+      } catch (featureErr) {
+        console.error('Failed to update linked views:', featureErr);
+      }
+    }
+
+    markUsageSynced(data.timezone || '');
+    hasRenderedOnce = true;
+    lastUsageRender = { data, queryKey: ctx.queryKey, calendarKey };
   }
 
   /* -------------------------------------------------- meter and readout */
@@ -565,17 +583,73 @@
   /**
    * Setup recurring auto-refresh timer
    */
-  function setupAutoRefresh() {
+  function scheduleAutoRefresh(delay) {
     if (state.refreshTimer) {
-      clearInterval(state.refreshTimer);
+      clearTimeout(state.refreshTimer);
       state.refreshTimer = null;
     }
 
-    if (elements.autoRefreshToggle && elements.autoRefreshToggle.checked) {
-      state.refreshTimer = setInterval(() => {
-        fetchUsageData().catch((err) => console.error('Error in auto-refresh fetchUsageData:', err));
-      }, state.autoRefreshInterval);
+    if (!PageActivity.isActive() || !elements.autoRefreshToggle?.checked) return;
+    state.refreshTimer = setTimeout(runAutoRefresh, Math.max(0, delay));
+  }
+
+  async function runAutoRefresh() {
+    state.refreshTimer = null;
+    if (!PageActivity.isActive() || !elements.autoRefreshToggle?.checked) return;
+    if (state.activeUsageRequest !== null || state.autoRefreshInFlight) {
+      scheduleAutoRefresh(1000);
+      return;
     }
+
+    state.autoRefreshInFlight = true;
+    try {
+      await fetchUsageData();
+    } catch (err) {
+      console.error('Error in auto-refresh fetchUsageData:', err);
+    } finally {
+      state.autoRefreshInFlight = false;
+      scheduleAutoRefresh(state.autoRefreshInterval);
+    }
+  }
+
+  function setupAutoRefresh() {
+    if (!PageActivity.isActive()) {
+      if (state.refreshTimer) clearTimeout(state.refreshTimer);
+      state.refreshTimer = null;
+      return;
+    }
+    if (!elements.autoRefreshToggle?.checked) {
+      if (state.refreshTimer) clearTimeout(state.refreshTimer);
+      state.refreshTimer = null;
+      return;
+    }
+    const elapsed = state.lastFetchAt === null ? state.autoRefreshInterval : Date.now() - state.lastFetchAt;
+    scheduleAutoRefresh(state.autoRefreshInterval - elapsed);
+  }
+
+  function handleActivityChange(isActive) {
+    if (state.refreshTimer) clearTimeout(state.refreshTimer);
+    state.refreshTimer = null;
+    if (!isActive) return;
+
+    const refreshEnabled = Boolean(elements.autoRefreshToggle?.checked);
+    const elapsed = state.lastFetchAt === null ? Infinity : Date.now() - state.lastFetchAt;
+    if (refreshEnabled && elapsed >= state.autoRefreshInterval) {
+      state.pendingRender = null;
+      runAutoRefresh();
+      return;
+    }
+
+    if (state.pendingRender) {
+      const pending = state.pendingRender;
+      state.pendingRender = null;
+      try {
+        renderUsagePayload(pending.data, pending.request, pending.hasUsagePricing, pending.isUserInitiated);
+      } catch (err) {
+        console.error('Error rendering deferred usage payload:', err);
+      }
+    }
+    setupAutoRefresh();
   }
 
   /* ------------------------------------------------ custom range popover */
@@ -689,6 +763,7 @@
    * Attach all DOM event listeners
    */
   function setupEventListeners() {
+    PageActivity.onChange(handleActivityChange);
     setupToolFilter();
 
     // Time range dropdown switch
@@ -932,7 +1007,7 @@
 
     // Usage includes the matching pricing catalog on current servers.
     try {
-      await fetchUsageData();
+      await fetchUsageData(false, true);
     } catch (err) {
       console.error('Initial fetchUsageData error:', err);
     }

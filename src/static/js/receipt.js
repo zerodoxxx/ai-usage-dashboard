@@ -11,6 +11,10 @@
     printing: false,
   };
 
+  function pageIsActive() {
+    return !window.PageActivity || window.PageActivity.isActive();
+  }
+
   function ensureSection() {
     let receipt = document.getElementById('receipt');
     if (!receipt) return null;
@@ -172,6 +176,16 @@
     state.printing = false;
   }
 
+  function finishReceipt(receipt, bill) {
+    clearTimers();
+    if (bill) render(receipt, bill);
+    receipt.querySelectorAll('.receipt__line--pending, .receipt__line--feed, .receipt__line--enter, .receipt__line--changed, .receipt__cost--out, .receipt__cost--in')
+      .forEach((el) => el.classList.remove(
+        'receipt__line--pending', 'receipt__line--feed', 'receipt__line--enter',
+        'receipt__line--changed', 'receipt__cost--out', 'receipt__cost--in',
+      ));
+  }
+
   function printLine(line) {
     line.classList.remove('receipt__line--pending');
     line.classList.add('receipt__line--feed', 'receipt__line--enter');
@@ -287,7 +301,9 @@
     const first = !state.initialized;
     const rankingChanged = !first && (bill.items.length !== state.bill.items.length
       || bill.items.some((row, index) => row.key !== state.bill.items[index].key));
-    if (reducedMotion || first || queryKey !== state.queryKey || rankingChanged) {
+    if (!pageIsActive()) {
+      finishReceipt(receipt, bill);
+    } else if (reducedMotion || first || queryKey !== state.queryKey || rankingChanged) {
       clearTimers();
       if (reducedMotion || (first && !ctx.boot)) render(receipt, bill);
       else reprint(receipt, bill, first && ctx.boot);
@@ -297,6 +313,15 @@
     state.initialized = true;
     state.queryKey = queryKey;
     state.bill = bill;
+  }
+
+  if (window.PageActivity && typeof window.PageActivity.onChange === 'function') {
+    window.PageActivity.onChange((active) => {
+      if (!active) {
+        const receipt = document.getElementById('receipt');
+        if (receipt) finishReceipt(receipt, state.bill);
+      }
+    });
   }
 
   window.DashboardReceipt = { update };

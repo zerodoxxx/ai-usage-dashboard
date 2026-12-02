@@ -40,6 +40,12 @@
   let paletteReady = false;
   let initialized = false;
   let chartAnimationDefaults = null;
+  let pageActive = !window.PageActivity || window.PageActivity.isActive();
+  let pendingDashboardUpdate = null;
+  let chartsDrawnOnce = false;
+  let pendingFocusUpdate = null;
+  let themeRefreshPending = false;
+  let forceNoAnimation = false;
 
   const charts = { daily: null, cache: null, hourly: null, donut: null };
   const dailyState = { days: [], totals: { cost: 0, calls: 0, tokens: 0 }, multiYear: false };
@@ -271,6 +277,10 @@
   function refreshTheme() {
     readPalette();
     applyChartDefaults();
+    if (!pageActive) {
+      themeRefreshPending = true;
+      return;
+    }
     Object.keys(charts).forEach((key) => {
       const inst = charts[key];
       if (!inst || !inst.chart) return;
@@ -342,11 +352,15 @@
 
   function commit(inst) {
     // Only the very first render animates (and only when motion is allowed).
-    inst.chart.update(inst.rendered ? 'none' : undefined);
+    inst.chart.update(forceNoAnimation || inst.rendered ? 'none' : undefined);
     inst.rendered = true;
   }
 
   function scheduleUpdate(chart) {
+    if (!pageActive) {
+      chart.$aiudNeedsUpdate = true;
+      return;
+    }
     if (chart.$aiudPending) return;
     chart.$aiudPending = window.requestAnimationFrame(() => {
       chart.$aiudPending = 0;
@@ -565,6 +579,56 @@
       };
       inst.bootFlagFrame = window.requestAnimationFrame(draw);
     }, 1100);
+  }
+
+  function settleBootAnimation(inst) {
+    const chart = inst.chart;
+    if (!chart) return;
+    if (chart.$aiudPending) window.cancelAnimationFrame(chart.$aiudPending);
+    chart.$aiudPending = 0;
+    chart.stop();
+    cancelBootFlagFade(inst);
+    if (inst.bootAnimationTimer) window.clearTimeout(inst.bootAnimationTimer);
+    inst.bootAnimationTimer = 0;
+    inst.bootAnimating = false;
+    inst.fontRefreshPending = false;
+    if (inst.ui) inst.ui.peakOpacity = 1;
+    chart.update('none');
+  }
+
+  function onActivityChange(value) {
+    pageActive = Boolean(value);
+    if (!pageActive) {
+      Object.keys(charts).forEach((key) => {
+        const inst = charts[key];
+        if (inst && inst.chart) settleBootAnimation(inst);
+      });
+      return;
+    }
+    if (themeRefreshPending) {
+      themeRefreshPending = false;
+      refreshTheme();
+    }
+    if (pendingDashboardUpdate) {
+      const pending = pendingDashboardUpdate;
+      pendingDashboardUpdate = null;
+      forceNoAnimation = true;
+      try { updateCharts(pending.data, pending.ctx); } finally { forceNoAnimation = false; }
+    }
+    if (pendingFocusUpdate) {
+      const pending = pendingFocusUpdate;
+      pendingFocusUpdate = null;
+      setFocus(pending.focus, { ...(pending.options || {}), animate: false });
+    }
+    Object.keys(charts).forEach((key) => {
+      const inst = charts[key];
+      if (!inst || !inst.chart) return;
+      if (inst.fontRefreshPending || inst.chart.$aiudNeedsUpdate) {
+        inst.fontRefreshPending = false;
+        inst.chart.$aiudNeedsUpdate = false;
+        inst.chart.update('none');
+      }
+    });
   }
 
   function finishBootAnimation(inst) {
@@ -933,7 +997,7 @@
     inst.ui.peakValue = peakIndex >= 0 ? peak.format(peakValue, peakIndex) : '';
     inst.ui.peakToken = peak ? peak.token : 'money';
     inst.ui.peakDatasetIndex = peak && Number.isInteger(peak.datasetIndex) ? peak.datasetIndex : 2;
-    const bootDraw = Boolean(boot && !inst.rendered && !prefersReducedMotion());
+    const bootDraw = Boolean(boot && !forceNoAnimation && !inst.rendered && !prefersReducedMotion());
     cancelBootFlagFade(inst);
     if (inst.bootAnimationTimer) window.clearTimeout(inst.bootAnimationTimer);
     inst.bootAnimationTimer = 0;
@@ -1992,6 +2056,10 @@
   }
 
   function setFocus(focus, { animate = true } = {}) {
+    if (!pageActive) {
+      pendingFocusUpdate = { focus, options: { animate } };
+      return;
+    }
     const wasDailyFocus = Boolean(focusedDays);
     const wasHeatmapFocus = Boolean(linkedFocus && linkedFocus.heatmap);
     linkedFocus = focus || null;
@@ -2053,6 +2121,10 @@
         Object.keys(charts).forEach((key) => {
           const inst = charts[key];
           if (!inst || !inst.chart) return;
+          if (!pageActive) {
+            inst.fontRefreshPending = true;
+            return;
+          }
           if (inst.bootAnimating) inst.fontRefreshPending = true;
           else guard('fonts', () => inst.chart.update('none'));
         });
@@ -2062,6 +2134,12 @@
 
   function updateCharts(data, ctx) {
     init();
+    // Defer while inactive, except the very first draw so a tab opened unfocused is not blank.
+    if (!pageActive && chartsDrawnOnce) {
+      pendingDashboardUpdate = { data, ctx };
+      return;
+    }
+    chartsDrawnOnce = true;
     if (!paletteReady) readPalette();
     const payload = data && typeof data === 'object' ? data : {};
     guard('updateDailyChart', () => updateDailyChart(payload, ctx));
@@ -2076,6 +2154,10 @@
     updateCharts,
     setFocus,
   };
+
+  if (window.PageActivity && typeof window.PageActivity.onChange === 'function') {
+    window.PageActivity.onChange(onActivityChange);
+  }
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);

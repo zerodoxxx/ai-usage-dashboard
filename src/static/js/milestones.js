@@ -27,6 +27,18 @@
       && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   }
 
+  function pageIsActive() {
+    return !window.PageActivity || window.PageActivity.isActive();
+  }
+
+  function clearCelebrations() {
+    Object.keys(timers).forEach((kind) => {
+      window.clearTimeout(timers[kind]);
+      timers[kind] = 0;
+    });
+    document.querySelectorAll('.is-celebrating').forEach((el) => el.classList.remove('is-celebrating'));
+  }
+
   function finiteNumber(value) {
     const parsed = Number(value);
     return Number.isFinite(parsed) ? parsed : 0;
@@ -86,6 +98,7 @@
    * @param {number} threshold - dollars for 'cost', tokens for 'tokens'
    */
   function celebrate(kind, threshold) {
+    if (!pageIsActive()) return;
     const value = finiteNumber(threshold);
     if (kind === 'cost') {
       if (!prefersReducedMotion()) {
@@ -100,6 +113,12 @@
       }
       toast(`You passed ${formatTokens(value)} tokens`);
     }
+  }
+
+  if (window.PageActivity && typeof window.PageActivity.onChange === 'function') {
+    window.PageActivity.onChange((active) => {
+      if (!active) clearCelebrations();
+    });
   }
 
   /**
