@@ -136,6 +136,8 @@ python -m pytest
 | `GET /api/usage?tool=agy&time_range=month` | AGY usage for the current calendar month |
 | `GET /api/usage?tool=claude-code&time_range=7d` | Claude Code usage for the past 7 days |
 | `GET /api/usage?tool=all&time_range=custom&start=2026-10-01&end=2026-10-15` | Inclusive local-date range; `end` is optional |
+| `GET /api/usage?view=summary` | Same analytics without session rows; per-tool costs are returned as `tool_costs`. `view=full` (default) is cached separately |
+| `GET /api/usage/sessions` | One page of sessions searched across the store. `q` matches title, model, tool, or id (case-insensitive); `offset` ≥ 0 and `limit` 1–100 (default 100); the response includes `total` |
 | `GET /api/pricing` | Model rates and `__meta__` source/freshness |
 | `GET /api/health` | Server health check |
 

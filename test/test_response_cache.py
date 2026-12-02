@@ -29,8 +29,8 @@ def cached_usage(monkeypatch):
     monkeypatch.setattr(app_module, "refresh_pricing", lambda: None)
     real_key = app_module.usage_cache_key
 
-    def fixed_minute(*args):
-        key = real_key(*args)
+    def fixed_minute(*args, **kwargs):
+        key = real_key(*args, **kwargs)
         return key._replace(minute=1) if key is not None else None
 
     monkeypatch.setattr(app_module, "usage_cache_key", fixed_minute)
@@ -508,5 +508,5 @@ def test_allow_stale_query_param_parsed(monkeypatch, query, expected) -> None:
     monkeypatch.setattr(app_module, "_get_usage_response", get_usage)
     with TestClient(app_module.app) as client:
         assert client.get(f"/api/usage?tool=codex{query}").status_code == 200
-        assert get_usage.call_args.kwargs == {"allow_stale": expected}
+        assert get_usage.call_args.kwargs == {"allow_stale": expected, "include_sessions": True}
         assert client.get("/api/usage?allow_stale=maybe").status_code == 422

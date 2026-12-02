@@ -154,6 +154,6 @@ Events written by the AGY hook (and backfill) carry only the cost known at write
 
 ## Frontend
 
-`dashboard.js` requests `/api/usage` on load, filter changes, and auto-refresh. The response contains usage, analytics, pricing with freshness metadata, and store health. Odometers, charts, tables, and capture chips use the same selected window. Session search is client-side. New requests cancel in-flight requests through an `AbortController`.
+`dashboard.js` requests `/api/usage` on load, filter changes, and auto-refresh. The response contains usage, analytics, pricing with freshness metadata, and store health. Odometers, charts, tables, and capture chips use the same selected window. Session search is server-side: `/api/usage/sessions` filters the whole store by `q` and returns one page at a time (`offset`, `limit` up to 100, plus `total`). New requests cancel in-flight requests through an `AbortController`.
 
 See [setup and the file tree](README.md) for entry points, and [retention](docs/CODEX_RETENTION.md) for optional transcript deletion.

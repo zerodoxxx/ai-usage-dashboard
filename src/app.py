@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
 from time import monotonic
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import TypeAdapter
 from starlette.responses import Response
 
-from src.parsers.aggregator import UsageCacheKey, get_tool_usage, usage_cache_key
+from src.parsers.aggregator import UsageCacheKey, get_tool_sessions, get_tool_usage, usage_cache_key
 from src.pricing import active_pricing_payload, pricing_metadata
 from src.pricing import schedule_pricing_refresh as refresh_pricing  # Existing app-level test hook.
 from src.t3_agy_usage import T3AntigravityCapture
@@ -48,7 +48,7 @@ class _UsageResponse(NamedTuple):
     body: bytes
 
 
-_UsageQuery = tuple[str, str, str | None, str | None]
+_UsageQuery = tuple[str, str, str | None, str | None, bool]
 _USAGE_RESPONSE_CACHE: OrderedDict[tuple[Any, ...], _UsageResponse] = OrderedDict()
 _USAGE_RESPONSE_CACHE_LOCK = RLock()
 _USAGE_RESPONSE_CACHE_LIMIT = 16
@@ -126,15 +126,17 @@ def _build_usage_response(
     start key, which no longer matches the current key (polls may serve it; the
     next fresh request rebuilds).
     """
-    tool, time_range, start, end = query
-    payload = get_tool_usage(tool, time_range=time_range, start=start, end=end)
+    tool, time_range, start, end, include_sessions = query
+    payload = get_tool_usage(
+        tool, time_range=time_range, start=start, end=end, include_sessions=include_sessions,
+    )
     # Aggregation can discover models and update the active rates.
     payload["pricing"] = active_pricing_payload(refresh=False)
     body = _USAGE_RESPONSE_JSON.dump_json(payload)
     store = payload.get("store", {})
     if key is None or provenance is None or not (store.get("database_exists") and store.get("readable")):
         return body, None
-    final_key = usage_cache_key(*query)
+    final_key = usage_cache_key(*query[:4], include_sessions=include_sessions)
     if final_key is None or final_key.view != key.view:
         return body, None
     if not final_attempt and not _same_revision(
@@ -153,7 +155,7 @@ def _build_stable_usage_response(
         # A queued refresh may start after another write or minute rollover, and
         # a retry must start from the revision that invalidated the last build.
         if attempt or background:
-            current_key = usage_cache_key(*query)
+            current_key = usage_cache_key(*query[:4], include_sessions=query[4])
             if current_key is None:
                 return _build_usage_response(query, None)
             if current_key.view == key.view:
@@ -226,7 +228,7 @@ def _run_usage_response_job(
 
 def _get_usage_response(
     tool: str, time_range: str, start: str | None = None, end: str | None = None,
-    *, allow_stale: bool = False,
+    *, allow_stale: bool = False, include_sessions: bool = True,
 ) -> bytes:
     """Return the serialized usage response.
 
@@ -234,11 +236,12 @@ def _get_usage_response(
     validated body while one background rebuild runs. Everyone else waits for
     data computed against the current store and pricing revision. A rebuild
     that fails in the background is not retried for polls for a minute.
+    ``include_sessions=False`` serves the summary view, cached separately.
     """
     refresh_pricing()
-    query = (tool, time_range, start, end)
+    query = (tool, time_range, start, end, include_sessions)
     for waits_left in (1, 0):
-        key = usage_cache_key(*query)
+        key = usage_cache_key(*query[:4], include_sessions=include_sessions)
         if key is None:
             return _build_usage_response(query, None)[0]
 
@@ -294,8 +297,9 @@ async def _sync_t3_agy(capture: T3AntigravityCapture, stop: asyncio.Event) -> No
 
 
 def _prewarm_usage_caches() -> None:
-    _get_usage_response("all", _DEFAULT_USAGE_TIME_RANGE)
-    _get_usage_response("all", "all")
+    # The dashboard only requests the summary view; sessions are paged separately.
+    _get_usage_response("all", _DEFAULT_USAGE_TIME_RANGE, include_sessions=False)
+    _get_usage_response("all", "all", include_sessions=False)
 
 
 async def _prewarm_usage() -> None:
@@ -413,17 +417,64 @@ def api_usage(
             "Initial loads, manual refreshes and filter changes omit it and wait for current data."
         ),
     ),
+    view: Literal["full", "summary"] = Query(
+        default="full",
+        description=(
+            "'full' includes the session rows; 'summary' omits them and returns per-tool costs "
+            "in their place. Page sessions with /api/usage/sessions."
+        ),
+    ),
 ) -> Response:
     """Return real-time usage metrics, summaries, model breakdowns, timelines, and sessions."""
     try:
         return Response(
-            _get_usage_response(tool, time_range, start, end, allow_stale=allow_stale),
+            _get_usage_response(
+                tool, time_range, start, end, allow_stale=allow_stale, include_sessions=view == "full",
+            ),
             media_type="application/json",
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error aggregating usage metrics: {e}")
+
+
+@app.get("/api/usage/sessions", response_model=dict[str, Any])
+def api_usage_sessions(
+    tool: str = Query(
+        default="all",
+        description="Filter sessions by tool: 'all', 'codex', 'agy', 'antigravity', or 'claude-code'.",
+    ),
+    time_range: str = Query(
+        default=_DEFAULT_USAGE_TIME_RANGE,
+        description="Filter sessions by time, using the same values as /api/usage.",
+    ),
+    start: str | None = Query(
+        default=None,
+        description="Inclusive custom-range start date (YYYY-MM-DD, dashboard local time). Required when time_range=custom.",
+    ),
+    end: str | None = Query(
+        default=None,
+        description="Inclusive custom-range end date (YYYY-MM-DD, dashboard local time). Optional; defaults to the current instant when omitted.",
+    ),
+    q: str = Query(
+        default="",
+        description="Case-insensitive text matched against each session's title, model, tool, and id.",
+    ),
+    offset: int = Query(default=0, ge=0, description="Number of matching sessions to skip."),
+    limit: int = Query(default=100, ge=1, le=100, description="Maximum sessions to return."),
+) -> Response:
+    """Return one page of sessions, searched and sorted across the whole store."""
+    refresh_pricing()
+    try:
+        payload = get_tool_sessions(
+            tool, time_range=time_range, start=start, end=end, q=q, offset=offset, limit=limit,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error loading sessions: {e}")
+    return Response(_USAGE_RESPONSE_JSON.dump_json(payload), media_type="application/json")
 
 
 @app.get("/api/pricing")
