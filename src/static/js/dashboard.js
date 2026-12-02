@@ -348,6 +348,7 @@
 
     // Update UI components
     updateMeter(data.summary || {}, data.analytics || {}, request, ctx);
+    markUsageSynced(data.timezone || '');
     const rangeLabel = describeRangeLabel(request.timeRange, request.start, request.end);
     const timezoneSuffix = data.timezone ? ` (${data.timezone})` : '';
     window.DashboardAnalytics.updateAnalytics(data.analytics || {}, data.summary || {}, {
@@ -418,7 +419,6 @@
       }
     }
 
-    markUsageSynced(data.timezone || '');
     hasRenderedOnce = true;
     lastUsageRender = { data, queryKey: ctx.queryKey, calendarKey };
   }

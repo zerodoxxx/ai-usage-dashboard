@@ -6,7 +6,7 @@
  * dashboard.css (see readPalette) and re-read on `themechange` and OS scheme changes.
  *
  * Public API: window.DashboardCharts = { updateCharts(data, ctx), setFocus(focus) }
- * updateCharts resolves its own mounts by id on every call; missing mounts are skipped silently.
+ * updateCharts queues the latest data for each section and draws visible sections during idle time.
  */
 (function () {
   'use strict';
@@ -37,20 +37,27 @@
   const TOOL_NAMES = { codex: 'Codex', claude: 'Claude Code', agy: 'Antigravity', other: 'Other' };
 
   let palette = {};
-  let paletteReady = false;
   let initialized = false;
   let chartAnimationDefaults = null;
-  let pageActive = !window.PageActivity || window.PageActivity.isActive();
-  let pendingDashboardUpdate = null;
-  let chartsDrawnOnce = false;
-  let pendingFocusUpdate = null;
-  let themeRefreshPending = false;
+  let receivedPayload = false;
+  let drawScheduled = false;
   let forceNoAnimation = false;
 
   const charts = { daily: null, cache: null, hourly: null, donut: null };
+  const sections = [
+    { mount: 'sparkline-burn', container: '.readout', render: updateSparklines },
+    { mount: 'chart-daily', key: 'daily', render: updateDailyChart, focus: focusDailySection },
+    { mount: 'daily-usage-heatmap', render: updateDailyHeatmap, focus: focusHeatmapSection },
+    { mount: 'chart-cost-by-tool', key: 'donut', render: updateDonutChart, focus: focusDonutSection },
+    { mount: 'chart-cache-trend', key: 'cache', render: updateCacheChart },
+    { mount: 'chart-hourly-activity', key: 'hourly', render: updateHourlyChart },
+  ];
   const dailyState = { days: [], totals: { cost: 0, calls: 0, tokens: 0 }, multiYear: false };
   const heatmapState = { cells: [], timezone: '', metric: 'cost', structureKey: '' };
-  let linkedFocus = null;
+  let latestFocus = null;
+  let dailyFocus = null;
+  let heatmapFocus = null;
+  let donutFocus = null;
   let focusedDays = null;
   let focusedTotals = null;
   let totalHeatmapCells = [];
@@ -63,6 +70,10 @@
 
   function byId(id) {
     return document.getElementById(id);
+  }
+
+  function isPageActive() {
+    return !window.PageActivity || window.PageActivity.isActive();
   }
 
   function num(value) {
@@ -247,7 +258,6 @@
       next[name] = style.getPropertyValue(`--${name}`).trim() || MISSING_TOKEN_COLOR;
     });
     palette = next;
-    paletteReady = true;
   }
 
   function applyChartDefaults() {
@@ -277,15 +287,10 @@
   function refreshTheme() {
     readPalette();
     applyChartDefaults();
-    if (!pageActive) {
-      themeRefreshPending = true;
-      return;
-    }
-    Object.keys(charts).forEach((key) => {
-      const inst = charts[key];
-      if (!inst || !inst.chart) return;
-      guard('refreshTheme', () => inst.chart.update('none'));
+    sections.forEach((section) => {
+      if (charts[section.key]) section.refresh = true;
     });
+    scheduleDraw();
   }
 
   function tickFont() {
@@ -357,7 +362,7 @@
   }
 
   function scheduleUpdate(chart) {
-    if (!pageActive) {
+    if (!isPageActive()) {
       chart.$aiudNeedsUpdate = true;
       return;
     }
@@ -365,6 +370,10 @@
     chart.$aiudPending = window.requestAnimationFrame(() => {
       chart.$aiudPending = 0;
       if (!chart.canvas || !chart.ctx) return;
+      if (!isPageActive()) {
+        chart.$aiudNeedsUpdate = true;
+        return;
+      }
       chart.update('none');
     });
   }
@@ -591,53 +600,28 @@
     if (inst.bootAnimationTimer) window.clearTimeout(inst.bootAnimationTimer);
     inst.bootAnimationTimer = 0;
     inst.bootAnimating = false;
-    inst.fontRefreshPending = false;
     if (inst.ui) inst.ui.peakOpacity = 1;
-    chart.update('none');
   }
 
   function onActivityChange(value) {
-    pageActive = Boolean(value);
-    if (!pageActive) {
-      Object.keys(charts).forEach((key) => {
-        const inst = charts[key];
-        if (inst && inst.chart) settleBootAnimation(inst);
+    if (value) {
+      scheduleDraw();
+    } else {
+      sections.forEach((section) => {
+        deferSection(section);
+        const inst = charts[section.key];
+        if (inst) {
+          settleBootAnimation(inst);
+          section.refresh = true;
+        }
       });
-      return;
     }
-    if (themeRefreshPending) {
-      themeRefreshPending = false;
-      refreshTheme();
-    }
-    if (pendingDashboardUpdate) {
-      const pending = pendingDashboardUpdate;
-      pendingDashboardUpdate = null;
-      forceNoAnimation = true;
-      try { updateCharts(pending.data, pending.ctx); } finally { forceNoAnimation = false; }
-    }
-    if (pendingFocusUpdate) {
-      const pending = pendingFocusUpdate;
-      pendingFocusUpdate = null;
-      setFocus(pending.focus, { ...(pending.options || {}), animate: false });
-    }
-    Object.keys(charts).forEach((key) => {
-      const inst = charts[key];
-      if (!inst || !inst.chart) return;
-      if (inst.fontRefreshPending || inst.chart.$aiudNeedsUpdate) {
-        inst.fontRefreshPending = false;
-        inst.chart.$aiudNeedsUpdate = false;
-        inst.chart.update('none');
-      }
-    });
   }
 
   function finishBootAnimation(inst) {
     inst.bootAnimating = false;
     inst.bootAnimationTimer = 0;
-    if (inst.fontRefreshPending && inst.chart && inst.chart.ctx) {
-      inst.fontRefreshPending = false;
-      inst.chart.update('none');
-    }
+    if (inst.fontRefreshPending) scheduleDraw();
   }
 
   function interactionPlugin(ui) {
@@ -1043,15 +1027,15 @@
     const days = focusedDays || dailyState.days;
     const day = index >= 0 ? days[index] : null;
     el.innerHTML = dailyReadoutMarkup(day || null, focusedTotals || dailyState.totals, dailyState.multiYear);
-    if (focusedDays && linkedFocus) {
+    if (focusedDays) {
       const label = document.createElement('span');
       label.className = 'linked-focus-label daily-readout__focus';
-      label.textContent = linkedFocus.label;
+      label.textContent = dailyFocus.label;
       el.firstElementChild.prepend(label);
     }
   }
 
-  function updateDailyChart(data, ctx) {
+  function updateDailyChart(data, ctx, focus) {
     const days = normalizeTimeline(data.timeline);
     const summary = data.summary && typeof data.summary === 'object' ? data.summary : null;
     const sum = (key) => days.reduce((total, day) => total + day[key], 0);
@@ -1062,6 +1046,7 @@
       calls: summary && summary.call_count != null ? num(summary.call_count) : sum('calls'),
       tokens: summary && summary.total_tokens != null ? num(summary.total_tokens) : sum('tokens'),
     };
+    const restyleFocus = setDailyFocus(focus);
 
     const canvas = canvasFor('chart-daily');
     let hover = -1;
@@ -1071,7 +1056,7 @@
       canvas.setAttribute('aria-label', 'Daily spend and API calls lines over token volume bars');
       let inst = discardIfStale('daily', canvas);
       if (!inst) {
-        const bootAnimation = Boolean(ctx && ctx.boot && !prefersReducedMotion());
+        const bootAnimation = Boolean(ctx && ctx.boot && !forceNoAnimation && !focusedDays && !prefersReducedMotion());
         inst = createOverlayChart(canvas, {
           xTick: (label) => fmtTickDate(label, dailyState.multiYear),
           onHoverChange: (index) => renderDailyReadout(index),
@@ -1080,6 +1065,7 @@
         });
         charts.daily = inst;
       }
+      if (restyleFocus) styleDailyFocus(inst);
       hover = updateOverlayChart(
         inst,
         days.map((day) => day.date),
@@ -1092,7 +1078,7 @@
           values: days.map((day) => day.cost),
           format: fmtUsdShort,
         },
-        Boolean(ctx && ctx.boot),
+        Boolean(ctx && ctx.boot && !focusedDays),
       );
     }
     renderDailyReadout(hover);
@@ -1139,7 +1125,7 @@
     describeCanvas(canvas, 'Hourly spend and API calls lines over token volume bars');
     let inst = discardIfStale('hourly', canvas);
     if (!inst) {
-      const bootAnimation = Boolean(ctx && ctx.boot && !prefersReducedMotion());
+      const bootAnimation = Boolean(ctx && ctx.boot && !forceNoAnimation && !prefersReducedMotion());
       inst = createOverlayChart(canvas, {
         xTick: (label) => label,
         xMaxTicks: 8,
@@ -1357,25 +1343,32 @@
     return `${value.toFixed(1)}%`;
   }
 
-  function renderDonutText(rows, total) {
+  function renderDonutCenter(rows, total) {
     const center = byId('tool-donut-center');
+    if (!center) return;
+    const tool = donutFocus && rows.find((row) => row.key === toolKey(donutFocus));
+    const cost = donutFocus ? (donutFocus.type === 'model' ? donutFocus.cost : tool?.cost) : total;
+    const label = donutFocus ? donutFocus.label : `${rows.length} ${plural(rows.length, 'tool', 'tools')}`;
+    center.innerHTML = rows.length || donutFocus
+      ? `<span class="donut-center__value">${escapeHtml(fmtUsd(cost))}</span><span class="donut-center__label">${escapeHtml(label)}</span>` : '';
+  }
+
+  function renderDonutText(rows, total) {
+    renderDonutCenter(rows, total);
     const legend = byId('tool-donut-legend');
-    if (center) {
-      center.innerHTML = rows.length
-        ? `<span class="donut-center__value">${escapeHtml(fmtUsd(total))}</span><span class="donut-center__label">${rows.length} ${plural(rows.length, 'tool', 'tools')}</span>`
-        : '';
-    }
     if (legend) {
       legend.innerHTML = rows.map((row) => {
         const share = total > 0 ? (row.cost / total) * 100 : 0;
-        return `<li class="donut-legend__row" data-tool="${escapeHtml(row.tool)}" tabindex="0"><span class="chart-dot chart-dot--${row.key}" aria-hidden="true"></span><span class="donut-legend__name">${escapeHtml(row.name)}</span><span class="donut-legend__cost">${escapeHtml(fmtUsd(row.cost))}</span><span class="donut-legend__share">${escapeHtml(fmtShare(share))}</span></li>`;
+        const dimmed = donutFocus && row.tool !== donutFocus.tool ? ' is-dimmed' : '';
+        return `<li class="donut-legend__row${dimmed}" data-tool="${escapeHtml(row.tool)}" tabindex="0"><span class="chart-dot chart-dot--${row.key}" aria-hidden="true"></span><span class="donut-legend__name">${escapeHtml(row.name)}</span><span class="donut-legend__cost">${escapeHtml(fmtUsd(row.cost))}</span><span class="donut-legend__share">${escapeHtml(fmtShare(share))}</span></li>`;
       }).join('');
     }
   }
 
-  function updateDonutChart(data) {
+  function updateDonutChart(data, _ctx, focus) {
     const rows = aggregateCostByTool(data);
     const total = rows.reduce((sum, row) => sum + row.cost, 0);
+    donutFocus = focus;
     renderDonutText(rows, total);
 
     const canvas = canvasFor('chart-cost-by-tool');
@@ -1395,12 +1388,12 @@
             backgroundColor: (context) => {
               const row = inst && inst.rows[context.dataIndex];
               const color = palette[`tool-${row ? row.key : 'other'}`];
-              return linkedFocus && row && row.key !== toolKey(linkedFocus) ? withAlpha(color, 0.35) : color;
+              return donutFocus && row && row.key !== toolKey(donutFocus) ? withAlpha(color, 0.35) : color;
             },
             hoverBackgroundColor: (context) => {
               const row = inst && inst.rows[context.dataIndex];
               const color = palette[`tool-${row ? row.key : 'other'}`];
-              return linkedFocus && row && row.key !== toolKey(linkedFocus) ? withAlpha(color, 0.35) : color;
+              return donutFocus && row && row.key !== toolKey(donutFocus) ? withAlpha(color, 0.35) : color;
             },
             borderColor: () => palette.surface,
             hoverBorderColor: () => palette.surface,
@@ -1409,7 +1402,7 @@
             hoverOffset: 0,
             offset: (context) => {
               const row = inst && inst.rows[context.dataIndex];
-              return linkedFocus && row && row.key === toolKey(linkedFocus) ? 10 : 0;
+              return donutFocus && row && row.key === toolKey(donutFocus) ? 10 : 0;
             },
             borderRadius: 0,
           }],
@@ -1559,7 +1552,7 @@
       : '';
     return `
       <div class="heatmap-detail-header">
-        <div id="heatmap-detail-title" class="chart-tooltip__title">${linkedFocus && linkedFocus.heatmap ? `<div class="linked-focus-label">${escapeHtml(linkedFocus.label)}</div>` : ''}${escapeHtml(fmtDay(cell.date, true))}</div>
+        <div id="heatmap-detail-title" class="chart-tooltip__title">${heatmapFocus ? `<div class="linked-focus-label">${escapeHtml(heatmapFocus.label)}</div>` : ''}${escapeHtml(fmtDay(cell.date, true))}</div>
         ${close}
       </div>
       <div id="heatmap-detail-totals">
@@ -1567,7 +1560,7 @@
         <div class="chart-tooltip__row"><i class="chart-swatch chart-swatch--square chart-swatch--tokens"></i><span class="chart-tooltip__label">Tokens</span><span class="chart-tooltip__value">${escapeHtml(fmtInt(cell.total_tokens))}</span></div>
         <div class="chart-tooltip__row"><i class="chart-swatch chart-swatch--line chart-swatch--count"></i><span class="chart-tooltip__label">API calls</span><span class="chart-tooltip__value">${escapeHtml(fmtInt(cell.call_count))}</span></div>
       </div>
-      <div class="heatmap-detail-breakdown" id="heatmap-detail-breakdown" aria-label="Token breakdown"${linkedFocus && linkedFocus.heatmap ? ' hidden' : ''}>${breakdown}</div>`;
+      <div class="heatmap-detail-breakdown" id="heatmap-detail-breakdown" aria-label="Token breakdown"${heatmapFocus ? ' hidden' : ''}>${breakdown}</div>`;
   }
 
   function positionHeatmapDetail(anchor) {
@@ -1798,7 +1791,7 @@
     const hasUsage = list.some((cell) => (
       heatmapValue(cell, 'cost') > 0 || heatmapValue(cell, 'tokens') > 0 || heatmapValue(cell, 'calls') > 0
     ));
-    if (!list.length || (!hasUsage && !(linkedFocus && linkedFocus.heatmap))) {
+    if (!list.length || (!hasUsage && !heatmapFocus)) {
       clearHeatmap(container, legend);
       return;
     }
@@ -1884,18 +1877,18 @@
   }
 
   function heatmapCellLabel(cell) {
-    const label = linkedFocus && linkedFocus.heatmap ? `${linkedFocus.label}. ` : '';
+    const label = heatmapFocus ? `${heatmapFocus.label}. ` : '';
     return `${label}${fmtDay(cell.date, true)}: ${heatmapMetricSummary(cell)}. Press Enter or Space to pin details.`;
   }
 
-  function updateDailyHeatmap(data) {
+  function updateDailyHeatmap(data, _ctx, focus) {
     const cells = (Array.isArray(data.heatmap_daily) ? data.heatmap_daily : [])
       .filter((cell) => cell && typeof cell === 'object' && /^\d{4}-\d{2}-\d{2}$/.test(String(cell.date || '')))
       .sort((a, b) => String(a.date).localeCompare(String(b.date)))
       .slice(-HEATMAP_DAYS);
     totalHeatmapCells = cells;
-    heatmapState.cells = cells;
     heatmapState.timezone = data.timezone || '';
+    setHeatmapFocus(focus);
     renderHeatmap();
   }
 
@@ -2014,10 +2007,11 @@
       ...inst.chart.config.options.transitions,
       linked: { animation: { duration: 160, easing: 'easeOutCubic', delay: 0 } },
     };
+    inst.fontRefreshPending = false;
     inst.chart.update(animate && !prefersReducedMotion() ? 'linked' : 'none');
   }
 
-  function focusDailyChart(inst, animate) {
+  function styleDailyFocus(inst) {
     const chart = inst.chart;
     const datasets = chart.data.datasets;
     if (!inst.totalStyles) inst.totalStyles = datasets.slice(0, 3).map((dataset) => ({ ...dataset }));
@@ -2051,51 +2045,182 @@
     inst.ui.points = focusedDays
       ? [{ datasetIndex: 4, token: 'count' }, { datasetIndex: 5, token: 'money' }]
       : [{ datasetIndex: 1, token: 'count' }, { datasetIndex: 2, token: 'money' }];
-    // No scale updates: both bar layers use the same category centers and total bounds.
-    updateFocusChart(inst, animate);
   }
 
-  function setFocus(focus, { animate = true } = {}) {
-    if (!pageActive) {
-      pendingFocusUpdate = { focus, options: { animate } };
-      return;
-    }
-    const wasDailyFocus = Boolean(focusedDays);
-    const wasHeatmapFocus = Boolean(linkedFocus && linkedFocus.heatmap);
-    linkedFocus = focus || null;
+  function setDailyFocus(focus) {
+    const wasFocused = Boolean(focusedDays);
+    dailyFocus = Array.isArray(focus?.timeline) ? focus : null;
     focusedDays = null;
     focusedTotals = null;
-    if (linkedFocus && Array.isArray(linkedFocus.timeline)) {
-      const byDate = new Map(normalizeTimeline(linkedFocus.timeline).map((day) => [day.date, day]));
+    if (dailyFocus) {
+      const byDate = new Map(normalizeTimeline(dailyFocus.timeline).map((day) => [day.date, day]));
       focusedDays = dailyState.days.map((day) => byDate.get(day.date)
         || { date: day.date, cost: 0, calls: 0, tokens: 0 });
       focusedTotals = focusedDays.reduce((total, day) => ({
         cost: total.cost + day.cost, calls: total.calls + day.calls, tokens: total.tokens + day.tokens,
       }), { cost: 0, calls: 0, tokens: 0 });
     }
-    if (charts.daily && (focusedDays || wasDailyFocus)) focusDailyChart(charts.daily, animate);
-    renderDailyReadout(charts.daily ? charts.daily.ui.hover : -1);
+    return Boolean(dailyFocus) || wasFocused;
+  }
 
-    if (linkedFocus && Array.isArray(linkedFocus.heatmap)) {
-      const byDate = new Map(linkedFocus.heatmap.map((cell) => [cell.date, cell]));
+  function focusDailySection(focus, animate) {
+    if (!setDailyFocus(focus)) return false;
+    const inst = charts.daily;
+    if (inst) {
+      styleDailyFocus(inst);
+      // Both bar layers use the same category centers and total bounds.
+      updateFocusChart(inst, animate);
+    }
+    renderDailyReadout(inst ? inst.ui.hover : -1);
+    return Boolean(inst);
+  }
+
+  function setHeatmapFocus(focus) {
+    const wasFocused = Boolean(heatmapFocus);
+    heatmapFocus = Array.isArray(focus?.heatmap) ? focus : null;
+    if (heatmapFocus) {
+      const byDate = new Map(heatmapFocus.heatmap.map((cell) => [cell.date, cell]));
       heatmapState.cells = totalHeatmapCells.map((cell) => byDate.get(cell.date)
         || { date: cell.date, total_tokens: 0, call_count: 0, cost_cached_usd: 0 });
     } else {
       heatmapState.cells = totalHeatmapCells;
     }
-    if (wasHeatmapFocus || (linkedFocus && linkedFocus.heatmap)) renderHeatmap();
+    return Boolean(heatmapFocus) || wasFocused;
+  }
 
-    const donut = charts.donut;
-    if (donut) {
-      const center = byId('tool-donut-center');
-      if (center) {
-        const cost = linkedFocus ? linkedFocus.type === 'model' ? linkedFocus.cost
-          : (donut.rows.find((row) => row.key === toolKey(linkedFocus)) || {}).cost : donut.total;
-        const label = linkedFocus ? linkedFocus.label : `${donut.rows.length} ${plural(donut.rows.length, 'tool', 'tools')}`;
-        center.innerHTML = donut.rows.length || linkedFocus
-          ? `<span class="donut-center__value">${escapeHtml(fmtUsd(cost))}</span><span class="donut-center__label">${escapeHtml(label)}</span>` : '';
+  function focusHeatmapSection(focus) {
+    if (setHeatmapFocus(focus)) renderHeatmap();
+  }
+
+  function focusDonutSection(focus, animate) {
+    const inst = charts.donut;
+    if (!inst) return false;
+    donutFocus = focus;
+    renderDonutCenter(inst.rows, inst.total);
+    updateFocusChart(inst, animate);
+    return true;
+  }
+
+  function setFocus(focus, { animate = true } = {}) {
+    latestFocus = focus || null;
+    const active = isPageActive();
+    for (const section of sections) {
+      if (section.drawn && section.focus) section.focusPending = { animate: animate && active && section.intersecting };
+    }
+    scheduleDraw();
+  }
+
+  function deferSection(section) {
+    if (section.pending) {
+      section.pending.animate = false;
+      section.pending.allowInactive = false;
+    }
+    if (section.focusPending) section.focusPending.animate = false;
+  }
+
+  function needsRefresh(section) {
+    const inst = charts[section.key];
+    return inst && (section.refresh || inst.chart.$aiudNeedsUpdate || (inst.fontRefreshPending && !inst.bootAnimating));
+  }
+
+  function canSchedule(section, active) {
+    if (!section.intersecting) return false;
+    if (!active) return Boolean(section.pending?.allowInactive);
+    return section.pending || section.focusPending || needsRefresh(section);
+  }
+
+  function isSectionVisible(section) {
+    const { target } = section;
+    if (!target.isConnected || target.closest('[hidden]')) return false;
+    const rect = target.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0
+      && rect.top < window.innerHeight && rect.left < window.innerWidth;
+  }
+
+  function drawSection(section) {
+    const { pending, focusPending } = section;
+    const inst = charts[section.key];
+    const refresh = needsRefresh(section);
+    section.pending = null;
+    section.focusPending = null;
+    section.refresh = false;
+    if (inst && (pending || refresh)) {
+      inst.fontRefreshPending = false;
+      inst.chart.$aiudNeedsUpdate = false;
+    }
+    if (pending) {
+      forceNoAnimation = !pending.animate;
+      try {
+        section.render(pending.data, pending.ctx, latestFocus);
+        section.drawn = true;
+      } finally {
+        forceNoAnimation = false;
       }
-      updateFocusChart(donut, animate);
+    } else if (!(focusPending && section.focus(latestFocus, focusPending.animate)) && refresh) {
+      inst.chart.update('none');
+    }
+  }
+
+  function drawNextSection() {
+    drawScheduled = false;
+    const active = isPageActive();
+    for (const section of sections) {
+      if (!active && !section.pending?.allowInactive) deferSection(section);
+      if (!canSchedule(section, active)) continue;
+      if (!isSectionVisible(section)) {
+        deferSection(section);
+        continue;
+      }
+      guard(section.mount, () => drawSection(section));
+      // Recheck the next section in a new callback after this section changes the layout.
+      scheduleDraw();
+      return;
+    }
+  }
+
+  function scheduleDraw() {
+    if (drawScheduled) return;
+    const active = isPageActive();
+    if (!sections.some((section) => canSchedule(section, active))) return;
+    drawScheduled = true;
+    if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(drawNextSection, { timeout: 250 });
+    } else {
+      window.requestAnimationFrame(() => window.setTimeout(drawNextSection, 0));
+    }
+  }
+
+  function observeSections() {
+    const observer = typeof IntersectionObserver === 'function' && new IntersectionObserver((entries) => {
+      for (const { target, isIntersecting } of entries) {
+        for (const section of sections) {
+          if (section.target !== target) continue;
+          section.intersecting = isIntersecting;
+          if (!isIntersecting) deferSection(section);
+        }
+      }
+      scheduleDraw();
+    }, { threshold: [0, Number.EPSILON] });
+    const targets = new Set();
+    for (const section of sections) {
+      const mount = byId(section.mount);
+      if (!mount) continue;
+      section.target = mount.closest(section.container || 'section, [role="tabpanel"]') || mount.parentElement || mount;
+      section.intersecting = observer ? null : true;
+      targets.add(section.target);
+    }
+    if (observer) {
+      targets.forEach((target) => observer.observe(target));
+    } else {
+      window.addEventListener('scroll', scheduleDraw, { passive: true });
+      window.addEventListener('resize', scheduleDraw);
+      if (typeof MutationObserver === 'function') {
+        const observer = new MutationObserver(scheduleDraw);
+        for (const target of targets) {
+          const panel = target.closest('[role="tabpanel"]');
+          if (panel) observer.observe(panel, { attributes: true, attributeFilter: ['hidden'] });
+        }
+      }
     }
   }
 
@@ -2104,6 +2229,7 @@
     initialized = true;
     readPalette();
     applyChartDefaults();
+    observeSections();
     heatmapState.metric = loadHeatmapMetric();
     bindHeatmapMetric();
     document.addEventListener('themechange', refreshTheme);
@@ -2118,36 +2244,31 @@
     if (document.fonts && document.fonts.ready) {
       // Canvas text needs the web font before the first measured draw; redraw once it is ready.
       document.fonts.ready.then(() => {
-        Object.keys(charts).forEach((key) => {
-          const inst = charts[key];
-          if (!inst || !inst.chart) return;
-          if (!pageActive) {
-            inst.fontRefreshPending = true;
-            return;
-          }
-          if (inst.bootAnimating) inst.fontRefreshPending = true;
-          else guard('fonts', () => inst.chart.update('none'));
+        sections.forEach((section) => {
+          const inst = charts[section.key];
+          if (inst) inst.fontRefreshPending = true;
         });
+        scheduleDraw();
       });
     }
   }
 
   function updateCharts(data, ctx) {
     init();
-    // Defer while inactive, except the very first draw so a tab opened unfocused is not blank.
-    if (!pageActive && chartsDrawnOnce) {
-      pendingDashboardUpdate = { data, ctx };
-      return;
-    }
-    chartsDrawnOnce = true;
-    if (!paletteReady) readPalette();
+    const active = isPageActive();
+    // A tab opened unfocused still draws the sections in its initial viewport once.
+    const allowInactive = !active && !receivedPayload;
+    receivedPayload = true;
     const payload = data && typeof data === 'object' ? data : {};
-    guard('updateDailyChart', () => updateDailyChart(payload, ctx));
-    guard('updateDailyHeatmap', () => updateDailyHeatmap(payload));
-    guard('updateDonutChart', () => updateDonutChart(payload));
-    guard('updateCacheChart', () => updateCacheChart(payload));
-    guard('updateHourlyChart', () => updateHourlyChart(payload, ctx));
-    guard('updateSparklines', () => updateSparklines(payload));
+    for (const section of sections) {
+      if (!section.target) continue;
+      section.pending = {
+        data: payload, ctx,
+        allowInactive: allowInactive && section.intersecting !== false,
+        animate: active && section.intersecting !== false,
+      };
+    }
+    scheduleDraw();
   }
 
   window.DashboardCharts = {
