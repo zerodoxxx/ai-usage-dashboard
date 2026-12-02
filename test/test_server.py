@@ -106,7 +106,7 @@ def test_dashboard_lifespan_retries_t3_antigravity_sync(tmp_path, monkeypatch) -
 
     asyncio.run(start_and_wait_for_import())
     with TestClient(app_module.app) as client:
-        response = client.get("/api/usage?tool=agy")
+        response = client.get("/api/usage?tool=agy&time_range=all")
     assert response.status_code == 200
     (session,) = response.json()["sessions"]
     assert session["id"] == "t3-session"
@@ -164,19 +164,26 @@ def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
     with TestClient(app_module.app) as client:
         dashboard_response = client.get("/api/usage?tool=all&time_range=30d")
         response = client.get("/api/usage")
+        all_time_response = client.get("/api/usage?time_range=all")
     assert dashboard_response.status_code == 200
     dashboard_usage = dashboard_response.json()
     assert dashboard_usage["time_range"] == "30d"
     assert dashboard_usage["sessions"][0]["id"] == "prewarm"
     assert response.status_code == 200
     usage = response.json()
-    assert usage["time_range"] == "all"
+    assert usage["time_range"] == "30d"
     assert usage["sessions"][0]["id"] == "prewarm"
+    assert usage == dashboard_usage
+    assert all_time_response.status_code == 200
+    all_time_usage = all_time_response.json()
+    assert all_time_usage["time_range"] == "all"
+    assert all_time_usage["sessions"][0]["id"] == "prewarm"
     assert calls == [
         ("refresh_pricing",),
         ("get_tool_usage", "all", {"time_range": "30d", "start": None, "end": None}),
         ("refresh_pricing",),
         ("get_tool_usage", "all", {"time_range": "all", "start": None, "end": None}),
+        ("refresh_pricing",),
         ("refresh_pricing",),
         ("refresh_pricing",),
     ]
@@ -310,8 +317,8 @@ def main() -> None:
     assert "no-store" in headers.get("cache-control", "")
     print(f"✓ GET /api/pricing passed ({len(pricing)} models)")
 
-    # 5. Test /api/usage?tool=all
-    status, usage_all, headers = fetch_url_with_headers("/api/usage?tool=all")
+    # 5. Test all-time usage across all tools
+    status, usage_all, headers = fetch_url_with_headers("/api/usage?tool=all&time_range=all")
     assert status == 200, f"Expected 200, got {status}"
     assert usage_all["tool"] == "all"
     assert "no-store" in headers.get("cache-control", "")
@@ -335,7 +342,7 @@ def main() -> None:
     s = usage_all["summary"]
     assert s["total_tokens"] > 0
     assert s["cost_cached_usd"] > 0
-    print(f"✓ GET /api/usage?tool=all passed (Total tokens: {s['total_tokens']:,}, Cost: ${s['cost_cached_usd']:.4f})")
+    print(f"✓ All-time usage passed (Total tokens: {s['total_tokens']:,}, Cost: ${s['cost_cached_usd']:.4f})")
 
     # 6. Test /api/usage?tool=codex
     status, usage_codex = fetch_url("/api/usage?tool=codex")

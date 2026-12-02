@@ -321,7 +321,7 @@ def test_api_usage_reads_all_providers_from_store_without_raw_file_access(
     }
     with TestClient(app_module.app) as client:
         responses = {
-            query: client.get(f"/api/usage?tool={query}")
+            query: client.get(f"/api/usage?tool={query}&time_range=all")
             for query in ("all", "codex", "agy", "claude-code")
         }
 
@@ -425,7 +425,7 @@ def test_embedded_cache_write_rows_are_not_double_counted(monkeypatch) -> None:
 
     monkeypatch.setattr(app_module, "refresh_pricing", lambda: None)
     with TestClient(app_module.app) as client:
-        response = client.get("/api/usage?tool=agy")
+        response = client.get("/api/usage?tool=agy&time_range=all")
     assert response.status_code == 200, response.text
     summary = response.json()["summary"]
     assert summary["total_tokens"] == db_total
@@ -484,7 +484,7 @@ def test_providerless_legacy_antigravity_api_preserves_embedded_total(monkeypatc
     _legacy_db(resolve_db_path())
     monkeypatch.setattr(app_module, "refresh_pricing", lambda: None)
     with TestClient(app_module.app) as client:
-        response = client.get("/api/usage?tool=agy")
+        response = client.get("/api/usage?tool=agy&time_range=all")
     assert response.status_code == 200
     assert response.json()["summary"]["total_tokens"] == 120
     assert response.json()["summary"]["cache_write"] == 0

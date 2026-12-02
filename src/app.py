@@ -53,6 +53,7 @@ _USAGE_RESPONSE_CACHE_LIMIT = 16
 _USAGE_RESPONSE_JOBS: dict[tuple[Any, ...], Future[bytes]] = {}
 _USAGE_REFRESH_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="usage-refresh")
 _USAGE_RESPONSE_JSON = TypeAdapter(dict[str, Any])
+_DEFAULT_USAGE_TIME_RANGE = "30d"
 _T3_AGY_SYNC_INTERVAL_SECONDS = 30
 
 
@@ -156,7 +157,7 @@ async def _sync_t3_agy(capture: T3AntigravityCapture, stop: asyncio.Event) -> No
 
 
 def _prewarm_usage_caches() -> None:
-    _get_usage_response("all", "30d")
+    _get_usage_response("all", _DEFAULT_USAGE_TIME_RANGE)
     _get_usage_response("all", "all")
 
 
@@ -254,8 +255,11 @@ def api_usage(
         description="Filter metrics by tool: 'all', 'codex', 'agy', 'antigravity', or 'claude-code'.",
     ),
     time_range: str = Query(
-        default="all",
-        description="Filter usage by time: 'all', 'month', '30d', '7d', '24h', or 'custom' (requires start; end is optional, YYYY-MM-DD).",
+        default=_DEFAULT_USAGE_TIME_RANGE,
+        description=(
+            "Filter usage by time: '30d' (default), 'all', 'month', '7d', '24h', or 'custom'. "
+            "Custom ranges require a start date and accept an optional end date (YYYY-MM-DD)."
+        ),
     ),
     start: str | None = Query(
         default=None,

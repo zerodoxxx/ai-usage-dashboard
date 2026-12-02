@@ -114,6 +114,8 @@ A missing or unreadable database produces a banner with setup or doctor guidance
 
 ## Time windows
 
+`GET /api/usage` defaults to `time_range=30d` when the parameter is omitted. Pass `time_range=all` for all-time usage.
+
 Writers replace full session snapshots rather than adding cumulative totals as calls. Event timestamps let the aggregator count calls inside `month`, `30d`, `7d`, `24h`, and custom windows even when the conversation started earlier. AGY events contain per-call usage (recorded by agy, or the writer's per-response estimates for sessions with no recorded counts); they are not apportioned from one session total by character weights. Records without events fall back to session timestamps.
 
 Model totals use each event's model. Sessions using multiple models can show `mixed`. User-only AGY transcripts produce no model-response events or tokens. Preset rolling ranges use instants; calendar-month and custom boundaries use the local timezone, including daylight saving. Set `AI_USAGE_TIMEZONE` to override it.

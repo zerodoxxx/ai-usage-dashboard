@@ -404,7 +404,7 @@ def test_cli_capture_then_agy_usage_api(history, tmp_path, monkeypatch):
     # tiktoken installed (the parent fixture deliberately tests the fallback).
     stored = read_usage_sessions("antigravity", db_path=db)[0]
     with TestClient(app_module.app) as client:
-        response = client.get("/api/usage?tool=agy")
+        response = client.get("/api/usage?tool=agy&time_range=all")
     assert response.status_code == 200
     data = response.json()
     assert data["summary"]["session_count"] == 1
@@ -1080,7 +1080,7 @@ def test_hook_capture_of_a_conversation_reaches_the_dashboard_as_reported(agy, t
         result = subprocess.run(command, input=payload, capture_output=True, text=True, check=False, env=os.environ.copy())
         assert result.returncode == 0 and json.loads(result.stdout) == {}, result.stderr
     with TestClient(app_module.app) as client:
-        response = client.get("/api/usage?tool=agy")
+        response = client.get("/api/usage?tool=agy&time_range=all")
     assert response.status_code == 200
     data = response.json()
     uncached, cache_read, output = 175, 1350, 85
