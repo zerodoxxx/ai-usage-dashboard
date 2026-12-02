@@ -13,6 +13,7 @@ providers do not charge for it.
 
 from __future__ import annotations
 
+import logging
 import json
 import math
 import os
@@ -22,7 +23,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, replace
 from datetime import datetime, time, timezone
 from pathlib import Path
-from threading import RLock
+from threading import RLock, Thread
 from typing import Any, Iterable, Literal, Mapping
 from urllib.error import HTTPError
 from urllib.parse import urlparse
@@ -607,7 +608,11 @@ DEFAULT_PRICING_CATALOG = PRICING_CATALOG
 # Rates are refreshed with conditional GET and cached on disk.
 PRICING_TTL_SECONDS = 24 * 60 * 60
 PRICING_RETRY_SECONDS = 15 * 60
+# Refresh writers serialize fetches and cache writes. Request paths only use the
+# state lock, which protects the paired rates and provenance publication.
 _PRICING_REFRESH_LOCK = RLock()
+_PRICING_STATE_LOCK = RLock()
+_PRICING_REFRESH_THREAD: Thread | None = None
 _PRICING_STATES: dict[str, dict[str, Any]] = {}
 _PRICING_INDEX_BY_KEY: dict[str, dict[str, dict[str, Any]]] = {}
 _ACTIVE_PRICING_CACHE_KEY: str | None = None
@@ -942,43 +947,46 @@ def _apply_single_model(
     state["models"][raw_model] = {"litellm_key": key, "canonical_model": canonical}
 
 
-def _activate_pricing(state_key: str, index: Mapping[str, dict[str, Any]]) -> None:
+def _activate_pricing(
+    state_key: str, index: Mapping[str, dict[str, Any]], metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     global _ACTIVE_PRICING_CACHE_KEY, _PRICING_INDEX_VERSION
-    _PRICING_INDEX_VERSION += 1
-    _ACTIVE_PRICING_CACHE_KEY = state_key
-    _PRICING_INDEX_BY_KEY[state_key] = dict(index)
-    _APPLIED_PAIRS_VERSION.clear()
+    with _PRICING_STATE_LOCK:
+        used_models = _USED_MODELS.copy()
 
+    staged_index = dict(index)
     staged_catalog = PricingCatalog(_INITIAL_CATALOG_ENTRIES)
     staged_model_pricing = {k: dict(v) for k, v in _INITIAL_MODEL_PRICING.items()}
-    staged_models: dict[str, Any] = {}
-    temp_state: dict[str, Any] = {"models": staged_models}
+    staged_state: dict[str, Any] = {"models": {}}
 
-    for provider, raw_model in list(_USED_MODELS):
-        _apply_single_model(
-            provider,
-            raw_model,
-            index,
-            temp_state,
-            catalog=staged_catalog,
-            model_pricing=staged_model_pricing,
-        )
-        _APPLIED_PAIRS_VERSION[(provider, raw_model)] = _PRICING_INDEX_VERSION
+    def apply_pairs(pairs: Iterable[tuple[str | None, str]]) -> None:
+        for provider, raw_model in pairs:
+            _apply_single_model(
+                provider, raw_model, staged_index, staged_state,
+                catalog=staged_catalog, model_pricing=staged_model_pricing,
+            )
 
-    PRICING_CATALOG._entries = staged_catalog._entries
-
-    for k, v in staged_model_pricing.items():
-        MODEL_PRICING[k] = v
-    for k in list(MODEL_PRICING):
-        if k not in staged_model_pricing:
-            del MODEL_PRICING[k]
-
-    state = _PRICING_STATES.setdefault(state_key, _new_pricing_state())
-    state["models"] = staged_models
+    apply_pairs(used_models)
+    with _PRICING_STATE_LOCK:
+        # Aggregation can discover models while the new catalog is staged.
+        apply_pairs(_USED_MODELS - used_models)
+        _PRICING_INDEX_VERSION += 1
+        _ACTIVE_PRICING_CACHE_KEY = state_key
+        _PRICING_INDEX_BY_KEY[state_key] = staged_index
+        _APPLIED_PAIRS_VERSION.clear()
+        _APPLIED_PAIRS_VERSION.update(dict.fromkeys(_USED_MODELS, _PRICING_INDEX_VERSION))
+        PRICING_CATALOG._entries = staged_catalog._entries
+        MODEL_PRICING.update(staged_model_pricing)
+        for model in MODEL_PRICING.keys() - staged_model_pricing.keys():
+            del MODEL_PRICING[model]
+        state = _PRICING_STATES.setdefault(state_key, _new_pricing_state())
+        if metadata is not None:
+            state.update(metadata)
+        state["models"] = staged_state["models"]
+        return dict(state)
 
 
 def _ensure_active_pricing(state_key: str) -> None:
-    global _ACTIVE_PRICING_CACHE_KEY
     if _ACTIVE_PRICING_CACHE_KEY == state_key:
         return
     idx = _PRICING_INDEX_BY_KEY.get(state_key) or {}
@@ -987,7 +995,7 @@ def _ensure_active_pricing(state_key: str) -> None:
 
 def apply_used_model_rates(models: Iterable[tuple[str | None, str]]) -> None:
     """Apply LiteLLM rates to models seen in local usage."""
-    with _PRICING_REFRESH_LOCK:
+    with _PRICING_STATE_LOCK:
         path = pricing_cache_path()
         state_key = _ACTIVE_PRICING_CACHE_KEY or str(path.resolve())
         state = _PRICING_STATES.setdefault(state_key, _new_pricing_state())
@@ -1008,6 +1016,88 @@ def apply_used_model_rates(models: Iterable[tuple[str | None, str]]) -> None:
                 _APPLIED_PAIRS_VERSION[pair] = _PRICING_INDEX_VERSION
 
 
+def _bootstrap_pricing(path: Path, state_key: str, now: float, ttl_seconds: int, *, force: bool = False) -> dict[str, Any]:
+    """Load local rates once per cache path with the state lock held."""
+    state = _PRICING_STATES.setdefault(state_key, _new_pricing_state())
+    if not state["initialized"]:
+        cached = _read_pricing_cache(path)
+        state["initialized"] = True
+        if cached is not None:
+            cached_index, metadata = cached
+            fetched_at = _metadata_fetched_at(metadata)
+            if not force and fetched_at is not None and now - fetched_at < max(0, ttl_seconds):
+                metadata["stale"] = False
+            _activate_pricing(state_key, cached_index, metadata)
+    _ensure_active_pricing(state_key)
+    return state
+
+
+def _pricing_refresh_due(state: Mapping[str, Any], now: float, ttl_seconds: int) -> bool:
+    fetched_at = _metadata_fetched_at(state)
+    if not state.get("stale") and fetched_at is not None and now - fetched_at < max(0, ttl_seconds):
+        return False
+    retry_at = _metadata_fetched_at({"fetched_at": state.get("next_retry_at")})
+    return retry_at is None or now >= retry_at
+
+
+def _fetch_pricing_index(
+    current_index: dict[str, dict[str, Any]], state: Mapping[str, Any], fetcher: Any | None,
+) -> tuple[dict[str, dict[str, Any]], str | None, str | None]:
+    if fetcher is not None:
+        data = fetcher()
+        if isinstance(data, Mapping):
+            index = build_index(data)
+            validate_index(index)
+        else:
+            index = parse_feed(data)
+        return index, None, None
+
+    parsed_url = urlparse(LITELLM_PRICING_URL)
+    if parsed_url.scheme != "https" or parsed_url.hostname != LITELLM_ALLOWED_HOST:
+        raise ValueError(f"LiteLLM pricing URL must use {LITELLM_ALLOWED_HOST} over HTTPS")
+    headers = {"User-Agent": "ai-usage-dashboard/1.0", "Accept": "application/json, text/plain"}
+    etag, last_modified = state.get("etag"), state.get("last_modified")
+    if etag:
+        headers["If-None-Match"] = str(etag)
+    if last_modified:
+        headers["If-Modified-Since"] = str(last_modified)
+    request = Request(LITELLM_PRICING_URL, headers=headers)
+    try:
+        response = urlopen(request, timeout=15)  # noqa: S310 - fixed official HTTPS URL
+    except HTTPError as exc:
+        if exc.code != 304:
+            raise
+        return current_index, etag, last_modified
+
+    response_url = response.geturl() if callable(getattr(response, "geturl", None)) else LITELLM_PRICING_URL
+    final_url = urlparse(str(response_url))
+    if final_url.scheme != "https" or final_url.hostname != LITELLM_ALLOWED_HOST:
+        raise ValueError(f"LiteLLM pricing response redirected away from {LITELLM_ALLOWED_HOST}")
+    response_code = getattr(response, "status", None)
+    if response_code is None:
+        try:
+            response_code = response.getcode()
+        except (AttributeError, OSError):
+            response_code = None
+    if response_code == 304:
+        try:
+            response.close()
+        except (AttributeError, OSError):
+            pass
+        return current_index, etag, last_modified
+
+    with response:
+        content_type = str(_response_header(getattr(response, "headers", None), "Content-Type") or "").lower()
+        if "application/json" not in content_type and "text/plain" not in content_type:
+            raise ValueError("LiteLLM pricing response was not JSON or text")
+        body = response.read(LITELLM_MAX_RESPONSE_BYTES + 1)
+        if len(body) > LITELLM_MAX_RESPONSE_BYTES:
+            raise ValueError("LiteLLM pricing response exceeded size limit")
+        etag = _response_header(getattr(response, "headers", None), "ETag")
+        last_modified = _response_header(getattr(response, "headers", None), "Last-Modified")
+    return parse_feed(body), etag, last_modified
+
+
 def refresh_pricing(
     *,
     force: bool = False,
@@ -1015,174 +1105,103 @@ def refresh_pricing(
     fetcher: Any | None = None,
     ttl_seconds: int = PRICING_TTL_SECONDS,
 ) -> dict[str, Any]:
-    """Refresh LiteLLM public pricing, coalescing concurrent requests."""
+    """Refresh LiteLLM public pricing synchronously, serializing refresh writers."""
     path = Path(cache_path).expanduser() if cache_path is not None else pricing_cache_path()
     state_key = str(path.resolve())
     with _PRICING_REFRESH_LOCK:
-        state = _PRICING_STATES.setdefault(state_key, _new_pricing_state())
-        now = datetime.now(timezone.utc).timestamp()
-        if not state["initialized"]:
-            cached = _read_pricing_cache(path)
-            state["initialized"] = True
-            if cached is not None:
-                cached_index, cached_metadata = cached
-                _activate_pricing(state_key, cached_index)
-                cached_metadata.pop("models", None)
-                state.update(cached_metadata)
-                cached_at = _metadata_fetched_at(state)
-                if not force and cached_at is not None and now - cached_at < max(0, ttl_seconds):
-                    state["stale"] = False
-                    return dict(state)
+        with _PRICING_STATE_LOCK:
+            now = datetime.now(timezone.utc).timestamp()
+            state = _bootstrap_pricing(path, state_key, now, ttl_seconds, force=force)
+            if not force and not _pricing_refresh_due(state, now, ttl_seconds):
+                return dict(state)
+            previous = dict(state)
+            current_index = _PRICING_INDEX_BY_KEY.get(state_key) or {}
 
-        _ensure_active_pricing(state_key)
-
-        fetched_at = _metadata_fetched_at(state)
-        if not force and not state.get("stale") and fetched_at is not None and now - fetched_at < max(0, ttl_seconds):
-            return dict(state)
-        retry_at = _metadata_fetched_at({"fetched_at": state.get("next_retry_at")})
-        if not force and retry_at is not None and now < retry_at:
-            return dict(state)
-
-        error: str | None = None
-        state["last_checked_at"] = datetime.now(timezone.utc).isoformat()
+        checked_at = datetime.now(timezone.utc).isoformat()
         try:
-            if fetcher is None:
-                parsed_url = urlparse(LITELLM_PRICING_URL)
-                if parsed_url.scheme != "https" or parsed_url.hostname != LITELLM_ALLOWED_HOST:
-                    raise ValueError(f"LiteLLM pricing URL must use {LITELLM_ALLOWED_HOST} over HTTPS")
-                headers = {"User-Agent": "ai-usage-dashboard/1.0", "Accept": "application/json, text/plain"}
-                if state.get("etag"):
-                    headers["If-None-Match"] = str(state["etag"])
-                if state.get("last_modified"):
-                    headers["If-Modified-Since"] = str(state["last_modified"])
-                request = Request(LITELLM_PRICING_URL, headers=headers)
-                try:
-                    response = urlopen(request, timeout=15)  # noqa: S310 - fixed official HTTPS URL
-                except HTTPError as exc:
-                    if exc.code != 304:
-                        raise
-                    refreshed = datetime.now(timezone.utc).isoformat()
-                    state.update({
-                        "source": "litellm",
-                        "source_url": LITELLM_PRICING_URL,
-                        "fetched_at": refreshed,
-                        "stale": False,
-                        "error": None,
-                        "next_retry_at": None,
-                        "failure_count": 0,
-                    })
-                    current_index = _PRICING_INDEX_BY_KEY.get(state_key) or {}
-                    _activate_pricing(state_key, current_index)
-                    state["persistence_warning"] = None
-                    try:
-                        _write_pricing_cache(path, current_index, refreshed, etag=state.get("etag"), last_modified=state.get("last_modified"))
-                    except Exception as persist_exc:
-                        state["persistence_warning"] = str(persist_exc)
-                    return dict(state)
-
-                response_url = response.geturl() if callable(getattr(response, "geturl", None)) else LITELLM_PRICING_URL
-                final_url = urlparse(str(response_url))
-                if final_url.scheme != "https" or final_url.hostname != LITELLM_ALLOWED_HOST:
-                    raise ValueError(f"LiteLLM pricing response redirected away from {LITELLM_ALLOWED_HOST}")
-                response_code = getattr(response, "status", None)
-                if response_code is None:
-                    try:
-                        response_code = response.getcode()
-                    except (AttributeError, OSError):
-                        response_code = None
-                if response_code == 304:
-                    try:
-                        response.close()
-                    except (AttributeError, OSError):
-                        pass
-                    refreshed = datetime.now(timezone.utc).isoformat()
-                    state.update({
-                        "source": "litellm",
-                        "source_url": LITELLM_PRICING_URL,
-                        "fetched_at": refreshed,
-                        "stale": False,
-                        "error": None,
-                        "next_retry_at": None,
-                        "failure_count": 0,
-                    })
-                    current_index = _PRICING_INDEX_BY_KEY.get(state_key) or {}
-                    _activate_pricing(state_key, current_index)
-                    state["persistence_warning"] = None
-                    try:
-                        _write_pricing_cache(path, current_index, refreshed, etag=state.get("etag"), last_modified=state.get("last_modified"))
-                    except Exception as persist_exc:
-                        state["persistence_warning"] = str(persist_exc)
-                    return dict(state)
-
-                with response:
-                    content_type = str(_response_header(getattr(response, "headers", None), "Content-Type") or "").lower()
-                    if "application/json" not in content_type and "text/plain" not in content_type:
-                        raise ValueError("LiteLLM pricing response was not JSON or text")
-                    body = response.read(LITELLM_MAX_RESPONSE_BYTES + 1)
-                    if len(body) > LITELLM_MAX_RESPONSE_BYTES:
-                        raise ValueError("LiteLLM pricing response exceeded size limit")
-                    response_etag = _response_header(getattr(response, "headers", None), "ETag")
-                    response_last_modified = _response_header(getattr(response, "headers", None), "Last-Modified")
-                index = parse_feed(body)
-            else:
-                data = fetcher()
-                if isinstance(data, Mapping):
-                    index = build_index(data)
-                    validate_index(index)
-                else:
-                    index = parse_feed(data)
-                response_etag = None
-                response_last_modified = None
-
-            fetched = datetime.now(timezone.utc).isoformat()
-            _activate_pricing(state_key, index)
-            persistence_warning = None
-            try:
-                _write_pricing_cache(path, index, fetched, etag=response_etag, last_modified=response_last_modified)
-            except Exception as persist_exc:
-                persistence_warning = str(persist_exc)
-            state.update({
-                "source": "litellm",
-                "source_url": LITELLM_PRICING_URL,
-                "fetched_at": fetched,
-                "etag": response_etag,
-                "last_modified": response_last_modified,
-                "stale": False,
-                "error": None,
-                "persistence_warning": persistence_warning,
-                "next_retry_at": None,
-                "failure_count": 0,
-            })
-            return dict(state)
+            index, etag, last_modified = _fetch_pricing_index(current_index, previous, fetcher)
+            return _publish_fetched_pricing(path, state_key, index, checked_at, etag, last_modified)
         except Exception as exc:
-            error = str(exc)
+            failure_count = int(previous.get("failure_count") or 0) + 1
+            backoff = min(60 * 60, PRICING_RETRY_SECONDS * (2 ** min(failure_count - 1, 2)))
+            failure = {
+                "stale": True,
+                "error": str(exc),
+                "last_checked_at": checked_at,
+                "next_retry_at": datetime.fromtimestamp(now + backoff, timezone.utc).isoformat(),
+                "failure_count": failure_count,
+            }
+            if previous.get("source") in ("litellm-cache", "bundled") or previous.get("fetched_at") is None:
+                cached = _read_pricing_cache(path)
+                if cached is not None:
+                    cached_index, metadata = cached
+                    metadata.update(failure)
+                    return _activate_pricing(state_key, cached_index, metadata)
+            with _PRICING_STATE_LOCK:
+                _ensure_active_pricing(state_key)
+                state.update(failure)
+                return dict(state)
 
-        state["failure_count"] = int(state.get("failure_count") or 0) + 1
-        backoff = min(60 * 60, PRICING_RETRY_SECONDS * (2 ** min(state["failure_count"] - 1, 2)))
-        state["next_retry_at"] = datetime.fromtimestamp(now + backoff, timezone.utc).isoformat()
-        if state.get("source") in ("litellm-cache", "bundled") or state.get("fetched_at") is None:
-            cached = _read_pricing_cache(path)
-        else:
-            cached = None
-        if cached is not None:
-            cached_index, cached_metadata = cached
-            _activate_pricing(state_key, cached_index)
-            cached_metadata.pop("models", None)
-            cached_metadata["error"] = error
-            cached_metadata["last_checked_at"] = state.get("last_checked_at")
-            cached_metadata["next_retry_at"] = state.get("next_retry_at")
-            cached_metadata["failure_count"] = state.get("failure_count")
-            state.update(cached_metadata)
-        else:
-            _ensure_active_pricing(state_key)
-            state.update({"stale": True, "error": error})
-        return dict(state)
+
+
+def _publish_fetched_pricing(
+    path: Path, state_key: str, index: Any, checked_at: str, etag: Any, last_modified: Any,
+) -> dict[str, Any]:
+    fetched_at = datetime.now(timezone.utc).isoformat()
+    persistence_warning = None
+    try:
+        _write_pricing_cache(path, index, fetched_at, etag=etag, last_modified=last_modified)
+    except Exception as exc:
+        persistence_warning = str(exc)
+    return _activate_pricing(state_key, index, {
+        "source": "litellm",
+        "source_url": LITELLM_PRICING_URL,
+        "fetched_at": fetched_at,
+        "last_checked_at": checked_at,
+        "etag": etag,
+        "last_modified": last_modified,
+        "stale": False,
+        "error": None,
+        "persistence_warning": persistence_warning,
+        "next_retry_at": None,
+        "failure_count": 0,
+    })
+
+
+def _background_pricing_refresh(path: Path) -> None:
+    try:
+        refresh_pricing(cache_path=path, ttl_seconds=PRICING_TTL_SECONDS)
+    except Exception:
+        logging.getLogger(__name__).exception("Background pricing refresh failed")
+
+
+def schedule_pricing_refresh() -> None:
+    """Activate local pricing and start a single background refresh if due."""
+    global _PRICING_REFRESH_THREAD
+    path = pricing_cache_path()
+    state_key = str(path.resolve())
+    with _PRICING_STATE_LOCK:
+        now = datetime.now(timezone.utc).timestamp()
+        state = _bootstrap_pricing(path, state_key, now, PRICING_TTL_SECONDS)
+        if not _pricing_refresh_due(state, now, PRICING_TTL_SECONDS):
+            return
+        if _PRICING_REFRESH_THREAD is not None and _PRICING_REFRESH_THREAD.is_alive():
+            return
+        # The worker rechecks freshness and backoff after acquiring the writer lock.
+        worker = Thread(
+            target=_background_pricing_refresh,
+            args=(path,),
+            name="pricing-refresh",
+            daemon=True,
+        )
+        worker.start()
+        _PRICING_REFRESH_THREAD = worker
 
 
 def pricing_metadata(cache_path: str | Path | None = None) -> dict[str, Any]:
     """Return a copy of the active pricing provenance metadata."""
     path = Path(cache_path).expanduser() if cache_path is not None else pricing_cache_path()
-    with _PRICING_REFRESH_LOCK:
+    with _PRICING_STATE_LOCK:
         meta = dict(_PRICING_STATES.get(str(path.resolve()), _new_pricing_state()))
         if "models" in meta:
             meta["models"] = dict(meta["models"])
@@ -1195,7 +1214,7 @@ def active_pricing_payload(*, refresh: bool = True, cache_path: str | Path | Non
     state_key = str(path.resolve())
     if refresh:
         refresh_pricing(cache_path=cache_path)
-    with _PRICING_REFRESH_LOCK:
+    with _PRICING_STATE_LOCK:
         _ensure_active_pricing(state_key)
         payload: dict[str, Any] = {}
         for model, rates in dict(MODEL_PRICING).items():
@@ -1346,6 +1365,6 @@ __all__ = [
     "is_deepseek_peak_utc", "to_utc_datetime",
     "normalize_provider", "resolve_cost_strict", "resolve_pricing_strict",
     "LITELLM_PRICING_URL", "PRICING_TTL_SECONDS", "pricing_cache_path",
-    "refresh_pricing", "apply_used_model_rates", "pricing_metadata",
+    "refresh_pricing", "schedule_pricing_refresh", "apply_used_model_rates", "pricing_metadata",
     "active_pricing_payload",
 ]

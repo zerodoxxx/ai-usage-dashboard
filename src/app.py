@@ -23,7 +23,8 @@ from pydantic import TypeAdapter
 from starlette.responses import Response
 
 from src.parsers.aggregator import UsageCacheKey, get_tool_usage, usage_cache_key
-from src.pricing import active_pricing_payload, pricing_metadata, refresh_pricing
+from src.pricing import active_pricing_payload, pricing_metadata
+from src.pricing import schedule_pricing_refresh as refresh_pricing  # Existing app-level test hook.
 from src.t3_agy_usage import T3AntigravityCapture
 
 logger = logging.getLogger(__name__)
@@ -294,7 +295,8 @@ def api_usage(
 @app.get("/api/pricing")
 def api_pricing() -> dict[str, Any]:
     """Return active model rates ($/1M tokens) and provenance metadata."""
-    return active_pricing_payload()
+    refresh_pricing()
+    return active_pricing_payload(refresh=False)
 
 
 @app.get("/api/health")
