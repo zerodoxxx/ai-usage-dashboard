@@ -10,7 +10,7 @@ import pytest
 
 from src.parsers.aggregator import _build_usage_data, _filter_usage_data, get_tool_usage
 from src.parsers.claude import _parse_session_file
-from src.parsers.codex import CodexSource, _parse_rollout_file
+from src.parsers.codex import CodexSource, _parse_rollout_file, parse_codex_usage
 from tests_support import legacy_file_source_registry
 
 NOW = datetime(2026, 9, 30, 12, tzinfo=timezone.utc)
@@ -59,6 +59,16 @@ def _rollout(root: Path, records: list[dict]) -> Path:
         {"timestamp": _ts(0), "type": "session_meta", "payload": {"model": "gpt-6-luna"}},
         *records,
     ])
+
+
+def _turn_event(seconds: float, kind: str, **payload) -> dict:
+    return {"timestamp": _ts(seconds), "type": "event_msg", "payload": {"type": kind, **payload}}
+
+
+def _codex_event_metadata(root: Path, records: list[dict]) -> list[dict]:
+    _rollout(root, records)
+    sessions = parse_codex_usage(root, include_persisted=False)["sessions"]
+    return [event["metadata"] for event in sessions[0]["usage_events"]]
 
 
 def _user(seconds: float, uuid: str = "user", parent: str | None = None, **extra) -> dict:
@@ -166,6 +176,123 @@ def test_codex_modern_pairing_excludes_tool_execution_and_duplicate_status(tmp_p
     )
     assert result["models"][0]["tps"] == 20
     assert result["models"][0]["tps_calls"] == 2
+
+
+def test_codex_turn_ttft_attaches_to_first_request_without_changing_tps(tmp_path: Path) -> None:
+    records = [
+        _turn_event(0, "task_started", turn_id="turn"),
+        _item(0, "message", role="user"),
+        _item(2, "reasoning"),
+        _token(5, _usage(), response_id="first"),
+        _item(8, "function_call_output"),
+        _item(10, "message", role="assistant"),
+        _token(12, _usage(), response_id="second"),
+    ]
+    first, second = _codex_event_metadata(tmp_path / "without-ttft", [
+        *records, _turn_event(13, "task_complete", turn_id="turn"),
+    ])
+
+    assert _codex_event_metadata(tmp_path / "with-ttft", [
+        *records, _turn_event(13, "task_complete", turn_id="turn", time_to_first_token_ms=1500),
+    ]) == [{**first, "ttft_seconds": 1.5, "ttft_kind": "turn"}, second]
+
+
+def test_codex_turn_ttft_skips_usage_before_sampling_output(tmp_path: Path) -> None:
+    compaction, sampling = _codex_event_metadata(tmp_path, [
+        _item(-1, "reasoning"),
+        _turn_event(0, "task_started"),
+        _token(1, _usage(), response_id="compaction"),
+        _item(2, "function_call"),
+        _token(3, _usage(), response_id="sampling"),
+        _turn_event(4, "turn_complete", time_to_first_token_ms=1350.5),
+    ])
+
+    assert {"ttft_seconds", "ttft_kind"}.isdisjoint(compaction)
+    assert sampling["ttft_seconds"] == 1.3505
+    assert sampling["ttft_kind"] == "turn"
+
+
+@pytest.mark.parametrize("field", [
+    {},
+    *({"time_to_first_token_ms": value} for value in (
+        None, 0, -1, True, 300_001, "1500", float("nan"), float("inf"),
+    )),
+])
+def test_codex_turn_ttft_ignores_invalid_samples(tmp_path: Path, field: dict) -> None:
+    (metadata,) = _codex_event_metadata(tmp_path, [
+        _turn_event(0, "task_started"),
+        _item(1, "message", role="assistant"),
+        _token(2, _usage()),
+        _turn_event(3, "task_complete", **field),
+    ])
+
+    assert {"ttft_seconds", "ttft_kind"}.isdisjoint(metadata)
+
+
+@pytest.mark.parametrize("ending", ["eof", "next-turn", "aborted", "failed"])
+def test_codex_turn_ttft_discards_incomplete_turn(tmp_path: Path, ending: str) -> None:
+    records = [
+        _turn_event(0, "task_started", turn_id="first"),
+        _item(1, "message", role="assistant"),
+        _token(2, _usage()),
+    ]
+    if ending == "next-turn":
+        records.extend([
+            _turn_event(3, "task_started", turn_id="second"),
+            _turn_event(4, "task_complete", turn_id="second", time_to_first_token_ms=1500),
+        ])
+    elif ending == "aborted":
+        records.extend([
+            _turn_event(3, "turn_aborted", turn_id="first"),
+            _turn_event(4, "task_complete", turn_id="first", time_to_first_token_ms=1500),
+        ])
+    elif ending == "failed":
+        records.append(_turn_event(
+            3, "task_complete", turn_id="first", time_to_first_token_ms=1500,
+            error={"message": "fixture failure"},
+        ))
+
+    (metadata,) = _codex_event_metadata(tmp_path, records)
+    assert {"ttft_seconds", "ttft_kind"}.isdisjoint(metadata)
+
+
+def test_codex_turn_ttft_uses_each_turns_own_completion(tmp_path: Path) -> None:
+    first, second = _codex_event_metadata(tmp_path, [
+        _turn_event(0, "task_started", turn_id="first"),
+        _item(1, "custom_tool_call"),
+        _token(2, _usage()),
+        _turn_event(3, "task_complete", turn_id="first", time_to_first_token_ms=1500),
+        _turn_event(4, "task_started", turn_id="second"),
+        _item(310, "message", role="assistant"),
+        _token(311, _usage()),
+        _turn_event(312, "task_complete", time_to_first_token_ms=300_000),
+    ])
+
+    assert [first["ttft_seconds"], second["ttft_seconds"]] == [1.5, 300.0]
+    assert first["ttft_kind"] == second["ttft_kind"] == "turn"
+
+
+def test_codex_turn_ttft_rejects_mismatched_completion_id(tmp_path: Path) -> None:
+    (metadata,) = _codex_event_metadata(tmp_path, [
+        _turn_event(0, "task_started", turn_id="current"),
+        _item(1, "message", role="assistant"),
+        _token(2, _usage()),
+        _turn_event(3, "task_complete", turn_id="other", time_to_first_token_ms=1500),
+    ])
+
+    assert {"ttft_seconds", "ttft_kind"}.isdisjoint(metadata)
+
+
+def test_codex_turn_ttft_is_omitted_from_reconciled_usage(tmp_path: Path) -> None:
+    (metadata,) = _codex_event_metadata(tmp_path, [
+        _turn_event(0, "task_started"),
+        _item(1, "message", role="assistant"),
+        _token(2, _usage(), thread_token_usage=_usage(output=200, input_tokens=20)),
+        _turn_event(3, "task_complete", time_to_first_token_ms=1500),
+    ])
+
+    assert metadata["tps_trustworthy"] is False
+    assert {"ttft_seconds", "ttft_kind"}.isdisjoint(metadata)
 
 
 def test_codex_legacy_completion_precedes_tool_result_and_status(tmp_path: Path) -> None:
@@ -296,7 +423,7 @@ def test_completion_inside_window_counts_entire_call(tmp_path: Path) -> None:
     assert row["tps"] == 5
 
 
-def test_tool_filter_and_agy_rows_are_unavailable(tmp_path: Path) -> None:
+def test_tool_filter_and_sources_without_timing(tmp_path: Path) -> None:
     codex_root, claude_root = (tmp_path / name for name in ("codex", "claude"))
     _rollout(codex_root, [_item(0, "message", role="user"), _item(5, "message", role="assistant"), _token(5, _usage())])
     _write(claude_root / "projects" / "test" / "session.jsonl", [_user(0), _assistant(10)])
@@ -311,6 +438,8 @@ def test_tool_filter_and_agy_rows_are_unavailable(tmp_path: Path) -> None:
     for row in combined["models"]:
         assert {key for key in row if key.startswith("tps")} == TPS_FIELDS
         assert row["tps_status"] == "approximate"
-    # Unsupported sources cannot opt into timing by supplying metadata.
-    row = _build_usage_data([_raw_session([_timed(100, 5)], "antigravity", "Gemini 3.8 Flash (High)")], "antigravity")["models"][0]
-    _null_tps(row)
+    agy = _raw_session([_timed(100, None)], "antigravity", "Gemini 3.8 Flash (High)")
+    unsupported = _raw_session([_timed(100, 5)], "other")
+    for session in (agy, unsupported):
+        (row,) = _build_usage_data([session], session["tool"])["models"]
+        _null_tps(row)

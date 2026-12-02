@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import re
+import sqlite3
 from collections import OrderedDict
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 from threading import RLock
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
@@ -18,7 +23,9 @@ from starlette.concurrency import run_in_threadpool
 
 from src.parsers.aggregator import get_tool_usage, usage_cache_key
 from src.pricing import active_pricing_payload, pricing_metadata, refresh_pricing
+from src.t3_agy_usage import T3AntigravityCapture
 
+logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 TEMPLATES_DIR = BASE_DIR / "templates"
@@ -34,6 +41,7 @@ NO_STORE_HEADERS = {
 _USAGE_RESPONSE_CACHE: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
 _USAGE_RESPONSE_CACHE_LOCK = RLock()
 _USAGE_RESPONSE_CACHE_LIMIT = 16
+_T3_AGY_SYNC_INTERVAL_SECONDS = 30
 
 
 def _usage_response_key(request: Request) -> tuple[Any, ...] | None:
@@ -45,10 +53,39 @@ def _usage_response_key(request: Request) -> tuple[Any, ...] | None:
     return (*key, json.dumps(pricing_metadata(), sort_keys=True))
 
 
+async def _sync_t3_agy(capture: T3AntigravityCapture, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            await asyncio.to_thread(capture.sync)
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("T3 Code Antigravity usage sync failed: %s", exc)
+        except Exception:
+            logger.exception("T3 Code Antigravity usage sync crashed; retrying")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=_T3_AGY_SYNC_INTERVAL_SECONDS)
+        except TimeoutError:
+            continue
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    stop = asyncio.Event()
+    sync = asyncio.create_task(_sync_t3_agy(T3AntigravityCapture(), stop))
+    try:
+        yield
+    finally:
+        stop.set()
+        try:
+            await sync
+        except Exception:
+            logger.exception("T3 Code Antigravity usage sync stopped with an error")
+
+
 app = FastAPI(
     title="AI Tools Usage & Cost Visualizer",
     version="1.0.0",
     description="Real-time usage telemetry, token auditing, and cost analysis dashboard for Codex, AGY, and Claude Code.",
+    lifespan=_lifespan,
 )
 
 # Ensure static directory exists before mounting

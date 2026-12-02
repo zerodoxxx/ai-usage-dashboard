@@ -28,6 +28,8 @@ _USAGE_FIELDS = (
     "cache_write_input_tokens",
     "total_tokens",
 )
+_TURN_COMPLETED = ("task_complete", "turn_complete")
+_TURN_BOUNDARIES = ("task_started", "turn_aborted", *_TURN_COMPLETED)
 
 
 def _as_int(value: Any) -> int:
@@ -169,6 +171,30 @@ class _ResponseTiming:
         self.model = None
 
 
+class _TurnTiming:
+    """Keep the first sampling usage event until Codex reports the turn's TTFT."""
+
+    def __init__(self, turn_id: Any) -> None:
+        self.turn_id = turn_id
+        self.has_output = False
+        self.first_usage: dict[str, Any] | None = None
+
+    def matches(self, turn_id: Any) -> bool:
+        return self.turn_id is None or turn_id is None or self.turn_id == turn_id
+
+    def attach_ttft(self, milliseconds: Any) -> None:
+        if (
+            self.first_usage is not None
+            and isinstance(milliseconds, (int, float))
+            and not isinstance(milliseconds, bool)
+            and 0 < milliseconds <= 300_000
+        ):
+            self.first_usage["metadata"].update(
+                ttft_seconds=milliseconds / 1000.0,
+                ttft_kind="turn",
+            )
+
+
 def _reconcile_usage_events(
     events: list[dict[str, Any]],
     target: dict[str, int],
@@ -211,6 +237,10 @@ def _reconcile_usage_events(
 
     reconciled: list[dict[str, Any]] = []
     for index, event in enumerate(events):
+        metadata = {**event.get("metadata", {}), "tps_trustworthy": False}
+        # Reallocated totals can include usage from requests absent from the rollout.
+        metadata.pop("ttft_seconds", None)
+        metadata.pop("ttft_kind", None)
         reconciled.append({
             **event,
             "timestamp": str(event.get("timestamp") or ""),
@@ -220,7 +250,7 @@ def _reconcile_usage_events(
             "reasoning_output_tokens": reasoning_allocations[index],
             "cache_write_input_tokens": cache_write_allocations[index],
             "total_tokens": total_allocations[index],
-            "metadata": {**event.get("metadata", {}), "tps_trustworthy": False},
+            "metadata": metadata,
         })
     return reconciled
 
@@ -278,6 +308,7 @@ def _parse_rollout_file_uncached(
     active_model: str | None = None
     modern_timing = _ResponseTiming()
     legacy_timing = _ResponseTiming()
+    turn_timing: _TurnTiming | None = None
     seen_response_ids: set[str] = set()
     read_succeeded = True
     malformed_record_seen = False
@@ -289,6 +320,9 @@ def _parse_rollout_file_uncached(
                 line_str = line.strip()
                 if not line_str:
                     continue
+                tracks_usage = any(
+                    key in line_str for key in ("token", "session_meta", "response_item", "turn_context")
+                )
                 if reject_malformed_tail:
                     try:
                         record = json.loads(line_str)
@@ -302,10 +336,8 @@ def _parse_rollout_file_uncached(
                     if not isinstance(record, dict):
                         malformed_record_seen = True
                         continue
-                    if not any(key in line_str for key in ("token", "session_meta", "response_item", "turn_context")):
-                        continue
                 else:
-                    if not any(key in line_str for key in ("token", "session_meta", "response_item", "turn_context")):
+                    if not tracks_usage and not any(kind in line_str for kind in _TURN_BOUNDARIES):
                         continue
                     try:
                         record = json.loads(line_str)
@@ -315,16 +347,31 @@ def _parse_rollout_file_uncached(
                 if not isinstance(record, dict):
                     continue
 
+                rec_type = record.get("type")
+                payload = record.get("payload")
+                if not isinstance(payload, dict):
+                    payload = {}
+
+                if rec_type == "event_msg":
+                    event_type = payload.get("type")
+                    if event_type == "task_started":
+                        turn_timing = _TurnTiming(payload.get("turn_id"))
+                    elif turn_timing is not None and turn_timing.matches(payload.get("turn_id")):
+                        if event_type in _TURN_COMPLETED:
+                            if payload.get("error") is None:
+                                turn_timing.attach_ttft(payload.get("time_to_first_token_ms"))
+                            turn_timing = None
+                        elif event_type == "turn_aborted":
+                            turn_timing = None
+
+                # Preserve the original set of records used for session timestamps.
+                if not tracks_usage:
+                    continue
                 ts = record.get("timestamp")
                 if ts:
                     if first_timestamp is None:
                         first_timestamp = str(ts)
                     last_timestamp = str(ts)
-
-                rec_type = record.get("type")
-                payload = record.get("payload")
-                if not isinstance(payload, dict):
-                    payload = {}
 
                 if rec_type == "turn_context":
                     active_turn = str(payload["turn_id"]) if payload.get("turn_id") else None
@@ -342,6 +389,8 @@ def _parse_rollout_file_uncached(
                     ):
                         for timing in (modern_timing, legacy_timing):
                             timing.observe_output(ts, active_model or extracted_model)
+                        if turn_timing is not None:
+                            turn_timing.has_output = True
 
                 if rec_type == "session_meta" and isinstance(payload, dict):
                     # Forks and paginated continuations may retain cumulative
@@ -375,6 +424,13 @@ def _parse_rollout_file_uncached(
                         if response_id:
                             usage_event["event_id"] = str(response_id)
                         token_record_events.append(usage_event)
+                        if (
+                            turn_timing is not None
+                            and turn_timing.has_output
+                            and turn_timing.first_usage is None
+                            and turn_timing.matches(payload.get("turn_id"))
+                        ):
+                            turn_timing.first_usage = usage_event
 
                     normalized_usage = _normalize_usage(u)
                     thread_total = _normalize_usage(payload.get("thread_token_usage"))

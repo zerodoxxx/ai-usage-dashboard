@@ -91,6 +91,8 @@ _EVENT_METADATA_KEYS = frozenset({
     "tps_duration_seconds",
     "tps_output_tokens",
     "tps_trustworthy",
+    "ttft_seconds",
+    "ttft_kind",
     "synthetic",
     "call_count",
 })
@@ -1414,29 +1416,33 @@ def _upsert_session(connection: sqlite3.Connection, provider: str, session: Usag
     if existing is not None:
         stored_metadata = _decode_metadata(existing["metadata_json"])
         incoming_metadata = dict(session.metadata or {})
-        # Antigravity token provenance: real counts are never replaced by
-        # estimates. A higher incoming rank, or an equal non-estimate rank that
-        # is not smaller (an idempotent replay, or more calls), overwrites the
-        # row wholesale; the per-source manifest and fragment merge below only
-        # describe estimated transcript captures and would double count here.
-        overwrite_by_origin = False
+        stored_source = stored_metadata.get("capture_source_hash")
+        incoming_source = incoming_metadata.get("capture_source_hash")
+        replace_snapshot = False
         if provider == "antigravity":
             incoming_rank = _token_origin_rank(provider, incoming_metadata)
             stored_rank = _token_origin_rank(provider, stored_metadata)
+            # Estimates from different paths are competing snapshots of the
+            # same conversation. Copied transcripts can shift event indexes.
+            alternate_estimate = (
+                incoming_metadata.get("estimated") is True
+                and stored_metadata.get("estimated") is True
+                and incoming_source and stored_source and incoming_source != stored_source
+            )
             if incoming_rank < stored_rank:
                 return False
             if incoming_rank > stored_rank:
-                overwrite_by_origin = True
-            elif incoming_rank >= 1:
-                # ``values``: total_tokens at 11, call_count at 12. Fewer calls
-                # (agy pruned old data) must not shrink a real snapshot.
+                replace_snapshot = True
+            elif incoming_rank >= 1 or alternate_estimate:
+                # Keep the fuller snapshot across pruning or migration.
+                # ``values``: total_tokens at 11, call_count at 12.
                 if (values[12], values[11]) < (existing["call_count"], existing["total_tokens"]):
                     return False
-                overwrite_by_origin = True
-        stored_sources = {} if overwrite_by_origin else _source_manifest(stored_metadata)
+                replace_snapshot = True
+        stored_sources = {} if replace_snapshot else _source_manifest(stored_metadata)
         incoming_sources = _source_manifest(incoming_metadata)
-        stored_source = None if overwrite_by_origin else stored_metadata.get("capture_source_hash")
-        incoming_source = incoming_metadata.get("capture_source_hash")
+        if replace_snapshot:
+            stored_source = None
         stored_revision = _capture_revision(stored_metadata)
         incoming_revision = _capture_revision(incoming_metadata)
         if stored_sources and not incoming_sources:

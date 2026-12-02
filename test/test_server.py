@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 import threading
 import time
 import urllib.request
@@ -11,7 +13,10 @@ import urllib.error
 from pathlib import Path
 import uvicorn
 
+import src.app as app_module
 from src.app import NO_STORE_HEADERS, _static_asset_version, version_static_assets
+from test_store_read_path import TestClient
+from tests_agy_support import write_conversation
 
 # Pinned byte for byte: the estimated-token copy shown for AGY sessions with no
 # recorded counts (index footnote and the `EST_TOOLTIP` string in utils.js).
@@ -66,6 +71,46 @@ def test_no_store_headers_are_complete() -> None:
     assert "no-store" in NO_STORE_HEADERS["Cache-Control"]
     assert NO_STORE_HEADERS["Pragma"] == "no-cache"
     assert NO_STORE_HEADERS["Expires"] == "0"
+
+
+def test_dashboard_lifespan_retries_t3_antigravity_sync(tmp_path, monkeypatch) -> None:
+    t3_home = tmp_path / "t3"
+    profile = t3_home / "userdata/providers/antigravity/account/antigravity-acp"
+    write_conversation(profile, "t3-session", [{
+        "uncached": 100, "cache_read": 20, "output": 10, "model": "gemini-3.8-flash",
+    }])
+    monkeypatch.setenv("T3CODE_HOME", str(t3_home))
+    monkeypatch.setattr(app_module, "refresh_pricing", lambda: None)
+    monkeypatch.setattr(app_module, "_T3_AGY_SYNC_INTERVAL_SECONDS", 0.01)
+    original_sync = app_module.T3AntigravityCapture.sync
+
+    async def start_and_wait_for_import() -> None:
+        synced = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        first_attempt = True
+
+        def sync(capture):
+            nonlocal first_attempt
+            if first_attempt:
+                first_attempt = False
+                raise sqlite3.OperationalError("database is locked")
+            count = original_sync(capture)
+            if count:
+                loop.call_soon_threadsafe(synced.set)
+            return count
+
+        monkeypatch.setattr(app_module.T3AntigravityCapture, "sync", sync)
+        async with app_module.app.router.lifespan_context(app_module.app):
+            await asyncio.wait_for(synced.wait(), timeout=5)
+
+    asyncio.run(start_and_wait_for_import())
+    with TestClient(app_module.app) as client:
+        response = client.get("/api/usage?tool=agy")
+    assert response.status_code == 200
+    (session,) = response.json()["sessions"]
+    assert session["id"] == "t3-session"
+    assert session["total_tokens"] == 130
+    assert session["estimated"] is False
 
 
 TEST_HOST = "127.0.0.1"

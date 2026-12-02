@@ -23,22 +23,35 @@ import hashlib
 import json
 import os
 import re
-import sqlite3
 import sys
-from collections import Counter
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.agy_usage import (  # noqa: E402
+    ANTIGRAVITY_DATA_DIR_NAMES,
+    build_recorded_event,
+    build_recorded_session,
+    build_recorded_snapshot,
+    estimate_cost,
+    read_session_title,
+    source_file_time,
+)
+
+if TYPE_CHECKING:
+    from src.agy_conversation_usage import AgyCall
+    from src.parsers.contracts import UsageSession
+
 PROVIDER = "antigravity"
-ORIGIN_CONVERSATION_DB = "agy-conversation-db"
 ORIGIN_TRANSCRIPT_JSON = "agy-transcript-json"
 TIER_CONVERSATION_DB, TIER_TRANSCRIPT_JSON, TIER_ESTIMATE = "tier1", "tier2", "tier3"
 TIER_SKIPPED = "skipped"
+_TIER_RANK = {TIER_CONVERSATION_DB: 3, TIER_TRANSCRIPT_JSON: 2, TIER_ESTIMATE: 1}
 _SESSION_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]+")
 _ENC = None
 _ENCODING_ATTEMPTED = False
@@ -65,25 +78,24 @@ def count_tokens(text: str) -> int:
     return len(tokens) if tokens else max(1, int(len(text) / 3.85))
 
 
-def _base_dir(base_dir: str | Path | None = None) -> Path:
-    return Path(base_dir).expanduser() if base_dir is not None else Path.home() / ".gemini/antigravity-cli"
+def _gemini_home(gemini_home: str | Path | None = None) -> Path:
+    configured = gemini_home or os.environ.get("GEMINI_HOME")
+    return Path(configured).expanduser() if configured else Path.home() / ".gemini"
+
+
+def _base_dirs(
+    base_dir: str | Path | None = None,
+    gemini_home: str | Path | None = None,
+) -> list[Path]:
+    if base_dir is not None:
+        return [Path(base_dir).expanduser()]
+    home = _gemini_home(gemini_home)
+    return [home / name for name in ANTIGRAVITY_DATA_DIR_NAMES]
 
 
 def get_session_metadata(base_dir: Path, session_id: str) -> dict[str, str]:
-    meta = {"title": f"Session {session_id[:8]}", "workspace": "", "model": "Gemini 3.8 Flash"}
-    summary = base_dir / "conversation_summaries.db"
-    if summary.is_file():
-        try:
-            with sqlite3.connect(summary.resolve().as_uri() + "?mode=ro", uri=True) as conn:
-                row = conn.execute(
-                    "SELECT title, preview, workspace FROM conversation_summaries WHERE conversation_id = ?",
-                    (session_id,),
-                ).fetchone()
-                if row:
-                    meta["title"] = row[0] or (row[1][:100] if row[1] else meta["title"])
-                    meta["workspace"] = row[2] or ""
-        except Exception:
-            pass
+    title = read_session_title(base_dir / "conversation_summaries.db", session_id)
+    meta = {"title": title or f"Session {session_id[:8]}", "model": "Gemini 3.8 Flash"}
     settings = base_dir / "settings.json"
     if settings.is_file():
         try:
@@ -148,22 +160,6 @@ def conversation_db_path(base_dir: str | Path, session_id: str) -> Path | None:
     return Path(base_dir) / "conversations" / f"{session_id}.db"
 
 
-def _cost(model, usage, timestamp, provider=PROVIDER):
-    from src.parsers.contracts import CostEstimate
-    from src.pricing import calculate_cost_strict
-
-    costs = calculate_cost_strict(
-        model, usage.uncached_input_tokens, usage.cached_input_tokens,
-        usage.output_tokens, provider=provider, timestamp=timestamp,
-    )
-    if costs["cost_cached_usd"] is None:
-        return None
-    return CostEstimate(
-        cached_usd=costs["cost_cached_usd"], uncached_usd=costs["cost_uncached_usd"],
-        savings_usd=costs["savings_usd"], source="estimated",
-    )
-
-
 def parse_transcript(transcript_path: Path, session_id: str, base_dir: Path):
     """Port the legacy context accumulation, call detection and 45% cache rule."""
     from src.parsers.contracts import TokenUsage, UsageEvent, UsageSession
@@ -216,7 +212,7 @@ def parse_transcript(transcript_path: Path, session_id: str, base_dir: Path):
                 )
                 events.append(UsageEvent(
                     timestamp=ts, model=meta["model"], usage=usage,
-                    cost=_cost(meta["model"], usage, ts),
+                    cost=estimate_cost(meta["model"], usage, ts),
                     event_id=f"{session_id}:step:{idx}",
                 ))
     first_ts = first_ts or datetime.now(timezone.utc).isoformat()
@@ -229,7 +225,7 @@ def parse_transcript(transcript_path: Path, session_id: str, base_dir: Path):
         id=session_id, tool=PROVIDER, provider=PROVIDER, model=meta["model"],
         title=meta["title"], created_at=first_ts, start_time=first_ts,
         end_time=last_ts, activity_at=last_ts, usage=usage, events=events,
-        cost=_cost(meta["model"], usage, first_ts), call_count=len(events),
+        cost=estimate_cost(meta["model"], usage, first_ts), call_count=len(events),
         metadata={
             "estimated": True, "token_source": "estimated", "step_count": step_count,
             **capture_metadata,
@@ -237,91 +233,16 @@ def parse_transcript(transcript_path: Path, session_id: str, base_dir: Path):
     )
 
 
-def _model_provider(model: str) -> str:
-    """Pricing provider for a per-call model id, by the aggregator's own rules.
-
-    A call is therefore priced the same at write time and on read. An id no rule
-    matches keeps the session's provider. Importing the contracts already loads
-    the aggregator through ``src.parsers``, so this adds no import cost.
-    """
-    from src.parsers.aggregator import _model_provider as aggregator_provider
-
-    return aggregator_provider(model, PROVIDER) or PROVIDER
-
-
-def _file_time(path: Path | None) -> datetime | None:
-    """A source file's modification time in UTC, or ``None`` when it cannot be read."""
-    try:
-        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc) if path else None
-    except (OSError, OverflowError, ValueError):
-        return None
-
-
-def _real_event(session_id, step_index, timestamp, model, uncached, cache_read, output, reasoning):
-    """One call with recorded counts: input includes cache reads, cache writes are zero."""
-    from src.parsers.contracts import TokenUsage, UsageEvent
-
-    usage = TokenUsage(
-        input_tokens=uncached + cache_read, cached_input_tokens=cache_read,
-        output_tokens=output, reasoning_output_tokens=reasoning,
-        total_tokens=uncached + cache_read + output, cache_write_tokens=0,
-    )
-    # An unpriced id keeps cost=None; the aggregator re-prices the raw id on read.
-    return UsageEvent(
-        timestamp=timestamp, model=model, usage=usage,
-        cost=_cost(model, usage, timestamp, _model_provider(model)),
-        event_id=f"{session_id}:call:{step_index}",
-    )
-
-
-def _real_session(session_id, title, events, origin, fallback_time=None):
-    """Assemble a session whose totals are exactly the sums of its events.
-
-    When no event carries a timestamp the session is dated ``fallback_time``
-    (its source file's mtime), so a replay does not move it to "now".
-    """
-    from decimal import Decimal
-    from src.parsers.contracts import CostEstimate, TokenUsage, UsageSession
-
-    usage = TokenUsage(**{
-        key: sum(getattr(event.usage, key) for event in events)
-        for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")
-    })
-    models = {event.model for event in events}
-    stamps = [event.timestamp for event in events if event.timestamp is not None]
-    first_ts, last_ts = (min(stamps), max(stamps)) if stamps else (fallback_time, fallback_time)
-    priced = [event.cost for event in events if event.cost is not None]
-    cost = CostEstimate(
-        cached_usd=sum((item.cached_usd for item in priced), Decimal("0")),
-        uncached_usd=sum((item.uncached_usd for item in priced), Decimal("0")),
-        savings_usd=sum((item.savings_usd for item in priced), Decimal("0")),
-        source="estimated",
-    ) if priced else None
-    return UsageSession(
-        id=session_id, tool=PROVIDER, provider=PROVIDER,
-        model=next(iter(models)) if len(models) == 1 else "mixed",
-        title=title, created_at=first_ts, start_time=first_ts,
-        end_time=last_ts, activity_at=last_ts, usage=usage, events=events,
-        cost=cost, call_count=len(events),
-        metadata={"estimated": False, "token_source": "reported", "token_origin": origin},
-    )
-
-
-def build_real_session(session_id, calls, base_dir, origin):
+def build_real_session(session_id: str, calls: list[AgyCall], base_dir: Path) -> UsageSession:
     """Tier 1: one event per recorded call, using the model id each call ran on."""
     meta = get_session_metadata(base_dir, session_id)
-    modeled = Counter(call.model for call in calls if call.model)
-    # A call without a model id takes the session's most common one, else the label.
-    fallback = modeled.most_common(1)[0][0] if modeled else meta["model"]
-    events = [
-        _real_event(
-            session_id, call.step_index, call.timestamp, call.model or fallback,
-            call.uncached_input, call.cache_read, call.output, call.reasoning,
-        )
-        for call in calls
-    ]
-    fallback_time = _file_time(conversation_db_path(base_dir, session_id))
-    return _real_session(session_id, meta["title"], events, origin, fallback_time)
+    return build_recorded_session(
+        session_id,
+        calls,
+        title=meta["title"],
+        fallback_model=meta["model"],
+        fallback_time=source_file_time(conversation_db_path(base_dir, session_id)),
+    )
 
 
 def parse_transcript_json_usage(transcript_path: Path, session_id: str, base_dir: Path):
@@ -360,14 +281,14 @@ def parse_transcript_json_usage(transcript_path: Path, session_id: str, base_dir
             step_index = UNPAIRED_STEP_BASE + idx
         seen.add(step_index)
         created = step.get("created_at")
-        events.append(_real_event(
+        events.append(build_recorded_event(
             session_id, step_index, created if isinstance(created, str) and created else None,
             meta["model"], uncached, cache_read, output, 0,
         ))
     if not events:
         return None
-    return _real_session(
-        session_id, meta["title"], events, ORIGIN_TRANSCRIPT_JSON, _file_time(transcript_path),
+    return build_recorded_snapshot(
+        session_id, meta["title"], events, ORIGIN_TRANSCRIPT_JSON, source_file_time(transcript_path),
     )
 
 
@@ -387,7 +308,7 @@ def capture_session(base_dir, session_id, hint=None):
 
             calls = read_conversation_calls(db_path)
             if calls:
-                return build_real_session(session_id, calls, base_dir, ORIGIN_CONVERSATION_DB), TIER_CONVERSATION_DB
+                return build_real_session(session_id, calls, base_dir), TIER_CONVERSATION_DB
         except Exception as exc:
             _skip("conversation database", exc)
     path = _resolve_transcript(base_dir, session_id, hint)
@@ -403,13 +324,74 @@ def capture_session(base_dir, session_id, hint=None):
     return (session, TIER_ESTIMATE) if session is not None else (None, TIER_SKIPPED)
 
 
+def _hint_belongs_to_root(hint: Path, base_dir: Path, session_id: str) -> bool:
+    try:
+        return hint.is_relative_to((base_dir / "brain" / session_id).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _root_holding_session(base_dirs: list[Path], session_id: str) -> Path | None:
+    """First root with the session's conversation database, else the first with its brain directory."""
+    # os.path predicates answer False on OS errors, so one unreadable root cannot drop the hook payload.
+    for base in base_dirs:
+        database = conversation_db_path(base, session_id)
+        if database is not None and os.path.isfile(database):
+            return base
+    for base in base_dirs:
+        if os.path.isdir(base / "brain" / session_id):
+            return base
+    return None
+
+
+def _hook_sources(base_dirs: list[Path], session_id: str, hint: Any) -> list[tuple[Path, Path | None]]:
+    if not isinstance(hint, (str, os.PathLike)) or not hint:
+        return [(base, None) for base in base_dirs]
+    try:
+        transcript = Path(hint).expanduser().resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return [(base, None) for base in base_dirs]
+    # The payload can prioritize a known root and locate a transcript only.
+    matching_root = next(
+        (base for base in base_dirs if _hint_belongs_to_root(transcript, base, session_id)), None,
+    )
+    if matching_root is None:
+        matching_root = _root_holding_session(base_dirs, session_id) or base_dirs[0]
+    return [(matching_root, transcript), *((base, None) for base in base_dirs if base != matching_root)]
+
+
+def _capture_best(
+    session_id: str, sources: Iterable[tuple[Path, Path | None]],
+) -> tuple[UsageSession | None, str]:
+    """Capture one best snapshot across roots while keeping candidate ties stable."""
+    candidates: list[tuple[UsageSession, str]] = []
+    failures = []
+    for base_dir, hint in sources:
+        try:
+            session, tier = capture_session(base_dir, session_id, hint)
+        except Exception as exc:
+            failures.append(exc)
+            continue
+        if session is not None:
+            candidates.append((session, tier))
+    if not candidates:
+        if failures:
+            raise failures[0]
+        return None, TIER_SKIPPED
+    for failure in failures:
+        _skip("capture in another Antigravity root", failure)
+    return max(candidates, key=lambda item: (
+        _TIER_RANK[item[1]], item[0].call_count, item[0].usage.total_tokens,
+    ))
+
+
 def _write_sessions(sessions, db_path=None) -> int:
     from src.usage_store import write_usage_sessions
 
     return write_usage_sessions(PROVIDER, sessions, db_path=db_path)
 
 
-def process_hook_payload(payload: Any, *, db_path=None, agy_dir=None) -> int | None:
+def process_hook_payload(payload: Any, *, db_path=None, agy_dir=None, gemini_home=None) -> int | None:
     if not isinstance(payload, dict):
         return None
     tool_input = payload.get("tool_input")
@@ -418,8 +400,8 @@ def process_hook_payload(payload: Any, *, db_path=None, agy_dir=None) -> int | N
     )
     if not isinstance(session_id, str) or not session_id.strip():
         return None
-    base = _base_dir(agy_dir)
-    session, _tier = capture_session(base, session_id, payload.get("transcriptPath"))
+    base_dirs = _base_dirs(agy_dir, gemini_home)
+    session, _tier = _capture_best(session_id, _hook_sources(base_dirs, session_id, payload.get("transcriptPath")))
     if session is None:
         return None
     # One snapshot per run: when the store rejects it (a better tier already
@@ -427,33 +409,38 @@ def process_hook_payload(payload: Any, *, db_path=None, agy_dir=None) -> int | N
     return session.usage.total_tokens if _write_sessions([session], db_path) else None
 
 
-def backfill_agy_usage(*, db_path=None, agy_dir=None) -> tuple[int, int]:
-    base = _base_dir(agy_dir)
-    conversations, brain = base / "conversations", base / "brain"
-    if not conversations.is_dir() and not brain.is_dir():
+def backfill_agy_usage(*, db_path=None, agy_dir=None, gemini_home=None) -> tuple[int, int]:
+    base_dirs = _base_dirs(agy_dir, gemini_home)
+    if not any((base / "conversations").is_dir() or (base / "brain").is_dir() for base in base_dirs):
         raise FileNotFoundError("Antigravity conversations and brain directories are unavailable")
-    grouped: dict[str, list[Path]] = {}
-    if brain.is_dir():
-        for path in brain.glob("**/transcript.jsonl"):
-            try:
-                session_id = path.relative_to(brain).parts[0]
-            except (ValueError, IndexError) as exc:
-                print(f"Antigravity backfill skipped {path}: {exc}", file=sys.stderr)
-                continue
-            grouped.setdefault(session_id, []).append(path)
+    grouped: dict[str, dict[Path, Path | None]] = {}
+    database_ids: set[str] = set()
+
+    # Visit conversation databases across roots before adding transcript-only IDs.
+    for base in base_dirs:
+        for db_file in sorted((base / "conversations").glob("*.db")):
+            grouped.setdefault(db_file.stem, {})[base] = None
+            database_ids.add(db_file.stem)
+    for base in base_dirs:
+        brain = base / "brain"
+        for path in sorted(brain.glob("**/transcript.jsonl")):
+            parts = path.relative_to(brain).parts
+            if len(parts) > 1:
+                grouped.setdefault(parts[0], {})[base] = path
 
     counts = {TIER_CONVERSATION_DB: 0, TIER_TRANSCRIPT_JSON: 0, TIER_ESTIMATE: 0, TIER_SKIPPED: 0}
     sessions = events = 0
 
-    def capture(session_id: str) -> None:
-        nonlocal sessions, events
-        # Prefer the same canonical transcript the hook resolves. If neither
-        # canonical path exists, keep the tracker's recursive last-path behavior
-        # by passing that path as the transcript hint (tiers 2 and 3 only).
-        paths = grouped.get(session_id)
-        hint = _resolve_transcript(base, session_id) or (paths[-1] if paths else None)
+    for session_id, paths in grouped.items():
+        if session_id in database_ids and conversation_db_path(base_dirs[0], session_id) is None:
+            counts[TIER_SKIPPED] += 1
+            continue
+        sources = (
+            (base, _resolve_transcript(base, session_id) or paths[base])
+            for base in base_dirs if base in paths
+        )
         try:
-            session, tier = capture_session(base, session_id, hint)
+            session, tier = _capture_best(session_id, sources)
             if session is not None and _write_sessions([session], db_path):
                 counts[tier] += 1
                 sessions += 1
@@ -464,19 +451,6 @@ def backfill_agy_usage(*, db_path=None, agy_dir=None) -> tuple[int, int]:
             counts[TIER_SKIPPED] += 1
             print(f"Antigravity backfill skipped {session_id}: {exc}", file=sys.stderr)
 
-    # Conversation databases first: they cover tiers 1-3 for each session.
-    handled: set[str] = set()
-    if conversations.is_dir():
-        for db_file in sorted(conversations.glob("*.db")):
-            handled.add(db_file.stem)
-            if conversation_db_path(base, db_file.stem) is None:
-                counts[TIER_SKIPPED] += 1
-                continue
-            capture(db_file.stem)
-    # Then transcript-only sessions that no conversation database covered.
-    for session_id in grouped:
-        if session_id not in handled:
-            capture(session_id)
     print(
         f"Antigravity backfill: tier1={counts[TIER_CONVERSATION_DB]} tier2={counts[TIER_TRANSCRIPT_JSON]} "
         f"tier3={counts[TIER_ESTIMATE]} skipped={counts[TIER_SKIPPED]}",
@@ -496,18 +470,28 @@ def main(argv: list[str] | None = None) -> int:
         )
         modes.add_argument("--status", action="store_true", help="print shared usage database status")
         parser.add_argument("--db", type=Path)
-        parser.add_argument("--agy-dir", type=Path, help="Antigravity CLI history directory")
+        parser.add_argument("--agy-dir", type=Path, help="Limit capture to one Antigravity data directory")
+        parser.add_argument("--gemini-home", type=Path, help="Antigravity GEMINI_HOME containing known history roots")
         args = parser.parse_args(argv)
         if args.status:
             from src.usage_store import get_usage_store_status
             print(json.dumps(get_usage_store_status(args.db), sort_keys=True))
         elif args.backfill:
-            sessions, events = backfill_agy_usage(db_path=args.db, agy_dir=args.agy_dir)
+            sessions, events = backfill_agy_usage(
+                db_path=args.db,
+                agy_dir=args.agy_dir,
+                gemini_home=args.gemini_home,
+            )
             print(f"Backfilled {sessions} Antigravity sessions ({events} events).", file=sys.stderr)
         else:
             # The hook protocol expects an empty JSON object on stdout.
             print("{}", flush=True)
-            total = process_hook_payload(json.load(sys.stdin), db_path=args.db, agy_dir=args.agy_dir)
+            total = process_hook_payload(
+                json.load(sys.stdin),
+                db_path=args.db,
+                agy_dir=args.agy_dir,
+                gemini_home=args.gemini_home,
+            )
             print(f"Antigravity capture: {total if total is not None else 'skipped'} tokens.", file=sys.stderr)
     except SystemExit as exc:
         if exc.code:

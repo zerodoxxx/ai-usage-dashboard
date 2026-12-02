@@ -11,3 +11,5 @@ def isolate_usage_database_and_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("AI_USAGE_DB_PATH", str(tmp_path / "usage.db"))
+    monkeypatch.delenv("T3CODE_HOME", raising=False)
+    monkeypatch.delenv("GEMINI_HOME", raising=False)

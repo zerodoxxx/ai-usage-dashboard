@@ -1,11 +1,174 @@
 """Focused tests for Claude Code transcript extraction."""
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import pytest
 
 from src.parsers.aggregator import get_tool_usage
 from src.parsers.claude import ClaudeCodeSource
 from tests_support import legacy_file_source_registry
+
+
+def _ttft_timestamp(seconds: float) -> str:
+    return (datetime(2026, 11, 1, tzinfo=timezone.utc) + timedelta(seconds=seconds)).isoformat()
+
+
+def _api_request() -> dict:
+    return {"type": "api-request", "id": "request-1", "timestamp": _ttft_timestamp(0)}
+
+
+def _assistant_block(seconds: float, block_type: str, **fields) -> dict:
+    return {
+        "type": "assistant",
+        "timestamp": _ttft_timestamp(seconds),
+        "requestRef": "request-1",
+        "requestId": "provider-request",
+        "parentUuid": "user-1",
+        "message": {
+            "id": "response-1",
+            "role": "assistant",
+            "model": "claude-opus-5-5",
+            "content": [{"type": block_type}],
+            "usage": {"input_tokens": 10, "output_tokens": 0},
+        },
+        **fields,
+    }
+
+
+def _response_metadata(path: Path, records: list[dict]) -> dict:
+    path.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
+    (session,) = ClaudeCodeSource().extract_sessions(path)
+    (event,) = session.events
+    return event.metadata
+
+
+def test_claude_derives_ttft_from_first_thinking_block_and_preserves_tps(tmp_path: Path) -> None:
+    user = {"type": "user", "uuid": "user-1", "timestamp": _ttft_timestamp(-1)}
+    thinking = _assistant_block(3, "thinking", thinkingDurationMs=1_000)
+    text = _assistant_block(5, "text")
+    text["message"].update(stop_reason="end_turn", usage={"input_tokens": 10, "output_tokens": 20})
+    legacy = _response_metadata(tmp_path / "legacy.jsonl", [user, thinking, text])
+    assert legacy == {
+        "cache_write_tokens": 0,
+        "cache_write_5m_tokens": 0,
+        "cache_write_1h_tokens": 0,
+        "tps_duration_seconds": 6.0,
+        "tps_output_tokens": 20,
+        "tps_trustworthy": True,
+    }
+
+    assert _response_metadata(tmp_path / "session.jsonl", [user, _api_request(), thinking, text]) == {
+        **legacy,
+        "ttft_seconds": 2.0,
+        "ttft_kind": "derived",
+    }
+
+
+def test_claude_derives_ttft_from_first_tool_block_without_tps_evidence(tmp_path: Path) -> None:
+    tool = _assistant_block(3.5, "tool_use", toolInputStreamMs=1_250)
+    metadata = _response_metadata(tmp_path / "session.jsonl", [_api_request(), tool])
+
+    assert metadata["ttft_seconds"] == 2.25
+    assert metadata["ttft_kind"] == "derived"
+    assert metadata["tps_duration_seconds"] is None
+    assert metadata["tps_output_tokens"] == 0
+    assert metadata["tps_trustworthy"] is False
+
+
+@pytest.mark.parametrize("first_block", [
+    _assistant_block(3, "text", thinkingDurationMs=1_000),
+    _assistant_block(3, "thinking", thinkingDurationMs=1_000, requestRef=""),
+    _assistant_block(3, "thinking", thinkingDurationMs=1_000, requestRef="unknown"),
+    _assistant_block(3, "tool_use", thinkingDurationMs=1_000),
+], ids=["text-first", "empty-reference", "unknown-reference", "missing-tool-duration"])
+def test_claude_requires_timing_evidence_on_first_block(tmp_path: Path, first_block: dict) -> None:
+    first_block = {**first_block, "message": dict(first_block["message"])}
+    first_block["message"].pop("usage")
+    later_block = _assistant_block(5, "thinking", thinkingDurationMs=1_000)
+    metadata = _response_metadata(tmp_path / "session.jsonl", [_api_request(), first_block, later_block])
+
+    assert {"ttft_seconds", "ttft_kind"}.isdisjoint(metadata)
+
+
+def test_claude_does_not_join_on_request_id(tmp_path: Path) -> None:
+    block = _assistant_block(3, "thinking", thinkingDurationMs=1_000, requestId="request-1")
+    block.pop("requestRef")
+    metadata = _response_metadata(tmp_path / "session.jsonl", [_api_request(), block])
+
+    assert {"ttft_seconds", "ttft_kind"}.isdisjoint(metadata)
+
+
+@pytest.mark.parametrize("seconds,duration_ms", [
+    (1, 1_000), (0.5, 1_000), (302, 1_000), (3, 0), (3, True), (3, "1000"), (3, float("inf")),
+], ids=["zero", "negative", "over-limit", "zero-duration", "bool", "string", "infinite"])
+def test_claude_rejects_invalid_ttft(tmp_path: Path, seconds: float, duration_ms: object) -> None:
+    block = _assistant_block(seconds, "thinking", thinkingDurationMs=duration_ms)
+    metadata = _response_metadata(tmp_path / "session.jsonl", [_api_request(), block])
+
+    assert {"ttft_seconds", "ttft_kind"}.isdisjoint(metadata)
+
+
+@pytest.mark.parametrize("error_kind", ["retry", "response-error", "later-error-block"])
+def test_claude_omits_ttft_when_api_errors_affect_response(tmp_path: Path, error_kind: str) -> None:
+    thinking = _assistant_block(3, "thinking", thinkingDurationMs=1_000)
+    records = [_api_request(), thinking]
+    if error_kind == "retry":
+        records.insert(1, {"type": "system", "subtype": "api_error", "timestamp": _ttft_timestamp(1)})
+    elif error_kind == "response-error":
+        thinking["isApiErrorMessage"] = True
+    else:
+        records.append(_assistant_block(5, "text", isApiErrorMessage=True))
+
+    metadata = _response_metadata(tmp_path / "session.jsonl", records)
+
+    assert {"ttft_seconds", "ttft_kind"}.isdisjoint(metadata)
+
+
+@pytest.mark.parametrize("duplicate_after_response", [False, True])
+def test_claude_requires_unique_request_id(tmp_path: Path, duplicate_after_response: bool) -> None:
+    block = _assistant_block(3, "thinking", thinkingDurationMs=1_000)
+    records = [_api_request(), block]
+    records.insert(2 if duplicate_after_response else 1, _api_request())
+
+    metadata = _response_metadata(tmp_path / "session.jsonl", records)
+
+    assert {"ttft_seconds", "ttft_kind"}.isdisjoint(metadata)
+
+
+@pytest.mark.parametrize("earlier_ref", ["request-1", "unrelated"])
+def test_claude_checks_intervening_assistant_request_ref(tmp_path: Path, earlier_ref: str) -> None:
+    earlier = _assistant_block(1, "text", requestRef=earlier_ref)
+    earlier["message"]["id"] = "earlier-response"
+    earlier["message"].pop("usage")
+    block = _assistant_block(3, "thinking", thinkingDurationMs=1_000)
+    metadata = _response_metadata(tmp_path / "session.jsonl", [_api_request(), earlier, block])
+
+    if earlier_ref == "request-1":
+        assert {"ttft_seconds", "ttft_kind"}.isdisjoint(metadata)
+    else:
+        assert metadata["ttft_seconds"] == 2.0
+        assert metadata["ttft_kind"] == "derived"
+
+
+def test_claude_drops_ttft_when_a_later_response_shares_the_request(tmp_path: Path) -> None:
+    block = _assistant_block(3, "thinking", thinkingDurationMs=1_000)
+    later = _assistant_block(6, "text")
+    later["message"]["id"] = "later-response"
+    later["message"].pop("usage")
+    metadata = _response_metadata(tmp_path / "session.jsonl", [_api_request(), block, later])
+
+    assert {"ttft_seconds", "ttft_kind"}.isdisjoint(metadata)
+
+
+def test_claude_ignores_api_errors_outside_request_to_first_block(tmp_path: Path) -> None:
+    error = {"type": "system", "subtype": "api_error", "timestamp": _ttft_timestamp(1)}
+    block = _assistant_block(3, "thinking", thinkingDurationMs=1_000)
+    metadata = _response_metadata(tmp_path / "session.jsonl", [error, _api_request(), block, error])
+
+    assert metadata["ttft_seconds"] == 2.0
+    assert metadata["ttft_kind"] == "derived"
 
 
 def _write_session(root: Path) -> Path:

@@ -151,7 +151,7 @@ def test_installs_frozen_payload_merges_existing_hooks_and_quotes_paths(
     )
 
     resolved_python = Path(os.path.abspath(sys.executable))
-    for event in installer.HOOK_EVENTS:
+    for event in ("Stop", "SubagentStop", "Interrupt", "SessionEnd"):
         commands = _publisher_commands(document, event, installed_script)
         assert len(commands) == 1
         parts = shlex.split(commands[0])
@@ -161,7 +161,7 @@ def test_installs_frozen_payload_merges_existing_hooks_and_quotes_paths(
         assert parts[3] == str(installed_script)
         assert parts[4:] == [
             "--db", str(database.resolve()), "--deadline-seconds",
-            "2.5" if event == "Interrupt" else "25",
+            "2.5" if event in ("Interrupt", "SessionEnd") else "25",
         ]
         publisher_hook = next(
             hook
@@ -170,8 +170,8 @@ def test_installs_frozen_payload_merges_existing_hooks_and_quotes_paths(
             if hook.get("command") == commands[0]
         )
         assert publisher_hook["timeout"] == (
-            installer.INTERRUPT_TIMEOUT_SECONDS
-            if event == "Interrupt"
+            3
+            if event in ("Interrupt", "SessionEnd")
             else installer.HOOK_TIMEOUT_SECONDS
         )
         # Regression: Codex kills async hook children before they finish, so the

@@ -1046,6 +1046,7 @@ def _session_model_contributions(
             "call_count": _event_call_count(event),
             "cost": _event_cost(session, event, uncached, cached, output, cache_write),
             "timing": _event_timing(session, event),
+            "ttft": _event_ttft(session, event),
         })
 
     event_calls = sum(contribution["call_count"] for contribution in contributions)
@@ -1085,7 +1086,7 @@ def _event_timing(
     session: Mapping[str, Any], event: Mapping[str, Any]
 ) -> tuple[int, float] | None:
     """Read a trustworthy completed call, excluding unsupported sources."""
-    if normalize_source_key(str(session.get("tool") or "")) not in ("codex", "claude-code"):
+    if normalize_source_key(str(session.get("tool") or "")) not in ("codex", "claude-code", "antigravity"):
         return None
     metadata = event.get("metadata")
     if not isinstance(metadata, Mapping) or not metadata.get("tps_trustworthy") or metadata.get("synthetic"):
@@ -1101,8 +1102,26 @@ def _event_timing(
     return output, float(duration)
 
 
+def _event_ttft(
+    session: Mapping[str, Any], event: Mapping[str, Any]
+) -> tuple[float, str] | None:
+    """Read the time to first token for one measured call."""
+    if normalize_source_key(str(session.get("tool") or "")) not in ("codex", "claude-code", "antigravity"):
+        return None
+    metadata = event.get("metadata")
+    if not isinstance(metadata, Mapping) or metadata.get("synthetic") or _event_call_count(event) != 1:
+        return None
+    seconds = metadata.get("ttft_seconds")
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        return None
+    kind = metadata.get("ttft_kind")
+    if not 0 < seconds <= 300 or not isinstance(kind, str) or kind not in ("recorded", "derived", "turn"):
+        return None
+    return float(seconds), kind
+
+
 def _tps_percentile(values: list[float], fraction: float) -> float:
-    """Interpolate a percentile from sorted per-call rates."""
+    """Interpolate a percentile from sorted per-call samples."""
     position = (len(values) - 1) * fraction
     lower = int(position)
     upper = min(lower + 1, len(values) - 1)
@@ -1130,6 +1149,7 @@ def _build_usage_data(
     model_token_sources: dict[tuple[str, str], set[str]] = defaultdict(set)
     model_cost_sources: dict[tuple[str, str], set[str]] = defaultdict(set)
     model_tps_samples: dict[tuple[str, str], list[float]] = defaultdict(list)
+    model_ttft_samples: dict[tuple[str, str], list[float]] = defaultdict(list)
     for session_index, session in enumerate(sessions_combined):
         session_key = f"{session.get('tool', '')}:{session.get('id', session_index)}"
         session_token_source = str(
@@ -1182,6 +1202,12 @@ def _build_usage_data(
                 "tps_output_tokens": 0,
                 "tps_duration_seconds": 0.0,
                 "tps_status": "unavailable",
+                "ttft_median_seconds": None,
+                "ttft_p10_seconds": None,
+                "ttft_p90_seconds": None,
+                "ttft_samples": 0,
+                "ttft_status": "unavailable",
+                "ttft_kinds": set(),
             })
             if model["tool"] != tool_value:
                 model["tool"] = "all"
@@ -1207,6 +1233,11 @@ def _build_usage_data(
                 model["tps_output_tokens"] += timed_output
                 model["tps_duration_seconds"] += duration
                 model_tps_samples[model_key].append(timed_output / duration)
+            ttft = contribution.get("ttft")
+            if ttft is not None:
+                seconds, kind = ttft
+                model_ttft_samples[model_key].append(seconds)
+                model["ttft_kinds"].add(kind)
 
     models_list: list[dict[str, Any]] = []
     local_tz = (
@@ -1225,6 +1256,15 @@ def _build_usage_data(
             model["tps_p90"] = round(_tps_percentile(rates, 0.9), 1)
             model["tps_status"] = "approximate"
         model["tps_duration_seconds"] = round(model["tps_duration_seconds"], 6)
+        ttft_values = sorted(model_ttft_samples.get(model_key, ()))
+        kinds = sorted(model["ttft_kinds"])
+        model["ttft_kinds"] = kinds
+        if ttft_values:
+            model["ttft_median_seconds"] = round(median(ttft_values), 3)
+            model["ttft_p10_seconds"] = round(_tps_percentile(ttft_values, 0.1), 3)
+            model["ttft_p90_seconds"] = round(_tps_percentile(ttft_values, 0.9), 3)
+            model["ttft_samples"] = len(ttft_values)
+            model["ttft_status"] = "recorded" if kinds == ["recorded"] else "approximate"
         model["session_count"] = len(model.pop("session_ids"))
         model["cache_hit_rate"] = cache_hit_rate(
             int(model["uncached_input"]),

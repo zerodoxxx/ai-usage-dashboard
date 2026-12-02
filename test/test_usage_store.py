@@ -507,6 +507,29 @@ def test_provider_namespaces_and_token_cost_timing_metadata_round_trip(tmp_path:
     assert "must not be stored" not in raw_metadata
 
 
+def test_ttft_event_metadata_round_trips_with_tps_keys(tmp_path: Path) -> None:
+    path = tmp_path / "usage.db"
+    session = _session("antigravity", "ttft-id", input_tokens=150, output_tokens=30)
+    session.events[0].metadata = {
+        "ttft_seconds": 0.8,
+        "ttft_kind": "recorded",
+        "tps_duration_seconds": 2.5,
+        "tps_output_tokens": 30,
+        "tps_trustworthy": True,
+    }
+
+    write_usage_sessions("antigravity", [session], path)
+
+    (read,) = read_usage_sessions("antigravity", path)
+    assert read.events[0].metadata == {
+        "ttft_seconds": 0.8,
+        "ttft_kind": "recorded",
+        "tps_duration_seconds": 2.5,
+        "tps_output_tokens": 30,
+        "tps_trustworthy": True,
+    }
+
+
 def test_existing_legacy_antigravity_session_upserts_in_place(tmp_path: Path) -> None:
     path = tmp_path / "usage.db"
     _legacy_db(path)
@@ -1329,6 +1352,23 @@ def test_real_agy_snapshot_never_shrinks_replay_is_idempotent_and_growth_replace
     stored = _stored_agy(path)
     assert stored.usage.total_tokens == grown.usage.total_tokens
     assert len(stored.events) == 4
+
+
+def test_migrated_agy_estimate_replaces_a_copy_with_different_step_indexes(tmp_path: Path) -> None:
+    path = tmp_path / "usage.db"
+    old = _agy_snapshot(None, calls=2, mtime=100, source_hash="sha256:old-location")
+    moved = _agy_snapshot(None, calls=3, mtime=200, source_hash="sha256:new-location")
+    for session in (old, moved):
+        session.metadata["estimated"] = True
+    for index, event in enumerate(moved.events, start=5):
+        event.event_id = f"{moved.id}:step:{index}"
+
+    assert write_usage_sessions("antigravity", [old], path) == 1
+    assert write_usage_sessions("antigravity", [moved], path) == 1
+    assert write_usage_sessions("antigravity", [old], path) == 0
+    stored = _stored_agy(path)
+    assert stored.usage == moved.usage
+    assert [event.event_id for event in stored.events] == [event.event_id for event in moved.events]
 
 
 def test_agy_conversation_db_snapshot_replaces_transcript_json_but_not_the_reverse(

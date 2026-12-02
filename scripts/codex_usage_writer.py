@@ -148,10 +148,11 @@ def backfill_codex_usage(
     *,
     db_path: str | Path | None = None,
     codex_dir: str | Path | None = None,
+    refresh_history: bool = False,
 ) -> int | None:
-    """Perform a one-time complete import, then enable DB-only Codex reads."""
+    """Import Codex history, skipping an enabled store unless explicitly refreshed."""
     target_db = resolve_db_path(db_path)
-    if is_provider_capture_enabled("codex", db_path=target_db):
+    if not refresh_history and is_provider_capture_enabled("codex", db_path=target_db):
         return None
     source_dir = Path(codex_dir).expanduser() if codex_dir else Path.home() / ".codex"
     if not source_dir.is_dir():
@@ -175,6 +176,11 @@ def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="Import all existing Codex usage once and enable database-backed reads.",
     )
     mode.add_argument(
+        "--refresh-history",
+        action="store_true",
+        help="Reimport Codex history into the database, including after capture is enabled.",
+    )
+    mode.add_argument(
         "--status",
         action="store_true",
         help="Print safe provider-level database counts and Codex capture state.",
@@ -193,14 +199,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.status:
         print(json.dumps(get_usage_store_status(args.db), sort_keys=True))
         return 0
-    if args.backfill:
+    if args.backfill or args.refresh_history:
         try:
-            count = backfill_codex_usage(db_path=args.db, codex_dir=args.codex_dir)
+            count = backfill_codex_usage(
+                db_path=args.db,
+                codex_dir=args.codex_dir,
+                refresh_history=args.refresh_history,
+            )
             if count is None:
                 print(
                     "Codex capture is already enabled; existing usage snapshots were kept.",
                     file=sys.stderr,
                 )
+            elif args.refresh_history:
+                print(f"Refreshed {count} Codex usage sessions.", file=sys.stderr)
             else:
                 print(f"Backfilled {count} Codex usage sessions.", file=sys.stderr)
             return 0
