@@ -1346,7 +1346,8 @@
   function aggregateCostByTool(data) {
     const sessions = Array.isArray(data.sessions) ? data.sessions : [];
     const models = !sessions.length && Array.isArray(data.models) ? data.models : [];
-    const items = sessions.length ? sessions : models;
+    // Summary payloads pre-group rows by (tool, provider); an empty list must not fall back to models.
+    const items = Array.isArray(data.tool_costs) ? data.tool_costs : (sessions.length ? sessions : models);
     const totals = { codex: 0, claude: 0, agy: 0, other: 0 };
     const tools = { codex: 'codex', claude: 'claude-code', agy: 'antigravity', other: 'other' };
     items.forEach((item) => {
@@ -2298,6 +2299,7 @@
   window.DashboardCharts = {
     updateCharts,
     setFocus,
+    _test: { aggregateCostByTool },
   };
 
   if (window.PageActivity && typeof window.PageActivity.onChange === 'function') {

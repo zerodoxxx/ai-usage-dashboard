@@ -28,7 +28,7 @@
   function exists(value) {
     if (!value) return false;
     if (value.type === 'model') return Boolean(model(value.key) || (data.model_index || {})[value.key]);
-    return Object.values(data.model_index || {}).concat(data.models || [], data.sessions || [])
+    return Object.values(data.model_index || {}).concat(data.models || [], data.sessions || [], data.tool_costs || [])
       .some((row) => row.tool === value.tool);
   }
 
