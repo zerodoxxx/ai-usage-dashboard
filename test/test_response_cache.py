@@ -221,6 +221,27 @@ def test_all_time_reuses_aggregation_across_minutes(monkeypatch, aggregation_clo
     assert before == after
 
 
+def test_dashboard_representation_revalidates_without_window_timestamp_churn(aggregation_clock):
+    aggregation_clock.current -= timedelta(hours=1)
+    write_usage_sessions("codex", [_session_at("first", aggregation_clock.current - timedelta(days=2))])
+    query = "/api/usage?tool=codex&time_range=30d&view=summary"
+    dashboard_query = f"{query}&include_window_bounds=false"
+    with TestClient(app_module.app) as client:
+        first = client.get(dashboard_query)
+        assert first.status_code == 200
+        assert "window_end" not in first.json()["analytics"]
+
+        exact = client.get(query)
+        assert exact.json()["analytics"]["window_end"] == aggregation_clock.current.isoformat()
+        assert exact.headers["etag"] != first.headers["etag"]
+
+        aggregation_clock.current += timedelta(minutes=1)
+        unchanged = client.get(dashboard_query, headers={"If-None-Match": first.headers["etag"]})
+        assert unchanged.status_code == 304
+        assert unchanged.content == b""
+        assert client.get(query).json()["analytics"]["window_end"] == aggregation_clock.current.isoformat()
+
+
 def test_database_revision_evicts_aggregates_across_tool_views(monkeypatch, aggregation_clock):
     write_usage_sessions("codex", [_session_at("first", aggregation_clock.current)])
     aggregate = Mock(wraps=aggregator._aggregate_usage_history)
@@ -241,7 +262,7 @@ def test_database_revision_evicts_aggregates_across_tool_views(monkeypatch, aggr
 
 @pytest.mark.parametrize(("range_query", "aggregation_calls"), [
     ("time_range=all", 1),
-    ("time_range=custom&start=2026-07-12&end=2026-07-14", 2),
+    ("time_range=custom&start=2026-07-12&end=2026-07-14", 1),
 ])
 def test_cached_usage_renders_new_local_day(monkeypatch, aggregation_clock, range_query, aggregation_calls):
     write_usage_sessions("codex", [
@@ -533,7 +554,9 @@ def test_allow_stale_query_param_parsed(monkeypatch, query, expected) -> None:
     monkeypatch.setattr(app_module, "_get_usage_body", get_usage)
     with TestClient(app_module.app) as client:
         assert client.get(f"/api/usage?tool=codex{query}").status_code == 200
-        assert get_usage.call_args.kwargs == {"allow_stale": expected, "include_sessions": True}
+        assert get_usage.call_args.kwargs == {
+            "allow_stale": expected, "include_sessions": True, "include_window_bounds": True,
+        }
         assert client.get("/api/usage?allow_stale=maybe").status_code == 422
 
 

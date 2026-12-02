@@ -82,6 +82,7 @@ _SESSION_METADATA_KEYS = frozenset({
     "capture_ctime_ns",
     "capture_size",
     "token_origin",
+    "t3_capture_fingerprint",
 })
 _EVENT_METADATA_KEYS = frozenset({
     "capture_source_hash",
@@ -703,20 +704,21 @@ def read_usage_session_markers(
     try:
         connection = _connect_read_only(path)
         connection.execute("BEGIN")
+        # One covering-index range per returned session. Pack both counters
+        # into a scalar to avoid a second range scan or a materialized join.
         rows = connection.execute(
-            "SELECT s.session_id, s.updated_at, COALESCE(e.n, 0) AS event_count, "
-            "COALESCE(e.m, 0) AS max_event_id "
-            "FROM sessions AS s LEFT JOIN ("
-            "SELECT session_id, COUNT(*) AS n, MAX(id) AS m FROM token_events "
-            "WHERE provider = ? GROUP BY session_id"
-            ") AS e ON e.session_id = s.session_id "
+            "SELECT s.session_id, s.updated_at, ("
+            "  SELECT printf('%lld:%lld', COUNT(*), COALESCE(MAX(e.id), 0)) "
+            "  FROM token_events AS e WHERE e.provider = s.provider AND e.session_id = s.session_id"
+            ") AS event_marker FROM sessions AS s "
             "WHERE s.provider = ? ORDER BY s.timestamp, s.session_id",
-            (canonical, canonical),
-        ).fetchall()
+            (canonical,),
+        )
         markers: list[tuple[str, str, tuple]] = []
         for row in rows:
             stored_id = str(row["session_id"] or "")
-            marker = (row["updated_at"], row["event_count"], row["max_event_id"])
+            event_count, _, max_event_id = row["event_marker"].partition(":")
+            marker = (row["updated_at"], int(event_count), int(max_event_id))
             markers.append((stored_id, _original_id(canonical, stored_id), marker))
         return markers
     except sqlite3.Error:
@@ -843,16 +845,31 @@ def read_store_health(db_path: str | Path | None = None) -> dict[str, Any]:
     This probe never creates or migrates the database. ``readable`` describes
     SQLite access, including a valid empty database with no usage tables yet.
     """
+    return _read_store_health(db_path, include_providers=False)
+
+
+def read_dashboard_store_health(db_path: str | Path | None = None) -> dict[str, Any]:
+    """Read database health and capture chips without reading token events."""
+    return _read_store_health(db_path, include_providers=True)
+
+
+def _read_store_health(db_path: str | Path | None, *, include_providers: bool) -> dict[str, Any]:
     path = resolve_db_path(db_path)
     health: dict[str, Any] = {
         "database_exists": path.is_file(), "readable": False, "error": None, "path": str(path),
     }
+    if include_providers:
+        health["providers"] = {}
     if not health["database_exists"]:
         return health
     connection: sqlite3.Connection | None = None
     try:
         connection = _connect_read_only(path)
-        connection.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+        if include_providers:
+            connection.execute("BEGIN")
+            health["providers"] = _read_capture_chip_status(connection)
+        else:
+            connection.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
         health["readable"] = True
     except (sqlite3.Error, OSError) as exc:
         health["error"] = str(exc)
@@ -860,6 +877,35 @@ def read_store_health(db_path: str | Path | None = None) -> dict[str, Any]:
         if connection is not None:
             connection.close()
     return health
+
+
+def _read_capture_chip_status(connection: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    tables = {
+        str(row["name"])
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name IN ('sessions', 'usage_capture_state')"
+        )
+    }
+    if "sessions" not in tables:
+        return {}
+    known_providers = {"codex", "claude-code", "antigravity"}
+    columns = _table_columns(connection, "sessions")
+    provider = "provider" if "provider" in columns else "'antigravity'"
+    last_write = "MAX(updated_at)" if "updated_at" in columns else "NULL"
+    providers = {
+        str(row["provider"]): {"sessions": int(row["sessions"]), "last_write_at": row["last_write_at"]}
+        for row in connection.execute(
+            f"SELECT {provider} AS provider, COUNT(*) AS sessions, {last_write} AS last_write_at "
+            f"FROM sessions GROUP BY {provider}"
+        )
+        if row["provider"] in known_providers
+    }
+    if "usage_capture_state" in tables:
+        for row in connection.execute("SELECT provider FROM usage_capture_state"):
+            if row["provider"] in known_providers:
+                providers.setdefault(str(row["provider"]), {"sessions": 0, "last_write_at": None})
+    return dict(sorted(providers.items()))
 
 
 def get_usage_store_status(db_path: str | Path | None = None) -> dict[str, Any]:
@@ -1790,6 +1836,32 @@ def _write_usage_sessions(
                 connection.rollback()
             raise
         finally:
+            connection.close()
+
+
+def read_t3_capture_fingerprints(db_path: str | Path | None = None) -> dict[str, str]:
+    """Read T3 import checkpoints without hydrating usage sessions or events."""
+    path = resolve_db_path(db_path)
+    if not path.is_file():
+        return {}
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = _connect_read_only(path)
+        rows = connection.execute(
+            "SELECT session_id, metadata_json FROM sessions "
+            "WHERE provider = 'antigravity' AND metadata_json LIKE '%\"t3_capture_fingerprint\"%'"
+        )
+        fingerprints = {}
+        for row in rows:
+            fingerprint = _decode_metadata(row["metadata_json"]).get("t3_capture_fingerprint")
+            if isinstance(fingerprint, str):
+                fingerprints[_original_id("antigravity", str(row["session_id"]))] = fingerprint
+        return fingerprints
+    except (OSError, sqlite3.Error):
+        # Older stores have no checkpoints, so perform a normal import.
+        return {}
+    finally:
+        if connection is not None:
             connection.close()
 
 

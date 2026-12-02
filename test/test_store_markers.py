@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -80,6 +82,21 @@ def test_rewriting_one_session_changes_only_its_marker(tmp_path: Path) -> None:
 
     assert after["sess-old"] != before["sess-old"]
     assert after["sess-new"] == before["sess-new"]
+
+
+def test_deleting_a_middle_event_changes_marker_without_changing_max_id(tmp_path: Path) -> None:
+    db = tmp_path / "usage.db"
+    write_usage_sessions("codex", [_make_session("session", events=3, days_ago=1)], db)
+    before = _markers_by_original_id(db)["session"]
+
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute(
+            "DELETE FROM token_events WHERE session_id = ? AND step_index = ?",
+            ("codex:session", 1),
+        )
+
+    after = _markers_by_original_id(db)["session"]
+    assert after == (before[0], 2, before[2])
 
 
 def test_session_ids_subset_matches_full_read(tmp_path: Path) -> None:

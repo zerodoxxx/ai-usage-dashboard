@@ -15,6 +15,7 @@
 
   const THEME_KEY = 'aiud.theme';
   const DEFAULT_TIME_RANGE = '30d';
+  const DEFAULT_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 
   const RANGE_PHRASES = {
     all: 'all time',
@@ -58,7 +59,7 @@
     customEnd: '',
     customPending: false,
     customDraftTool: null,
-    autoRefreshInterval: 30000,
+    autoRefreshInterval: DEFAULT_REFRESH_INTERVAL_MS,
     refreshTimer: null,
     lastFetchAt: null,
     pendingRender: null,
@@ -303,6 +304,7 @@
             ? committedUsage.etag
             : null,
           view: USAGE_VIEW,
+          includeWindowBounds: false,
         },
       );
       if (!isCurrentUsageRequest(generation)) return;
@@ -1169,7 +1171,7 @@
     // Refresh interval dropdown
     if (elements.refreshInterval) {
       elements.refreshInterval.addEventListener('change', (e) => {
-        state.autoRefreshInterval = parseInt(e.target.value, 10) || 30000;
+        state.autoRefreshInterval = parseInt(e.target.value, 10) || DEFAULT_REFRESH_INTERVAL_MS;
         setupAutoRefresh();
       });
     }

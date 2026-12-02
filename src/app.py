@@ -55,7 +55,7 @@ class _UsageResponse(NamedTuple):
     etag: str
 
 
-_UsageQuery = tuple[str, str, str | None, str | None, bool]
+_UsageQuery = tuple[str, str, str | None, str | None, bool, bool]
 _USAGE_RESPONSE_CACHE: OrderedDict[tuple[Any, ...], _UsageResponse] = OrderedDict()
 _USAGE_RESPONSE_CACHE_LOCK = RLock()
 _USAGE_RESPONSE_CACHE_LIMIT = 16
@@ -68,7 +68,6 @@ _USAGE_REFRESH_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="usag
 _USAGE_RESPONSE_JSON = TypeAdapter(dict[str, Any])
 _USAGE_ETAG_TAG_RE = re.compile(r'(?:W/)?("[^"]*")')
 _DEFAULT_USAGE_TIME_RANGE = "30d"
-_T3_AGY_SYNC_INTERVAL_SECONDS = 30
 
 
 def _usage_etag(body: bytes) -> str:
@@ -150,18 +149,26 @@ def _build_usage_response(
     start key, which no longer matches the current key (polls may serve it; the
     next fresh request rebuilds).
     """
-    tool, time_range, start, end, include_sessions = query
+    tool, time_range, start, end, include_sessions, include_window_bounds = query
     payload = get_tool_usage(
         tool, time_range=time_range, start=start, end=end, include_sessions=include_sessions,
     )
     # Aggregation can discover models and update the active rates.
     payload["pricing"] = active_pricing_payload(refresh=False)
+    if not include_window_bounds:
+        payload["analytics"] = {
+            name: value for name, value in payload["analytics"].items()
+            if name not in {"window_start", "window_end"}
+        }
     body = _USAGE_RESPONSE_JSON.dump_json(payload)
     usage = _UsageBody(body, _usage_etag(body))
     store = payload.get("store", {})
     if key is None or provenance is None or not (store.get("database_exists") and store.get("readable")):
         return usage, None
-    final_key = usage_cache_key(*query[:4], include_sessions=include_sessions)
+    final_key = usage_cache_key(
+        *query[:4], include_sessions=include_sessions,
+        include_window_bounds=include_window_bounds, check_health=False,
+    )
     if final_key is None or final_key.view != key.view:
         return usage, None
     if not final_attempt and not _same_revision(
@@ -180,7 +187,9 @@ def _build_stable_usage_response(
         # A queued refresh may start after another write or minute rollover, and
         # a retry must start from the revision that invalidated the last build.
         if attempt or background:
-            current_key = usage_cache_key(*query[:4], include_sessions=query[4])
+            current_key = usage_cache_key(
+                *query[:4], include_sessions=query[4], include_window_bounds=query[5],
+            )
             if current_key is None:
                 return _build_usage_response(query, None)
             if current_key.view == key.view:
@@ -253,17 +262,18 @@ def _run_usage_response_job(
 
 def _get_usage_response(
     tool: str, time_range: str, start: str | None = None, end: str | None = None,
-    *, allow_stale: bool = False, include_sessions: bool = True,
+    *, allow_stale: bool = False, include_sessions: bool = True, include_window_bounds: bool = True,
 ) -> bytes:
     """Return the serialized usage response; see ``_get_usage_body``."""
     return _get_usage_body(
         tool, time_range, start, end, allow_stale=allow_stale, include_sessions=include_sessions,
+        include_window_bounds=include_window_bounds,
     ).body
 
 
 def _get_usage_body(
     tool: str, time_range: str, start: str | None = None, end: str | None = None,
-    *, allow_stale: bool = False, include_sessions: bool = True,
+    *, allow_stale: bool = False, include_sessions: bool = True, include_window_bounds: bool = True,
 ) -> _UsageBody:
     """Return the serialized usage response together with its ETag.
 
@@ -275,9 +285,11 @@ def _get_usage_body(
     The ETag always describes the returned body, including a stale one.
     """
     refresh_pricing()
-    query = (tool, time_range, start, end, include_sessions)
+    query = (tool, time_range, start, end, include_sessions, include_window_bounds)
     for waits_left in (1, 0):
-        key = usage_cache_key(*query[:4], include_sessions=include_sessions)
+        key = usage_cache_key(
+            *query[:4], include_sessions=include_sessions, include_window_bounds=include_window_bounds,
+        )
         if key is None:
             return _build_usage_response(query, None)[0]
 
@@ -327,15 +339,14 @@ async def _sync_t3_agy(capture: T3AntigravityCapture, stop: asyncio.Event) -> No
         except Exception:
             logger.exception("T3 Code Antigravity usage sync crashed; retrying")
         try:
-            await asyncio.wait_for(stop.wait(), timeout=_T3_AGY_SYNC_INTERVAL_SECONDS)
+            await asyncio.wait_for(stop.wait(), timeout=capture.next_sync_delay_seconds)
         except TimeoutError:
             continue
 
 
 def _prewarm_usage_caches() -> None:
     # The dashboard only requests the summary view; sessions are paged separately.
-    _get_usage_response("all", _DEFAULT_USAGE_TIME_RANGE, include_sessions=False)
-    _get_usage_response("all", "all", include_sessions=False)
+    _get_usage_response("all", _DEFAULT_USAGE_TIME_RANGE, include_sessions=False, include_window_bounds=False)
 
 
 async def _prewarm_usage() -> None:
@@ -460,12 +471,17 @@ def api_usage(
             "in their place. Page sessions with /api/usage/sessions."
         ),
     ),
+    include_window_bounds: bool = Query(
+        default=True,
+        description="Include the exact analytics window_start and window_end timestamps.",
+    ),
     if_none_match: Annotated[str | None, Header()] = None,
 ) -> Response:
     """Return real-time usage metrics, summaries, model breakdowns, timelines, and sessions."""
     try:
         usage = _get_usage_body(
             tool, time_range, start, end, allow_stale=allow_stale, include_sessions=view == "full",
+            include_window_bounds=include_window_bounds,
         )
         if _etag_matches(if_none_match, usage.etag):
             return Response(status_code=304, headers={"ETag": usage.etag})

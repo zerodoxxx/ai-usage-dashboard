@@ -187,20 +187,28 @@ def build_recorded_session(
     )
 
 
-def read_session_title(summaries_db: Path, session_id: str) -> str | None:
-    """Read the optional display title from agy's summary database."""
+def read_session_titles(summaries_db: Path, session_id: str | None = None) -> dict[str, str] | None:
+    """Read display titles in one connection, or return None if the read failed."""
     try:
         if not summaries_db.is_file():
-            return None
+            return {}
         # Not immutable=1: that ignores agy's locks and can read a file mid-write.
         uri = f"file:{quote(str(summaries_db.resolve()), safe='/')}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
-            row = connection.execute(
-                "SELECT title, preview FROM conversation_summaries WHERE conversation_id = ?",
-                (session_id,),
-            ).fetchone()
+            sql = "SELECT conversation_id, title, substr(preview, 1, 100) FROM conversation_summaries"
+            parameters = ()
+            if session_id is not None:
+                sql += " WHERE conversation_id = ?"
+                parameters = (session_id,)
+            return {
+                str(identifier): str(title or preview)
+                for identifier, title, preview in connection.execute(sql, parameters)
+                if title or preview
+            }
     except (OSError, sqlite3.Error):
         return None
-    title = row[0] if row else None
-    preview = row[1] if row else None
-    return title or (preview[:100] if preview else None)
+
+
+def read_session_title(summaries_db: Path, session_id: str) -> str | None:
+    """Read the optional display title from agy's summary database."""
+    return (read_session_titles(summaries_db, session_id) or {}).get(session_id)

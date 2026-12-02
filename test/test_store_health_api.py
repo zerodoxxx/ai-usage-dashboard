@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -18,9 +19,11 @@ def isolate_health_caches(monkeypatch):
     monkeypatch.setattr(app_module, "refresh_pricing", lambda: None)
     app_module._USAGE_RESPONSE_CACHE.clear()
     aggregator._SESSION_CACHE.clear()
+    aggregator._STORE_STATUS_CACHE.clear()
     yield
     app_module._USAGE_RESPONSE_CACHE.clear()
     aggregator._SESSION_CACHE.clear()
+    aggregator._STORE_STATUS_CACHE.clear()
 
 
 def _get(client, query=""):
@@ -148,12 +151,56 @@ def test_valid_empty_database_is_readable_without_being_migrated(tmp_path):
 
 def test_status_read_failure_is_not_cached(monkeypatch):
     _write()
-    original_status = store_module.get_usage_store_status
-    monkeypatch.setattr(store_module, "get_usage_store_status", lambda *_: {"read_error": True})
+    original_status = store_module.read_dashboard_store_health
+    def failed_status(path):
+        return {**store_module.read_store_health(path), "readable": False, "error": "busy", "providers": {}}
+
+    monkeypatch.setattr(store_module, "read_dashboard_store_health", failed_status)
     with TestClient(app_module.app) as client:
         payload = _get(client)
         assert payload["store"]["readable"] is False
         assert payload["store"]["error"]
         assert not app_module._USAGE_RESPONSE_CACHE
-        monkeypatch.setattr(store_module, "get_usage_store_status", original_status)
+        monkeypatch.setattr(store_module, "read_dashboard_store_health", original_status)
         assert _get(client)["store"]["readable"] is True
+
+
+def test_status_is_shared_across_views_until_store_revision_changes(monkeypatch):
+    _write()
+    real = store_module.read_dashboard_store_health
+    calls = []
+
+    def status(path):
+        calls.append(path)
+        return real(path)
+
+    monkeypatch.setattr(store_module, "read_dashboard_store_health", status)
+    with TestClient(app_module.app) as client:
+        assert _get(client)["store"]["providers"]["codex"]["sessions"] == 1
+        assert _get(client, "?tool=codex&time_range=all")["store"]["providers"]["codex"]["sessions"] == 1
+        assert len(calls) == 1
+
+        _write("claude-code", "new-provider")
+        assert _get(client)["store"]["providers"]["claude-code"]["sessions"] == 1
+        assert len(calls) == 2
+
+
+def test_symlinked_database_invalidates_on_wal_only_write(monkeypatch, tmp_path):
+    path = tmp_path / "usage.db"
+    _write()
+    link = tmp_path / "linked.db"
+    link.symlink_to(path)
+    monkeypatch.setenv("AI_USAGE_DB_PATH", str(link))
+    with closing(sqlite3.connect(path)) as connection, TestClient(app_module.app) as client:
+        connection.execute("PRAGMA journal_mode=WAL")
+        before = _get(client)
+        signature = path.stat().st_mtime_ns
+
+        _write(session_id="second")
+        assert path.stat().st_mtime_ns == signature
+        assert not (tmp_path / "linked.db-wal").exists()
+
+        after = _get(client)
+    assert before["store"]["path"] == after["store"]["path"] == str(link)
+    assert after["store"]["providers"]["codex"]["sessions"] == 2
+    assert after["summary"]["total_tokens"] > before["summary"]["total_tokens"]

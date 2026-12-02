@@ -101,9 +101,10 @@
    * @param {string} timeRange
    * @param {boolean} [isUserInitiated=false]
    * @param {{start?: string, end?: string}} [customRange]
-   * @param {{allowStale?: boolean, etag?: string|null, view?: string}} [options]
+   * @param {{allowStale?: boolean, etag?: string|null, view?: string, includeWindowBounds?: boolean}} [options]
    *   allowStale lets the server answer with its last validated snapshot while it
    *   rebuilds; etag is sent as If-None-Match so an unchanged snapshot is a 304.
+   *   Set includeWindowBounds to false for views that do not display window timestamps.
    * @returns {Promise<{status: 'ok'|'not-modified'|'skipped'|'aborted', data?: object, etag?: string|null}>}
    */
   async function requestUsage(
@@ -111,7 +112,7 @@
     timeRange,
     isUserInitiated = false,
     customRange = {},
-    { allowStale = false, etag = null, view = 'full' } = {},
+    { allowStale = false, etag = null, view = 'full', includeWindowBounds = true } = {},
   ) {
     if (isUserInitiated) {
       if (currentAbortController) {
@@ -133,6 +134,7 @@
         time_range: timeRange,
       });
       if (view && view !== 'full') query.set('view', view);
+      if (!includeWindowBounds) query.set('include_window_bounds', 'false');
       if (allowStale) query.set('allow_stale', 'true');
       if (timeRange === 'custom') {
         if (customRange && customRange.start) query.set('start', customRange.start);

@@ -1,140 +1,88 @@
 #!/usr/bin/env bash
-# launch.sh — One-shot setup & launch for AI Tools Usage & Cost Visualizer
-# Usage: bash launch.sh [--port 8765] [--no-browser]
+# Start the dashboard in the foreground, preparing its Conda environment if needed.
+# Usage: bash launch.sh [--port 8765] [--no-browser] [--setup]
 set -euo pipefail
 
-# ─── Config ──────────────────────────────────────────────────────────────────
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONDA_BASE="/opt/homebrew/Caskroom/miniconda/base"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+CONDA_BASE="${AI_USAGE_CONDA_BASE:-/opt/homebrew/Caskroom/miniconda/base}"
 ENV_NAME="ai-usage-dashboard"
-PYTHON="$CONDA_BASE/envs/$ENV_NAME/bin/python"
-PIP="$CONDA_BASE/envs/$ENV_NAME/bin/pip"
+CONDA_ENV="$CONDA_BASE/envs/$ENV_NAME"
+PYTHON="$CONDA_ENV/bin/python"
 CONDA_EXE="$CONDA_BASE/bin/conda"
+REQUIREMENTS="$SCRIPT_DIR/requirements.txt"
+INSTALLED_REQUIREMENTS="$CONDA_ENV/.ai-usage-dashboard-requirements"
 PORT=8765
 OPEN_BROWSER=true
+FORCE_SETUP=false
 
-# ─── Argument parsing ─────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --port)    PORT="$2"; shift 2 ;;
+    --port)
+      [[ $# -ge 2 ]] || { echo "Missing value for --port" >&2; exit 2; }
+      PORT="$2"
+      shift 2
+      ;;
     --no-browser) OPEN_BROWSER=false; shift ;;
-    *) echo "Unknown option: $1" >&2; exit 1 ;;
+    --setup) FORCE_SETUP=true; shift ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
 
-# ─── Colours ──────────────────────────────────────────────────────────────────
-CYAN='\033[96m'; GREEN='\033[92m'; YELLOW='\033[93m'; RED='\033[91m'; RESET='\033[0m'; BOLD='\033[1m'
-info()    { echo -e "${CYAN}[•]${RESET} $*"; }
-success() { echo -e "${GREEN}[✓]${RESET} $*"; }
-warn()    { echo -e "${YELLOW}[!]${RESET} $*"; }
-error()   { echo -e "${RED}[✗]${RESET} $*" >&2; exit 1; }
+if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || ((10#$PORT < 1 || 10#$PORT > 65535)); then
+  echo "Port must be an integer from 1 to 65535." >&2
+  exit 2
+fi
+PORT=$((10#$PORT))
 
-is_current_dashboard_process() {
-  local listener_pid="$1"
-  local process_cwd process_command
-  local -a process_args
+cd "$SCRIPT_DIR"
+if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t >/dev/null 2>&1; then
+  echo "Port $PORT is already in use. Visit http://127.0.0.1:$PORT or choose a different port." >&2
+  exit 1
+fi
 
-  process_cwd="$(lsof -a -p "$listener_pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)"
-  [[ "$process_cwd" == "$SCRIPT_DIR" ]] || return 1
-
-  process_command="$(ps -p "$listener_pid" -o command= 2>/dev/null || true)"
-  read -r -a process_args <<< "$process_command"
-  [[ "${process_args[0]:-}" == "$PYTHON" && \
-    "${process_args[1]:-}" == "run.py" && \
-    "${process_args[2]:-}" == "--port" && \
-    "${process_args[3]:-}" == "$PORT" ]]
+needs_dependency_sync() {
+  [[ -f "$REQUIREMENTS" ]] && { $FORCE_SETUP || ! cmp -s "$REQUIREMENTS" "$INSTALLED_REQUIREMENTS"; }
 }
 
-echo ""
-echo -e "${CYAN}${BOLD}╔═══════════════════════════════════════════════╗"
-echo -e "║   AI Tools Usage & Cost Visualizer           ║"
-echo -e "║   Launch Script                               ║"
-echo -e "╚═══════════════════════════════════════════════╝${RESET}"
-echo ""
-
-# ─── Step 1: Change to project directory ─────────────────────────────────────
-info "Working directory: $SCRIPT_DIR"
-cd "$SCRIPT_DIR"
-
-# ─── Step 2: Verify conda is available ───────────────────────────────────────
-if [[ ! -f "$CONDA_EXE" ]]; then
-  error "Conda not found at $CONDA_EXE. Is miniconda installed at $CONDA_BASE?"
-fi
-success "Conda found: $CONDA_EXE"
-
-# ─── Step 3: Create conda env if missing ─────────────────────────────────────
-if "$CONDA_EXE" env list | grep -q "^$ENV_NAME "; then
-  success "Conda env '$ENV_NAME' already exists"
-else
-  info "Creating conda environment '$ENV_NAME' with Python 3.12..."
-  "$CONDA_EXE" create -n "$ENV_NAME" python=3.12 -y -q
-  success "Conda env '$ENV_NAME' created"
-fi
-
-# ─── Step 4: Install / sync dependencies ─────────────────────────────────────
-if [[ -f "requirements.txt" ]]; then
-  info "Installing/syncing dependencies from requirements.txt..."
-  "$PIP" install -q -r requirements.txt
-  success "Dependencies installed"
-else
-  warn "requirements.txt not found — skipping pip install"
-fi
-
-# ─── Step 5: Quick sanity check on the parsers ───────────────────────────────
-info "Checking parser modules and provider registry..."
-if "$PYTHON" -c "from src.parsers.aggregator import DEFAULT_SOURCE_REGISTRY; required = {'codex', 'antigravity', 'claude-code'}; available = set(DEFAULT_SOURCE_REGISTRY.keys()); missing = required - available; assert not missing, f'Missing parser sources: {sorted(missing)}'" 2>/dev/null; then
-  success "Parser modules loaded and provider registry is ready"
-else
-  warn "Parser module check failed — continuing anyway"
-fi
-
-# ─── Step 6: Check if port is already in use ─────────────────────────────────
-LISTENER_PIDS="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | sort -u || true)"
-if [[ -n "$LISTENER_PIDS" ]]; then
-  PROJECT_LISTENER=true
-  for LISTENER_PID in $LISTENER_PIDS; do
-    if ! is_current_dashboard_process "$LISTENER_PID"; then
-      PROJECT_LISTENER=false
-      break
-    fi
-  done
-
-  if [[ "$PROJECT_LISTENER" == true ]]; then
-    info "Stopping the existing dashboard so this launch uses the current source files..."
-    for LISTENER_PID in $LISTENER_PIDS; do
-      kill -TERM "$LISTENER_PID" 2>/dev/null || true
-    done
-    for WAIT_ATTEMPT in $(seq 1 50); do
-      if ! lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t &>/dev/null; then
-        break
-      fi
-      sleep 0.1
-    done
-    if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t &>/dev/null; then
-      error "The existing dashboard did not stop listening on port $PORT."
-    fi
-    success "Existing dashboard stopped"
-  else
-    warn "Port $PORT is already in use by another process."
-    warn "Visit http://127.0.0.1:$PORT or choose a different port with --port."
-    if $OPEN_BROWSER; then
-      info "Opening the existing service..."
-      open "http://127.0.0.1:$PORT" 2>/dev/null || true
-    fi
-    exit 0
+prepare_environment() (
+  if [[ ! -x "$PYTHON" && ! -x "$CONDA_EXE" ]]; then
+    echo "Conda not found at $CONDA_EXE." >&2
+    exit 1
   fi
+  setup_lock="$CONDA_BASE/.ai-usage-dashboard-setup.lock"
+  if ! shlock -f "$setup_lock" -p "$$"; then
+    echo "Could not acquire the dashboard Conda environment setup lock: $setup_lock" >&2
+    exit 1
+  fi
+  requirements_snapshot=""
+  trap 'rm -f "$setup_lock" ${requirements_snapshot:+"$requirements_snapshot"}' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  if [[ ! -x "$PYTHON" ]]; then
+    echo "Creating Conda environment '$ENV_NAME'..."
+    "$CONDA_EXE" create --prefix "$CONDA_ENV" python=3.12 pip -y -q
+    FORCE_SETUP=true
+  fi
+  if needs_dependency_sync; then
+    # A requirements edit during installation leaves the marker due for another sync.
+    requirements_snapshot="$(mktemp "$CONDA_ENV/.dashboard-requirements.XXXXXX")"
+    cp "$REQUIREMENTS" "$requirements_snapshot"
+    rm -f "$INSTALLED_REQUIREMENTS"
+    echo "Syncing dashboard dependencies..."
+    "$PYTHON" -m pip install -q -r "$REQUIREMENTS"
+    if cmp -s "$REQUIREMENTS" "$requirements_snapshot"; then
+      mv -f "$requirements_snapshot" "$INSTALLED_REQUIREMENTS"
+    fi
+  fi
+)
+
+if [[ ! -x "$PYTHON" ]] || needs_dependency_sync; then
+  prepare_environment
 fi
 
-# ─── Step 7: Open browser after a short delay ────────────────────────────────
+server_args=(--port "$PORT" --no-reload)
 if $OPEN_BROWSER; then
-  (sleep 1.5 && open "http://127.0.0.1:$PORT" 2>/dev/null || true) &
-  success "Browser will open at http://127.0.0.1:$PORT"
+  server_args+=(--open)
 fi
-
-# ─── Step 8: Launch the dashboard ────────────────────────────────────────────
-echo ""
-echo -e "${GREEN}${BOLD}Starting dashboard on http://127.0.0.1:$PORT${RESET}"
-echo -e "${CYAN}Press Ctrl+C to stop.${RESET}"
-echo ""
-
-exec "$PYTHON" run.py --port "$PORT" --no-reload
+exec "$PYTHON" run.py "${server_args[@]}"
