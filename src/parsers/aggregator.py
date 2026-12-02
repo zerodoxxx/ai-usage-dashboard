@@ -10,7 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from statistics import median
 from threading import RLock
-from typing import Any, Mapping, Iterator
+from typing import Any, Mapping, Iterator, NamedTuple
 
 from ..pricing import (
     MODEL_PRICING,
@@ -21,7 +21,9 @@ from ..pricing import (
 from ..timezones import local_timezone, timezone_name
 from .contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession, cache_hit_rate
 from .source_registry import SOURCE_REGISTRY, SourceRegistry, normalize_source_key
-from .store_source import StoreUsageSource, antigravity_store_source, claude_store_source, codex_store_source
+from .store_source import (
+    StoreUsageSource, antigravity_store_source, claude_store_source, codex_store_source, session_sort_key,
+)
 
 _CANONICAL_MODELS: dict[str, str] = {k.lower(): k for k in MODEL_PRICING}
 _TIME_RANGES = {"all", "month", "30d", "7d", "24h", "custom"}
@@ -29,6 +31,17 @@ _WEEKDAY_LABELS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _SESSION_CACHE: OrderedDict[tuple[Any, ...], list[dict[str, Any]]] = OrderedDict()
 _SESSION_CACHE_LOCK = RLock()
 _SESSION_CACHE_LIMIT = 4
+
+
+class _SessionEntry(NamedTuple):
+    marker: tuple
+    ctx: tuple[Any, ...]
+    serialized: dict[str, Any]
+    used_models: frozenset[tuple[str | None, str]]
+    sort_key: str
+
+
+_SESSION_ENTRY_CACHE: dict[tuple[str, str, str], _SessionEntry] = {}
 _LOGGER = logging.getLogger(__name__)
 DEFAULT_SOURCE_REGISTRY = SOURCE_REGISTRY
 # The dashboard reads only the shared SQLite usage store; it never parses
@@ -2605,7 +2618,28 @@ def usage_cache_key(
             normalized_range, start, end, timezone_name(tz), minute)
 
 
-def _read_priced_sessions(sources, roots) -> list[dict[str, Any]]:
+def _session_entry_context() -> tuple[Any, ...]:
+    # Object identity guards against a replaced catalog, not only a version bump.
+    return (id(PRICING_CATALOG), PRICING_CATALOG.version, timezone_name(local_timezone()))
+
+
+def _session_used_models(session: UsageSession) -> set[tuple[str | None, str]]:
+    used_models: set[tuple[str | None, str]] = set()
+    tool_or_provider = str(session.provider or session.tool or "") or None
+    if session.model:
+        used_models.add((_model_provider(str(session.model), tool_or_provider), str(session.model)))
+    for event in session.events:
+        model = event.model or session.model
+        if model:
+            used_models.add((_model_provider(str(model), tool_or_provider), str(model)))
+    return used_models
+
+
+def _read_priced_sessions(sources, roots, *, incremental: bool = False) -> list[dict[str, Any]]:
+    if incremental:
+        sessions = _read_priced_sessions_incremental(sources)
+        if sessions is not None:
+            return sessions
     extracted_sessions: list[UsageSession] = []
     # SQLite reads are faster sequentially on the real store (564ms vs 684ms
     # threaded); avoid thread contention and preserve source ordering.
@@ -2622,15 +2656,114 @@ def _read_priced_sessions(sources, roots) -> list[dict[str, Any]]:
     merged_sessions = _merge_usage_sessions(extracted_sessions)
     used_models: set[tuple[str | None, str]] = set()
     for session in [*extracted_sessions, *merged_sessions]:
-        tool_or_provider = str(session.provider or session.tool or "") or None
-        if session.model:
-            used_models.add((_model_provider(str(session.model), tool_or_provider), str(session.model)))
-        for event in session.events:
-            model = event.model or session.model
-            if model:
-                used_models.add((_model_provider(str(model), tool_or_provider), str(model)))
+        used_models.update(_session_used_models(session))
     apply_used_model_rates(used_models)
     return [_serialize_extracted_session(session) for session in merged_sessions]
+
+
+def _fetch_stale_sessions(
+    source: StoreUsageSource, targets: list[tuple[tuple[str, str, str], str]],
+) -> dict[tuple[str, str, str], UsageSession] | None:
+    if not targets:
+        return {}
+    stored_ids = [stored_id for _, stored_id in targets]
+    fetched = {session.id: session for session in source.extract_sessions_by_ids(stored_ids)}
+    result: dict[tuple[str, str, str], UsageSession] = {}
+    for key, _stored_id in targets:
+        session = fetched.get(key[2])
+        if session is None:
+            return None
+        result[key] = session
+    return result
+
+
+def _read_priced_sessions_incremental(sources) -> list[dict[str, Any]] | None:
+    """Serialize only sessions whose store marker or pricing context changed.
+
+    Returns None when the result cannot be keyed safely; the caller then runs
+    the full read.
+    """
+    from src.usage_store import resolve_db_path
+
+    if any(type(source) is not StoreUsageSource for source in sources):
+        return None
+    ctx = _session_entry_context()
+    plans: list[tuple[StoreUsageSource, str, list[tuple[str, str, str]]]] = []
+    merge_keys: set[tuple[str, str]] = set()
+    stored_ids: dict[tuple[str, str, str], str] = {}
+    markers: dict[tuple[str, str, str], tuple] = {}
+    reused: dict[tuple[str, str, str], _SessionEntry] = {}
+    fresh: dict[tuple[str, str, str], UsageSession] = {}
+    for source in sources:
+        source_markers = source.extract_session_markers()
+        if source_markers is None:
+            return None
+        db_path = str(resolve_db_path(source.usage_db_path).resolve())
+        keys: list[tuple[str, str, str]] = []
+        stale: list[tuple[tuple[str, str, str], str]] = []
+        for stored_id, original_id, marker in source_markers:
+            # Colliding merge keys would make per-session entries disagree with the merged output.
+            merge_key = (normalize_source_key(source.session_tool), original_id)
+            if merge_key in merge_keys:
+                return None
+            merge_keys.add(merge_key)
+            key = (db_path, source.key, original_id)
+            keys.append(key)
+            stored_ids[key] = stored_id
+            markers[key] = marker
+            entry = _SESSION_ENTRY_CACHE.get(key)
+            if entry is not None and entry.marker == marker and entry.ctx == ctx:
+                reused[key] = entry
+            else:
+                stale.append((key, stored_id))
+        fetched = _fetch_stale_sessions(source, stale)
+        if fetched is None:
+            return None
+        fresh.update(fetched)
+        plans.append((source, db_path, keys))
+
+    sort_keys = {key: session_sort_key(session) for key, session in fresh.items()}
+    # Identity for unique merge keys, so this only materializes reported-call events.
+    _merge_usage_sessions(list(fresh.values()))
+    used_models: set[tuple[str | None, str]] = set()
+    for entry in reused.values():
+        used_models.update(entry.used_models)
+    for session in fresh.values():
+        used_models.update(_session_used_models(session))
+    apply_used_model_rates(used_models)
+
+    ctx_applied = _session_entry_context()
+    if ctx_applied != ctx:
+        # Applying rates bumped the catalog, so cached serializations are stale.
+        for source, _db_path, keys in plans:
+            targets = [(key, stored_ids[key]) for key in keys if key in reused]
+            refetched = _fetch_stale_sessions(source, targets)
+            if refetched is None:
+                return None
+            for key, session in refetched.items():
+                del reused[key]
+                fresh[key] = session
+                sort_keys[key] = session_sort_key(session)
+            _merge_usage_sessions(list(refetched.values()))
+
+    entries = dict(reused)
+    for key, session in fresh.items():
+        entries[key] = _SessionEntry(
+            markers[key], ctx_applied, _serialize_extracted_session(session),
+            frozenset(_session_used_models(session)), sort_keys[key],
+        )
+    if _session_entry_context() == ctx_applied:
+        for source, db_path, _keys in plans:
+            prefix = (db_path, source.key)
+            for stale_key in [item for item in _SESSION_ENTRY_CACHE if item[:2] == prefix]:
+                del _SESSION_ENTRY_CACHE[stale_key]
+        _SESSION_ENTRY_CACHE.update(entries)
+
+    result: list[dict[str, Any]] = []
+    for _source, _db_path, keys in plans:
+        for key in sorted(keys, key=lambda item: entries[item].sort_key, reverse=True):
+            result.append(entries[key].serialized)
+    return result
 
 
 def get_tool_usage(
@@ -2685,7 +2818,7 @@ def get_tool_usage(
             key = (signature, PRICING_CATALOG, PRICING_CATALOG.version, timezone_name(local_timezone()))
             sessions = _SESSION_CACHE.get(key)
             if sessions is None:
-                sessions = _read_priced_sessions(sources, roots)
+                sessions = _read_priced_sessions(sources, roots, incremental=True)
                 # Discovery can update pricing. Cache under the resulting
                 # revision, but never cache a read spanning a database write.
                 if _store_signature(sources) == signature:
