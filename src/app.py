@@ -156,6 +156,7 @@ async def _sync_t3_agy(capture: T3AntigravityCapture, stop: asyncio.Event) -> No
 
 
 def _prewarm_usage_caches() -> None:
+    _get_usage_response("all", "30d")
     _get_usage_response("all", "all")
 
 

@@ -11,6 +11,7 @@
   'use strict';
 
   const THEME_KEY = 'aiud.theme';
+  const DEFAULT_TIME_RANGE = '30d';
 
   const RANGE_PHRASES = {
     all: 'all time',
@@ -38,9 +39,9 @@
   // Global Dashboard State
   const state = {
     currentTool: 'all',
-    currentTimeRange: 'all',
+    currentTimeRange: DEFAULT_TIME_RANGE,
     // The range the on-screen data reflects; a dismissed custom draft reverts to it.
-    appliedTimeRange: 'all',
+    appliedTimeRange: DEFAULT_TIME_RANGE,
     customStart: '',
     customEnd: '',
     customPending: false,

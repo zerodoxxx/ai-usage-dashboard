@@ -114,6 +114,19 @@ def test_dashboard_lifespan_retries_t3_antigravity_sync(tmp_path, monkeypatch) -
     assert session["estimated"] is False
 
 
+def test_prewarm_usage_caches_prioritizes_the_dashboard_default(monkeypatch) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def get_usage_response(tool: str, time_range: str) -> bytes:
+        calls.append((tool, time_range))
+        return b"{}"
+
+    monkeypatch.setattr(app_module, "_get_usage_response", get_usage_response)
+    app_module._prewarm_usage_caches()
+
+    assert calls == [("all", "30d"), ("all", "all")]
+
+
 def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
     calls: list[tuple] = []
     monkeypatch.setattr(app_module, "refresh_pricing", lambda: calls.append(("refresh_pricing",)))
@@ -149,12 +162,22 @@ def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
 
     asyncio.run(run_lifespan())
     with TestClient(app_module.app) as client:
+        dashboard_response = client.get("/api/usage?tool=all&time_range=30d")
         response = client.get("/api/usage")
+    assert dashboard_response.status_code == 200
+    dashboard_usage = dashboard_response.json()
+    assert dashboard_usage["time_range"] == "30d"
+    assert dashboard_usage["sessions"][0]["id"] == "prewarm"
     assert response.status_code == 200
-    assert response.json()["sessions"][0]["id"] == "prewarm"
+    usage = response.json()
+    assert usage["time_range"] == "all"
+    assert usage["sessions"][0]["id"] == "prewarm"
     assert calls == [
         ("refresh_pricing",),
+        ("get_tool_usage", "all", {"time_range": "30d", "start": None, "end": None}),
+        ("refresh_pricing",),
         ("get_tool_usage", "all", {"time_range": "all", "start": None, "end": None}),
+        ("refresh_pricing",),
         ("refresh_pricing",),
     ]
 
