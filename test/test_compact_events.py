@@ -66,6 +66,21 @@ def _serialize(monkeypatch, *, compact: bool, reported: bool = False) -> dict:
     return aggregator._serialize_extracted_session(_session(reported=reported))
 
 
+def _assert_same_events(compact: dict, plain: dict) -> None:
+    """Every field the aggregation helpers read, event by event and in order."""
+    for compact_event, plain_event in zip(compact["usage_events"], plain["usage_events"], strict=True):
+        uncached, cached, writes, output, *_ = aggregator._event_metrics(plain_event)
+        assert aggregator._event_metrics(compact_event) == aggregator._event_metrics(plain_event)
+        assert aggregator._event_call_count(compact_event) == aggregator._event_call_count(plain_event)
+        assert aggregator._event_timing(compact, compact_event) == aggregator._event_timing(plain, plain_event)
+        assert aggregator._event_ttft(compact, compact_event) == aggregator._event_ttft(plain, plain_event)
+        assert compact_event.get("timestamp") == plain_event.get("timestamp")
+        assert compact_event.get("model") == plain_event.get("model")
+        assert aggregator._event_cost(compact, compact_event, uncached, cached, output, writes) == (
+            aggregator._event_cost(plain, plain_event, uncached, cached, output, writes)
+        )
+
+
 @pytest.mark.parametrize("reported", [False, True])
 def test_compact_session_matches_plain_rows_in_every_aggregation(monkeypatch, reported) -> None:
     with monkeypatch.context() as patch:
@@ -82,17 +97,9 @@ def test_compact_session_matches_plain_rows_in_every_aggregation(monkeypatch, re
         sliced_compact = aggregator._slice_session(compact, start, end, include_end)
         sliced_plain = aggregator._slice_session(plain, start, end, include_end)
         assert aggregator._strip_usage_events(sliced_compact or {}) == aggregator._strip_usage_events(sliced_plain or {})
-    for compact_event, plain_event in zip(compact["usage_events"], plain["usage_events"], strict=True):
-        uncached, cached, writes, output, *_ = aggregator._event_metrics(plain_event)
-        assert aggregator._event_metrics(compact_event) == aggregator._event_metrics(plain_event)
-        assert aggregator._event_call_count(compact_event) == aggregator._event_call_count(plain_event)
-        assert aggregator._event_timing(compact, compact_event) == aggregator._event_timing(plain, plain_event)
-        assert aggregator._event_ttft(compact, compact_event) == aggregator._event_ttft(plain, plain_event)
-        assert compact_event.get("timestamp") == plain_event.get("timestamp")
-        assert compact_event.get("model") == plain_event.get("model")
-        assert aggregator._event_cost(compact, compact_event, uncached, cached, output, writes) == (
-            aggregator._event_cost(plain, plain_event, uncached, cached, output, writes)
-        )
+        if sliced_plain is not None:
+            _assert_same_events(sliced_compact, sliced_plain)
+    _assert_same_events(compact, plain)
 
 
 def test_compact_event_prices_survive_a_pricing_refresh(monkeypatch) -> None:

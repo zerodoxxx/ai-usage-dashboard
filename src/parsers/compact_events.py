@@ -16,7 +16,6 @@ from __future__ import annotations
 import sys
 from array import array
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from itertools import islice
 from typing import Any, overload
 
 _TTFT_KINDS = ("recorded", "derived", "turn")
@@ -46,7 +45,7 @@ class CompactUsageEvents(Sequence):
 
     __slots__ = (
         "_count", "_ints", "_floats", "_timestamps", "_models", "_reported",
-        "_pricing_catalog", "_pricing_version", "_fallback_time",
+        "_pricing_catalog", "_pricing_version", "_fallback_time", "_selection", "_placed",
     )
 
     def __init__(
@@ -60,6 +59,8 @@ class CompactUsageEvents(Sequence):
         pricing_catalog: Any,
         pricing_version: Any,
         fallback_time: str | None,
+        selection: array | None = None,
+        placed: dict[int, str] | None = None,
     ) -> None:
         self._count = count
         self._ints = ints
@@ -70,6 +71,8 @@ class CompactUsageEvents(Sequence):
         self._pricing_catalog = pricing_catalog
         self._pricing_version = pricing_version
         self._fallback_time = fallback_time
+        self._selection = selection
+        self._placed = placed
 
     @classmethod
     def pack(
@@ -140,59 +143,91 @@ class CompactUsageEvents(Sequence):
     def __len__(self) -> int:
         return self._count
 
+    def select(self, positions: Iterable[int], placed: Mapping[int, str] | None = None) -> "CompactUsageEvents":
+        """Return a view of the events at ``positions``, in that order.
+
+        The view shares this instance's columns, so a time-range slice costs a few
+        bytes per event instead of a dict. ``placed`` maps a position to the
+        timestamp that event reports in the view; its memoized price keeps the
+        original timestamp context, as a copied dict would.
+        """
+        chosen = array("I", positions)
+        overrides = dict(self._placed or {})
+        if self._selection is not None:
+            chosen = array("I", (self._selection[position] for position in chosen))
+            overrides.update({self._selection[position]: value for position, value in (placed or {}).items()})
+        else:
+            overrides.update(placed or {})
+        return CompactUsageEvents(
+            len(chosen), self._ints, self._floats, self._timestamps, self._models, self._reported,
+            self._pricing_catalog, self._pricing_version, self._fallback_time, chosen, overrides or None,
+        )
+
     def __iter__(self) -> Iterator[dict[str, Any]]:
+        if self._selection is not None:
+            for index in self._selection:
+                yield self._event_at(index)
+            return
         int_rows = zip(*[iter(self._ints)] * _INT_STRIDE)
         float_rows = zip(*[iter(self._floats)] * _FLOAT_STRIDE)
-        reported = self._reported
-        catalog = self._pricing_catalog
-        version = self._pricing_version
-        fallback = self._fallback_time
         for index, (ints, floats, timestamp, model) in enumerate(
             zip(int_rows, float_rows, self._timestamps, self._models)
         ):
-            (input_tokens, cached, uncached, output, reasoning, total,
-             cache_write, write_5m, write_1h, call_count, tps_output, flags) = ints
-            duration, ttft_seconds, cost_cached, cost_uncached, savings = floats
-            event: dict[str, Any] = {
-                "input_tokens": input_tokens,
-                "cached_input_tokens": cached,
-                "uncached_input_tokens": uncached,
-                "output_tokens": output,
-                "reasoning_output_tokens": reasoning,
-                "total_tokens": total,
-                "cache_write_tokens": cache_write,
-                "cache_write_5m_tokens": write_5m,
-                "cache_write_1h_tokens": write_1h,
-            }
-            if timestamp is not None:
-                event["timestamp"] = timestamp
-            if model is not None:
-                event["model"] = model
-            if call_count != 1 or flags & (_TIMED | _TTFT):
-                metadata: dict[str, Any] = {"call_count": call_count}
-                if flags & _TIMED:
-                    metadata["tps_trustworthy"] = True
-                    metadata["tps_duration_seconds"] = duration
-                    metadata["tps_output_tokens"] = tps_output
-                if flags & _TTFT:
-                    metadata["ttft_seconds"] = ttft_seconds
-                    metadata["ttft_kind"] = _TTFT_KINDS[(flags >> _KIND_SHIFT) & 3]
-                event["metadata"] = metadata
-            if flags & _MEMO:
-                event["_priced_cost"] = (
-                    catalog, version,
-                    ((timestamp or fallback),) if flags & _TIME_DEPENDENT else None,
-                    {
-                        "cost_cached_usd": cost_cached,
-                        "cost_uncached_usd": cost_uncached,
-                        "savings_usd": savings,
-                        "reported": bool(flags & _MEMO_REPORTED),
-                    },
-                )
-            if reported and index in reported:
-                (event["reported_cost_usd"], event["cost_uncached_usd"],
-                 event["savings_usd"]) = reported[index]
-            yield event
+            yield self._event(index, ints, floats, timestamp, model)
+
+    def _event_at(self, index: int) -> dict[str, Any]:
+        ints = self._ints[index * _INT_STRIDE:(index + 1) * _INT_STRIDE]
+        floats = self._floats[index * _FLOAT_STRIDE:(index + 1) * _FLOAT_STRIDE]
+        return self._event(index, ints, floats, self._timestamps[index], self._models[index])
+
+    def _event(
+        self, index: int, ints: Iterable[int], floats: Iterable[float], timestamp: str | None, model: str | None,
+    ) -> dict[str, Any]:
+        (input_tokens, cached, uncached, output, reasoning, total,
+         cache_write, write_5m, write_1h, call_count, tps_output, flags) = ints
+        duration, ttft_seconds, cost_cached, cost_uncached, savings = floats
+        event: dict[str, Any] = {
+            "input_tokens": input_tokens,
+            "cached_input_tokens": cached,
+            "uncached_input_tokens": uncached,
+            "output_tokens": output,
+            "reasoning_output_tokens": reasoning,
+            "total_tokens": total,
+            "cache_write_tokens": cache_write,
+            "cache_write_5m_tokens": write_5m,
+            "cache_write_1h_tokens": write_1h,
+        }
+        if call_count != 1 or flags & (_TIMED | _TTFT):
+            metadata: dict[str, Any] = {"call_count": call_count}
+            if flags & _TIMED:
+                metadata["tps_trustworthy"] = True
+                metadata["tps_duration_seconds"] = duration
+                metadata["tps_output_tokens"] = tps_output
+            if flags & _TTFT:
+                metadata["ttft_seconds"] = ttft_seconds
+                metadata["ttft_kind"] = _TTFT_KINDS[(flags >> _KIND_SHIFT) & 3]
+            event["metadata"] = metadata
+        if flags & _MEMO:
+            event["_priced_cost"] = (
+                self._pricing_catalog, self._pricing_version,
+                ((timestamp or self._fallback_time),) if flags & _TIME_DEPENDENT else None,
+                {
+                    "cost_cached_usd": cost_cached,
+                    "cost_uncached_usd": cost_uncached,
+                    "savings_usd": savings,
+                    "reported": bool(flags & _MEMO_REPORTED),
+                },
+            )
+        if self._reported and index in self._reported:
+            (event["reported_cost_usd"], event["cost_uncached_usd"],
+             event["savings_usd"]) = self._reported[index]
+        if self._placed and index in self._placed:
+            timestamp = self._placed[index]
+        if timestamp is not None:
+            event["timestamp"] = timestamp
+        if model is not None:
+            event["model"] = model
+        return event
 
     @overload
     def __getitem__(self, index: int) -> dict[str, Any]: ...
@@ -206,7 +241,7 @@ class CompactUsageEvents(Sequence):
         position = index + self._count if index < 0 else index
         if not 0 <= position < self._count:
             raise IndexError("event index out of range")
-        return next(islice(self, position, None))
+        return self._event_at(self._selection[position] if self._selection is not None else position)
 
     def __repr__(self) -> str:
         return f"CompactUsageEvents({self._count} events)"

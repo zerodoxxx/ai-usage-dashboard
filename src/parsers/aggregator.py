@@ -644,18 +644,21 @@ def _slice_session(
         return sliced
 
     selected_events: list[tuple[dict[str, Any], datetime]] = []
-    unplaced_events: list[dict[str, Any]] = []
+    selected_positions: list[int] = []
+    placed_timestamps: dict[int, str] = {}
+    unplaced_events: list[tuple[int, dict[str, Any]]] = []
     timestamped_event_count = 0
-    for event in raw_events:
+    for position, event in enumerate(raw_events):
         if not isinstance(event, dict):
             continue
         event_timestamp = _event_timestamp(event, local_tz)
         if event_timestamp is None:
-            unplaced_events.append(event)
+            unplaced_events.append((position, event))
             continue
         timestamped_event_count += 1
         if _timestamp_in_bounds(event_timestamp, start, end, include_end):
             selected_events.append((event, event_timestamp))
+            selected_positions.append(position)
 
     # When only part of a session has per-call timestamps, place the remaining
     # records at the session fallback timestamp if it falls in this range.
@@ -665,10 +668,12 @@ def _slice_session(
     if timestamped_event_count and fallback_timestamp is not None and _timestamp_in_bounds(
         fallback_timestamp, start, end, include_end
     ):
-        for event in unplaced_events:
+        for position, event in unplaced_events:
             placed_event = dict(event)
             placed_event["timestamp"] = fallback_timestamp.isoformat()
             selected_events.append((placed_event, fallback_timestamp))
+            selected_positions.append(position)
+            placed_timestamps[position] = placed_event["timestamp"]
 
     # If a source gave us events but no usable event timestamps, retain the
     # session-level fallback rather than silently dropping otherwise valid data.
@@ -716,7 +721,11 @@ def _slice_session(
         savings += event_cost["savings_usd"]
 
     sliced = dict(session)
-    sliced["usage_events"] = [event for event, _event_time in selected_events]
+    if isinstance(raw_events, CompactUsageEvents):
+        # A view over the shared columns, not a second copy of every selected call.
+        sliced["usage_events"] = raw_events.select(selected_positions, placed_timestamps)
+    else:
+        sliced["usage_events"] = [event for event, _event_time in selected_events]
     sliced.update({
         "call_count": sum(_event_call_count(event) for event, _event_time in selected_events),
         "uncached_input": uncached_input,
