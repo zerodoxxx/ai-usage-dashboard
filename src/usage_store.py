@@ -726,6 +726,54 @@ def read_usage_session_markers(
             connection.close()
 
 
+def read_usage_models(
+    provider: str,
+    *,
+    db_path: str | Path | None = None,
+) -> set[str] | None:
+    """Return every distinct model name stored for a provider's sessions and events.
+
+    Lets a caller learn which models a bulk read will contain before reading it.
+    Returns None when the database is missing, unreadable or too old to filter by
+    provider, so callers can fall back to learning models from the read itself.
+    """
+    canonical = _canonical_provider(provider)
+    path = resolve_db_path(db_path)
+    if not path.is_file():
+        return None
+
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = _connect_read_only(path)
+        connection.execute("BEGIN")
+        session_columns = _table_columns(connection, "sessions")
+        event_columns = _table_columns(connection, "token_events")
+        if not {"session_id", "provider", "model"} <= session_columns:
+            return None
+        if not {"session_id", "provider", "model"} <= event_columns:
+            return None
+        names = {
+            row[0]
+            for row in connection.execute(
+                "SELECT DISTINCT model FROM sessions WHERE provider = ?", (canonical,),
+            )
+        }
+        names.update(
+            row[0]
+            for row in connection.execute(
+                "SELECT DISTINCT e.model FROM token_events AS e WHERE e.provider = ? "
+                "AND e.session_id IN (SELECT session_id FROM sessions WHERE provider = ?)",
+                (canonical, canonical),
+            )
+        )
+        return {text for name in names if name is not None and (text := str(name).strip())}
+    except sqlite3.Error:
+        return None
+    finally:
+        if connection is not None:
+            connection.close()
+
+
 def is_provider_capture_enabled(
     provider: str,
     db_path: str | Path | None = None,

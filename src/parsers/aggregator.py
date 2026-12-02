@@ -2859,11 +2859,18 @@ def _fetch_stale_sessions(
     return result
 
 
+# Sessions fetched, priced and compacted per pass. Bounds the transient memory of a
+# cold load: full sessions are several times larger than their retained form.
+_STALE_FETCH_CHUNK = 200
+_MAX_PRICING_PASSES = 4
+
+
 def _read_priced_sessions_incremental(sources) -> list[dict[str, Any]] | None:
     """Serialize only sessions whose store marker or pricing context changed.
 
-    Returns None when the result cannot be keyed safely; the caller then runs
-    the full read.
+    Stale sessions are fetched and compacted in chunks so that only one chunk of
+    full sessions is alive at a time. Returns None when the result cannot be
+    keyed safely; the caller then runs the full read.
     """
     from src.usage_store import resolve_db_path
 
@@ -2874,15 +2881,15 @@ def _read_priced_sessions_incremental(sources) -> list[dict[str, Any]] | None:
     merge_keys: set[tuple[str, str]] = set()
     stored_ids: dict[tuple[str, str, str], str] = {}
     markers: dict[tuple[str, str, str], tuple] = {}
-    reused: dict[tuple[str, str, str], _SessionEntry] = {}
-    fresh: dict[tuple[str, str, str], UsageSession] = {}
+    sources_by_key: dict[tuple[str, str, str], StoreUsageSource] = {}
+    entries: dict[tuple[str, str, str], _SessionEntry] = {}
+    stale: list[tuple[tuple[str, str, str], str]] = []
     for source in sources:
         source_markers = source.extract_session_markers()
         if source_markers is None:
             return None
         db_path = str(resolve_db_path(source.usage_db_path).resolve())
         keys: list[tuple[str, str, str]] = []
-        stale: list[tuple[tuple[str, str, str], str]] = []
         for stored_id, original_id, marker in source_markers:
             # Colliding merge keys would make per-session entries disagree with the merged output.
             merge_key = (normalize_source_key(source.session_tool), original_id)
@@ -2893,47 +2900,73 @@ def _read_priced_sessions_incremental(sources) -> list[dict[str, Any]] | None:
             keys.append(key)
             stored_ids[key] = stored_id
             markers[key] = marker
+            sources_by_key[key] = source
             entry = _SESSION_ENTRY_CACHE.get(key)
             if entry is not None and entry.marker == marker and entry.ctx == ctx:
-                reused[key] = entry
+                entries[key] = entry
             else:
                 stale.append((key, stored_id))
-        fetched = _fetch_stale_sessions(source, stale)
-        if fetched is None:
-            return None
-        fresh.update(fetched)
         plans.append((source, db_path, keys))
 
-    sort_keys = {key: session_sort_key(session) for key, session in fresh.items()}
-    # Identity for unique merge keys, so this only materializes reported-call events.
-    _merge_usage_sessions(list(fresh.values()))
-    used_models: set[tuple[str | None, str]] = set()
-    for entry in reused.values():
-        used_models.update(entry.used_models)
-    for session in fresh.values():
-        used_models.update(_session_used_models(session))
-    apply_used_model_rates(used_models)
+    # Cached entries priced the models they hold; apply those rates up front.
+    apply_used_model_rates({model for entry in entries.values() for model in entry.used_models})
 
+    if len(stale) > _STALE_FETCH_CHUNK:
+        # Learn every model before the first chunk so one rate application covers
+        # the whole read instead of repricing finished chunks after each discovery.
+        for source in sources:
+            models = source.extract_used_models()
+            if models:
+                provider = str(source.provider or source.session_tool or "") or None
+                apply_used_model_rates({(_model_provider(model, provider), model) for model in models})
+
+    def price_chunk(source: StoreUsageSource, chunk: list[tuple[tuple[str, str, str], str]]) -> bool:
+        fetched = _fetch_stale_sessions(source, chunk)
+        if fetched is None:
+            return False
+        sort_keys = {key: session_sort_key(session) for key, session in fetched.items()}
+        # Identity for unique merge keys, so this only materializes reported-call events.
+        _merge_usage_sessions(list(fetched.values()))
+        chunk_models: set[tuple[str | None, str]] = set()
+        for session in fetched.values():
+            chunk_models.update(_session_used_models(session))
+        apply_used_model_rates(chunk_models)
+        chunk_ctx = _session_entry_context()
+        for key, session in fetched.items():
+            entries[key] = _SessionEntry(
+                markers[key], chunk_ctx, _serialize_extracted_session(session),
+                frozenset(_session_used_models(session)), sort_keys[key],
+            )
+        return True
+
+    def price_all(pending: list[tuple[tuple[str, str, str], str]]) -> bool:
+        by_source: dict[int, tuple[StoreUsageSource, list[tuple[tuple[str, str, str], str]]]] = {}
+        for item in pending:
+            source = sources_by_key[item[0]]
+            by_source.setdefault(id(source), (source, []))[1].append(item)
+        for source, targets in by_source.values():
+            for offset in range(0, len(targets), _STALE_FETCH_CHUNK):
+                if not price_chunk(source, targets[offset:offset + _STALE_FETCH_CHUNK]):
+                    return False
+        return True
+
+    if not price_all(stale):
+        return None
+    # Applying rates bumps the catalog, which prices earlier chunks and cached
+    # entries under a superseded context; price those again until it settles.
     ctx_applied = _session_entry_context()
-    if ctx_applied != ctx:
-        # Applying rates bumped the catalog, so cached serializations are stale.
-        for source, _db_path, keys in plans:
-            targets = [(key, stored_ids[key]) for key in keys if key in reused]
-            refetched = _fetch_stale_sessions(source, targets)
-            if refetched is None:
-                return None
-            for key, session in refetched.items():
-                del reused[key]
-                fresh[key] = session
-                sort_keys[key] = session_sort_key(session)
-            _merge_usage_sessions(list(refetched.values()))
+    for _ in range(_MAX_PRICING_PASSES):
+        outdated = [(key, stored_ids[key]) for key, entry in entries.items() if entry.ctx != ctx_applied]
+        if not outdated:
+            break
+        for key, _stored_id in outdated:
+            del entries[key]
+        if not price_all(outdated):
+            return None
+        ctx_applied = _session_entry_context()
+    else:
+        return None
 
-    entries = dict(reused)
-    for key, session in fresh.items():
-        entries[key] = _SessionEntry(
-            markers[key], ctx_applied, _serialize_extracted_session(session),
-            frozenset(_session_used_models(session)), sort_keys[key],
-        )
     if _session_entry_context() == ctx_applied:
         for source, db_path, _keys in plans:
             prefix = (db_path, source.key)

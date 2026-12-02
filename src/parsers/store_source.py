@@ -48,6 +48,11 @@ class StoreUsageSource:
 
         return read_usage_session_markers(self.store_provider, db_path=self.usage_db_path)
 
+    def extract_used_models(self) -> set[str] | None:
+        from src.usage_store import read_usage_models
+
+        return read_usage_models(self.store_provider, db_path=self.usage_db_path)
+
     def extract_sessions_by_ids(self, stored_ids: Collection[str]) -> list[UsageSession]:
         from src.usage_store import read_usage_sessions
 
