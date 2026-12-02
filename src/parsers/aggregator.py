@@ -1085,7 +1085,7 @@ def _event_timing(
     session: Mapping[str, Any], event: Mapping[str, Any]
 ) -> tuple[int, float] | None:
     """Read a trustworthy completed call, excluding unsupported sources."""
-    if normalize_source_key(str(session.get("tool") or "")) not in ("codex", "claude-code"):
+    if normalize_source_key(str(session.get("tool") or "")) not in ("codex", "claude-code", "antigravity"):
         return None
     metadata = event.get("metadata")
     if not isinstance(metadata, Mapping) or not metadata.get("tps_trustworthy") or metadata.get("synthetic"):

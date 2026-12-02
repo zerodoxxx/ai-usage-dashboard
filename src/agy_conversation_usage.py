@@ -13,15 +13,23 @@ Field map (gen_metadata.data):
   1.4.3      total output tokens, thinking included (== 1.4.9 + 1.4.10)
   1.4.5      cache-read tokens (absent means 0)
   1.4.9      thinking/reasoning output tokens
+  1.11     time to first token (google.protobuf.Duration)
+  1.12     streaming duration after the first token (google.protobuf.Duration)
+  1.14     retry count
+  1.17     retry info (repeated)
   1.19     per-call model name
   2      step indexes the call belongs to (packed varints or repeated varint)
+  5      generation error string
 
 steps.metadata (step_type 15, planner responses): 1.1 epoch seconds and 1.2
-nanoseconds give the call timestamp.
+nanoseconds give the request start timestamp. The recorded model duration is the
+sum of time to first token and streaming duration. Timing excludes calls with
+generation errors and retried calls whose durations cover only the final attempt.
 
 Scalar and message fields follow protobuf semantics for duplicates: the last
 occurrence wins (messages are not merged); step refs accumulate across
 occurrences. A field with the wrong wire type is a decode failure.
+When a row can be parsed, malformed timing fields leave its token counts usable.
 
 The reader opens the database with SQLite's read-only modes. It never modifies
 the database or its WAL, never copies or deletes files, and never creates a
@@ -54,6 +62,7 @@ logger = logging.getLogger(__name__)
 UNPAIRED_STEP_BASE = 10_000_000
 MAX_TOKEN_COUNT = 10_000_000_000
 _MAX_VARINT_BYTES = 10
+_NANOS_PER_SECOND = 1_000_000_000
 _BUSY_TIMEOUT_SECONDS = 0.25
 _RETRY_DELAY_SECONDS = 0.05
 _MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}")
@@ -69,7 +78,7 @@ class ProtoError(ValueError):
 
 @dataclass(frozen=True)
 class AgyCall:
-    """One model call. ``timestamp`` is timezone-aware UTC or ``None``."""
+    """One model call with optional validated request-to-completion duration."""
 
     step_index: int
     gen_index: int
@@ -79,6 +88,7 @@ class AgyCall:
     cache_read: int
     output: int
     reasoning: int
+    duration_seconds: float | None = None
 
 
 def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
@@ -159,6 +169,36 @@ def _count(fields: list[Field], number: int) -> int:
     return value
 
 
+def _duration_nanoseconds(raw: bytes) -> int:
+    """Decode one non-negative protobuf Duration message."""
+    fields = parse_fields(raw)
+    seconds = _varint(fields, 1) or 0
+    nanos = _varint(fields, 2) or 0
+    if seconds > 315_576_000_000 or nanos >= _NANOS_PER_SECOND:
+        raise ProtoError("duration is out of range")
+    return seconds * _NANOS_PER_SECOND + nanos
+
+
+def _call_duration_seconds(message: list[Field], top: list[Field]) -> float | None:
+    """Return TTFT plus streaming duration for a complete, unretried call."""
+    try:
+        if _message(top, 5) or _varint(message, 14):
+            return None
+        retry_infos = [wire_type for number, wire_type, _ in message if number == 17]
+        if len(retry_infos) > 1 or any(wire_type != 2 for wire_type in retry_infos):
+            return None
+        ttft_raw = _message(message, 11)
+        streaming_raw = _message(message, 12)
+        if ttft_raw is None or streaming_raw is None:
+            return None
+        duration = _duration_nanoseconds(ttft_raw) + _duration_nanoseconds(streaming_raw)
+        return duration / _NANOS_PER_SECOND if duration else None
+    except ProtoError:
+        # Timing is auxiliary. A schema change or malformed duration must
+        # leave otherwise valid token counts usable.
+        return None
+
+
 def _step_refs(fields: list[Field]) -> list[int]:
     """Collect field 2, accepting both packed and repeated varint encodings."""
     refs: list[int] = []
@@ -196,7 +236,7 @@ def _step_timestamp(metadata: object) -> datetime | None:
             return None
         fields = parse_fields(inner)
         seconds, nanos = _varint(fields, 1), _varint(fields, 2) or 0
-        if seconds is None or nanos >= 1_000_000_000:
+        if seconds is None or nanos >= _NANOS_PER_SECOND:
             return None
         return _EPOCH + timedelta(seconds=seconds, microseconds=nanos // 1000)
     except (ProtoError, OverflowError):
@@ -226,6 +266,7 @@ def _decode_call(gen_index: int, data: bytes) -> tuple[AgyCall | None, list[int]
     call = AgyCall(
         step_index=-1, gen_index=gen_index, timestamp=None, model=_model_name(message),
         uncached_input=uncached, cache_read=cache_read, output=output, reasoning=reasoning,
+        duration_seconds=_call_duration_seconds(message, top),
     )
     return call, refs
 

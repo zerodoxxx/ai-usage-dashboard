@@ -38,7 +38,7 @@
   }
 
   const SPEED_HEADER_TITLE = 'Effective output speed: output tokens, including reasoning, divided by the time from request to completed response. Includes queueing and time to first token.';
-  const SPEED_UNAVAILABLE_TITLE = "Speed isn't measured for this source yet";
+  const SPEED_UNAVAILABLE_TITLE = 'No calls with usable timing for this model in the selected range.';
 
   const MODELS_SORT_KEY = 'aiud.modelsSort';
   // Matches the existing table's column order; token totals remain the default.
@@ -155,7 +155,7 @@
       return {
         text: '–',
         title: SPEED_UNAVAILABLE_TITLE,
-        label: `No speed data. ${SPEED_UNAVAILABLE_TITLE}`,
+        label: SPEED_UNAVAILABLE_TITLE,
         available: false,
       };
     }

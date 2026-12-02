@@ -63,6 +63,8 @@ No cache-write field has been observed in agy's recorded usage, so AGY cache wri
 
 **Calls and models.** With a conversation database, the call count is the number of real model calls: one per `gen_metadata` row with non-zero usage. Events carry the per-call model id as recorded (for example `gemini-3.8-flash`), and a session that used several models is labelled `mixed`. Routing variants such as `gemini-3.7-flash-tiered` are priced through explicit aliases in `src/litellm_pricing.py`. The aliases assume a variant has the same per-token rates as its base model. That is an inference: Google does not publish them, and a "tiered" variant may in reality be priced differently. Unknown ids stay unpriced. For the other two tiers the model comes from AGY's `settings.json`, with a fallback when absent. That is the model setting at capture time, not a per-response model report. The estimator still counts every model-source transcript line as a call, so its call counts run high.
 
+Antigravity records time to first token and streaming duration for each model call in its conversation databases. The Speed column divides total output tokens, including thinking, by the summed duration of calls with usable timing. It samples calls with at least 32 output tokens and durations of 1 to 300 seconds. Calls with missing timing, errors, or retries still count toward usage. Restarting the dashboard refreshes retained T3 Code history. The standalone backfill below refreshes retained CLI, App, IDE, and ACP history.
+
 **Store guard.** `agy-conversation-db` ranks above `agy-transcript-json`, which ranks above estimates. At the same rank, the store keeps the fuller recorded snapshot or the fuller estimate when different transcript paths represent the same ID. It compares call count first and token total second. Replays preserve the same totals.
 
 **Recovery.** Because the guard never lets a recorded snapshot be replaced by a smaller one, a decoder bug or an agy rewrite that leaves a session overcounted cannot be fixed by re-running the backfill alone. Either restore the store from a `scripts/backup_usage_db.py` backup, or delete that session's rows and re-run `--backfill`. For the second option, take a backup first and close agy, the dashboard, and any running writer. The schema has no foreign keys and nothing cascades, so delete the `token_events` rows and the `sessions` row explicitly. AGY session ids are the raw conversation id. Using the `sqlite3` shell on `~/.local/share/ai-usage/usage.db` (or `AI_USAGE_DB_PATH`):
@@ -90,7 +92,7 @@ python scripts/agy_usage_writer.py --status
 1. Take a backup with `python scripts/backup_usage_db.py`.
 2. Install the new hook with `python scripts/install_agy_usage_hooks.py`.
 3. Run `python scripts/agy_usage_writer.py --backfill`.
-4. Run the backfill once more after any agy session that was open during the upgrade has ended. Until agy reloads its hook configuration, an older frozen writer in that session would otherwise overwrite its real snapshot with an estimate.
+4. Run the backfill once more after any agy session that was open during the upgrade has ended. An open session can still invoke an older frozen writer, which may replace a timed snapshot with token counts alone.
 
 ## Refresh performance
 

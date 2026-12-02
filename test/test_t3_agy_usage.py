@@ -5,6 +5,7 @@ import asyncio
 import os
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,10 +14,14 @@ import pytest
 import src.app as app_module
 from src import t3_agy_usage as capture
 from src.agy_conversation_usage import read_conversation_calls
-from src.usage_store import read_usage_sessions
+from src.agy_usage import build_recorded_session
+from src.usage_store import read_usage_sessions, write_usage_sessions
+from test_store_read_path import TestClient
 from tests_agy_support import (
     PLANNER,
     create_conversation_db,
+    duration_message,
+    field_bytes,
     gen_row,
     open_live_wal_writer,
     planner_metadata,
@@ -55,6 +60,50 @@ def test_sync_imports_all_profiles_and_replays_by_native_id(tmp_path):
     assert sum(session.usage.total_tokens for session in sessions) == 212
     assert all(session.metadata["token_origin"] == "agy-conversation-db" for session in sessions)
     assert all(session.metadata["estimated"] is False for session in sessions)
+
+
+def test_replay_adds_speed_to_existing_antigravity_usage(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
+    monkeypatch.setattr(app_module, "refresh_pricing", lambda: None)
+    state_dir = tmp_path / "userdata"
+    db_path = tmp_path / "usage.db"
+    path = _profile(state_dir, "account", "conversation")
+    start = datetime(2026, 11, 1, 12, tzinfo=timezone.utc)
+    call_time = int(start.timestamp())
+    timing = field_bytes(11, duration_message(seconds=2, nanos=250_000_000)) + field_bytes(
+        12, duration_message(seconds=1, nanos=750_000_000),
+    )
+    model_id = "gemini-3.8-flash"
+    create_conversation_db(path, [
+        (0, gen_row(usage_message(output=240, reasoning=200), model=model_id, steps=[1], timing=timing)),
+        (1, gen_row(usage_message(output=100), model=model_id, steps=[2])),
+        (2, gen_row(usage_message(output=600), model=model_id, steps=[3], timing=timing)),
+    ], [
+        (1, PLANNER, planner_metadata(call_time)),
+        (2, PLANNER, planner_metadata(call_time + 120)),
+        (3, PLANNER, planner_metadata(call_time + 86400)),
+    ])
+    calls = read_conversation_calls(path)
+    assert calls is not None
+    old_snapshot = build_recorded_session(path.stem, [replace(call, duration_seconds=None) for call in calls])
+    assert write_usage_sessions("antigravity", [old_snapshot], db_path=db_path) == 1
+
+    query = "/api/usage?tool=agy&time_range=custom&start=2026-11-01&end=2026-11-01"
+    with TestClient(app_module.app) as client:
+        before = client.get(query)
+        assert before.status_code == 200
+        assert before.json()["models"][0]["tps_status"] == "unavailable"
+        importer = capture.T3AntigravityCapture(state_dir, db_path)
+        assert importer.sync() == 1
+        assert importer.sync() == 0
+        response = client.get(query)
+
+    assert response.status_code == 200
+    (model,) = response.json()["models"]
+    assert model["call_count"] == 2 and model["output"] == 340
+    assert model["tps_calls"] == 1 and model["tps_output_tokens"] == 240
+    assert model["tps_duration_seconds"] == 4
+    assert model["tps"] == 60 and model["tps_status"] == "approximate"
 
 
 def test_default_state_dir_uses_t3code_home(tmp_path, monkeypatch):

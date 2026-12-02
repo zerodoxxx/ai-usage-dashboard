@@ -58,6 +58,11 @@ def field_fixed32(number: int, value: int) -> bytes:
     return _tag(number, 5) + value.to_bytes(4, "little")
 
 
+def duration_message(*, seconds: int = 0, nanos: int = 0) -> bytes:
+    """A google.protobuf.Duration message."""
+    return field_varint(1, seconds) + field_varint(2, nanos)
+
+
 def usage_message(
     *, uncached: int | None = None, output: int | None = None, cache_read: int | None = None,
     reasoning: int | None = None, visible: int | None = None,
@@ -69,12 +74,17 @@ def usage_message(
 
 def gen_row(
     usage: bytes | None, *, model: str | bytes | None = None, steps: Sequence[int] = (), packed: bool = True,
+    timing: bytes = b"", error: bytes | None = None,
 ) -> bytes:
     """A ``gen_metadata.data`` blob: M (usage + model) plus the step refs."""
     message = b"" if usage is None else field_bytes(4, usage)
     if model is not None:
         message += field_bytes(19, model.encode() if isinstance(model, str) else model)
+    if timing:
+        message += timing
     row = field_bytes(1, message)
+    if error is not None:
+        row += field_bytes(5, error)
     if steps and packed:
         row += field_bytes(2, b"".join(varint(step) for step in steps))
     elif steps:

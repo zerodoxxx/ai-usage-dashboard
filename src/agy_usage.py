@@ -72,6 +72,8 @@ def build_recorded_event(
     cache_read: int,
     output: int,
     reasoning: int,
+    *,
+    duration_seconds: float | None = None,
 ) -> UsageEvent:
     """Build one recorded Antigravity model call."""
     from src.parsers.contracts import TokenUsage, UsageEvent
@@ -84,12 +86,20 @@ def build_recorded_event(
         total_tokens=uncached_input + cache_read + output,
         cache_write_tokens=0,
     )
+    metadata = {}
+    if duration_seconds is not None:
+        metadata = {
+            "tps_duration_seconds": duration_seconds,
+            "tps_output_tokens": output,
+            "tps_trustworthy": True,
+        }
     return UsageEvent(
         timestamp=timestamp,
         model=model,
         usage=usage,
         cost=estimate_cost(model, usage, timestamp, model_provider(model)),
         event_id=f"{session_id}:call:{step_index}",
+        metadata=metadata,
     )
 
 
@@ -159,6 +169,7 @@ def build_recorded_session(
             call.cache_read,
             call.output,
             call.reasoning,
+            duration_seconds=call.duration_seconds if call.model is not None else None,
         )
         for call in calls
     ]

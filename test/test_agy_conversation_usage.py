@@ -15,8 +15,8 @@ import pytest
 from src import agy_conversation_usage as reader
 from src.agy_conversation_usage import AgyCall, ProtoError, parse_fields, read_conversation_calls
 from tests_agy_support import (
-    PLANNER, create_conversation_db, field_bytes, field_fixed32, field_fixed64, field_varint,
-    gen_row, open_live_wal_writer, planner_metadata, usage_message, varint,
+    PLANNER, create_conversation_db, duration_message, field_bytes, field_fixed32, field_fixed64,
+    field_varint, gen_row, open_live_wal_writer, planner_metadata, usage_message, varint,
 )
 
 UNPAIRED = reader.UNPAIRED_STEP_BASE
@@ -110,6 +110,59 @@ def test_decodes_usage_model_and_timestamp(tmp_path):
         uncached_input=100, cache_read=40, output=30, reasoning=10,
     )]
     assert calls[0].timestamp.utcoffset().total_seconds() == 0
+
+
+def test_decodes_request_to_completion_duration(tmp_path):
+    timing = (
+        field_bytes(11, duration_message(seconds=2, nanos=250_000_000))
+        + field_bytes(12, duration_message(seconds=1, nanos=500_000_000))
+    )
+    calls = _read(
+        tmp_path,
+        [(1, gen_row(usage_message(uncached=10, output=40, reasoning=10), model="gemini-3.8-flash", timing=timing))],
+    )
+    assert len(calls) == 1
+    assert calls[0].duration_seconds == 3.75
+    assert (calls[0].uncached_input, calls[0].output, calls[0].reasoning) == (10, 40, 10)
+
+
+@pytest.mark.parametrize("timing,error", [
+    pytest.param(b"", None, id="missing-timing"),
+    pytest.param(
+        field_bytes(11, duration_message(seconds=2)), None,
+        id="missing-streaming-duration",
+    ),
+    pytest.param(
+        field_bytes(11, field_varint(2, 1_000_000_000))
+        + field_bytes(12, duration_message(seconds=1)), None,
+        id="invalid-nanoseconds",
+    ),
+    pytest.param(
+        field_bytes(11, duration_message(seconds=2))
+        + field_bytes(12, duration_message(seconds=1))
+        + field_varint(14, 1), None,
+        id="retried-call",
+    ),
+    pytest.param(
+        field_bytes(11, duration_message(seconds=2))
+        + field_bytes(12, duration_message(seconds=1))
+        + field_bytes(17, b"retry") + field_bytes(17, b"retry"), None,
+        id="multiple-retry-infos",
+    ),
+    pytest.param(
+        field_bytes(11, duration_message(seconds=2))
+        + field_bytes(12, duration_message(seconds=1)), b"generation failed",
+        id="generation-error",
+    ),
+])
+def test_invalid_or_retried_timing_keeps_usage_without_a_duration(tmp_path, timing, error):
+    calls = _read(
+        tmp_path,
+        [(1, gen_row(usage_message(uncached=10, output=40), model="gemini-3.8-flash", timing=timing, error=error))],
+    )
+    assert len(calls) == 1
+    assert calls[0].duration_seconds is None
+    assert (calls[0].uncached_input, calls[0].output) == (10, 40)
 
 
 def test_calls_are_ordered_by_gen_index_and_paired_by_refs_not_order(tmp_path):

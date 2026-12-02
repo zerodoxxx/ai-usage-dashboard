@@ -296,7 +296,7 @@ def test_completion_inside_window_counts_entire_call(tmp_path: Path) -> None:
     assert row["tps"] == 5
 
 
-def test_tool_filter_and_agy_rows_are_unavailable(tmp_path: Path) -> None:
+def test_tool_filter_and_sources_without_timing(tmp_path: Path) -> None:
     codex_root, claude_root = (tmp_path / name for name in ("codex", "claude"))
     _rollout(codex_root, [_item(0, "message", role="user"), _item(5, "message", role="assistant"), _token(5, _usage())])
     _write(claude_root / "projects" / "test" / "session.jsonl", [_user(0), _assistant(10)])
@@ -311,6 +311,8 @@ def test_tool_filter_and_agy_rows_are_unavailable(tmp_path: Path) -> None:
     for row in combined["models"]:
         assert {key for key in row if key.startswith("tps")} == TPS_FIELDS
         assert row["tps_status"] == "approximate"
-    # Unsupported sources cannot opt into timing by supplying metadata.
-    row = _build_usage_data([_raw_session([_timed(100, 5)], "antigravity", "Gemini 3.8 Flash (High)")], "antigravity")["models"][0]
-    _null_tps(row)
+    agy = _raw_session([_timed(100, None)], "antigravity", "Gemini 3.8 Flash (High)")
+    unsupported = _raw_session([_timed(100, 5)], "other")
+    for session in (agy, unsupported):
+        (row,) = _build_usage_data([session], session["tool"])["models"]
+        _null_tps(row)
