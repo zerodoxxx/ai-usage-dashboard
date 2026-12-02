@@ -29,7 +29,7 @@
   <link rel="stylesheet" href="/static/css/receipt.css">
   <link rel="stylesheet" href="/static/css/skyline.css">
   <link rel="stylesheet" href="/static/css/linked.css">
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.5.1/dist/chart.umd.min.js" integrity="sha384-jb8JQMbMoBUzgWatfe6COACi2ljcDdZQ2OxczGA3bGNeWe+6DChMTBJemed7ZnvJ" crossorigin="anonymous"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.5.1/dist/chart.umd.min.js" integrity="sha384-jb8JQMbMoBUzgWatfe6COACi2ljcDdZQ2OxczGA3bGNeWe+6DChMTBJemed7ZnvJ" crossorigin="anonymous"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -56,9 +56,9 @@
 
         <div class="range-control" id="range-control">
           <select id="time-range-select" class="control control--select" aria-label="Time range">
-            <option value="all" selected>All time</option>
+            <option value="all">All time</option>
             <option value="month">This month</option>
-            <option value="30d">Past 30 days</option>
+            <option value="30d" selected>Past 30 days</option>
             <option value="7d">Past 7 days</option>
             <option value="24h">Past 24 hours</option>
             <option value="custom">Custom range…</option>
@@ -127,7 +127,7 @@
     <section class="meter" aria-labelledby="meter-heading">
       <h2 id="meter-heading" class="visually-hidden">Usage meter</h2>
       <div class="meter__reading">
-        <p id="meter-label" class="meter__label">API value, all time</p>
+        <p id="meter-label" class="meter__label">API value, past 30 days</p>
         <div class="meter__value">
           <span class="meter__currency" aria-hidden="true">$</span>
           <div id="odo-total-cost" class="register" role="img" aria-label="$0.00"></div>
@@ -355,7 +355,7 @@
 
       <div id="panel-insights" class="details-panel" role="tabpanel" aria-labelledby="tab-insights" hidden>
         <div class="panel-meta">
-          <span id="analytics-window-badge">All time</span>
+          <span id="analytics-window-badge">Past 30 days</span>
           <span class="panel-meta__note">Derived from the selected tool and time range</span>
         </div>
 
@@ -420,10 +420,10 @@
           <div class="insight">
             <div class="insight__head">
               <h3 class="insight__title">Period comparison</h3>
-              <p id="comparison-subtitle" class="insight__sub">Select a rolling range to compare usage</p>
+              <p id="comparison-subtitle" class="insight__sub">Compared with the previous 30 days</p>
             </div>
             <div id="comparison-content" class="comparison">
-              <p class="comparison__empty">No comparison available for all time.</p>
+              <p class="comparison__empty">Loading comparison</p>
             </div>
           </div>
         </div>

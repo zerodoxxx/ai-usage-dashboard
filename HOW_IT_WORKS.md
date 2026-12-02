@@ -98,13 +98,13 @@ python scripts/agy_usage_writer.py --status
 
 Three caches reduce repeated work:
 
-- `src/app.py` caches serialized usage responses. Keys include the database and WAL signatures (path, modification time, size), tool/range parameters, timezone, pricing catalog revision and metadata, and the current minute.
+- `src/app.py` caches the latest serialized response for each tool, time range, database path, and timezone. Database and WAL signatures, pricing catalog revision and metadata, and the current minute determine whether it needs a refresh.
 - `src/parsers/aggregator.py` caches priced sessions per database/WAL signature, selected sources, pricing revision, and timezone. A new time range can reuse these sessions while rebuilding its aggregates.
 - `src/pricing.py` memoizes model/provider resolution and time-dependent rate selection. Catalog changes invalidate the derived pricing caches.
 
-Responses are cached only for an existing, readable database, and not when its signature changes during the request. Minute-based response keys allow moving windows and analytics to advance even without database writes. Browser responses still use `Cache-Control: no-store`; these caches are in the server process.
+The first request for a view waits for aggregation if it has not been cached. Startup prewarms the dashboard’s default view (all tools, past 30 days) first, then the all-tools, all-time view. Once a response is cached, a request that detects changed inputs returns the cached response and starts one background refresh for that view. The next request after completion gets the refreshed result. A failed refresh leaves the previous response available and is retried on the next request. Missing or unreadable stores are reported directly. Minute-based invalidation lets moving windows advance without database writes. Responses carry `Cache-Control: no-store` so the browser always checks with the server.
 
-Measured on the local history used for this branch: all-time cold response about 1.8 seconds, warm response about 1 millisecond, and 24-hour cold response about 0.32 seconds. These are observations for that dataset, not latency guarantees. Transcript parser caches in `src/parsers/file_cache.py` are separate and used by writers/backfills.
+On a copied store with 133,405 events, the median all-tools, all-time response took 5.21 seconds on the first request after startup, 5.1 milliseconds when warm, and 3.8 milliseconds on the first request after a write. The refreshed response was available about 1.4 seconds later. Transcript parser caches in `src/parsers/file_cache.py` are used by writers and backfills.
 
 ## Capture health
 
@@ -113,6 +113,8 @@ Measured on the local history used for this branch: all-time cold response about
 A missing or unreadable database produces a banner with setup or doctor guidance. A provider with no rows otherwise shows as empty. `scripts/doctor.py` checks the database, hook configuration, deployed publishers, retention job, and backups; it cannot approve Codex hooks.
 
 ## Time windows
+
+`GET /api/usage` defaults to `time_range=30d` when the parameter is omitted. Pass `time_range=all` for all-time usage.
 
 Writers replace full session snapshots rather than adding cumulative totals as calls. Event timestamps let the aggregator count calls inside `month`, `30d`, `7d`, `24h`, and custom windows even when the conversation started earlier. AGY events contain per-call usage (recorded by agy, or the writer's per-response estimates for sessions with no recorded counts); they are not apportioned from one session total by character weights. Records without events fall back to session timestamps.
 

@@ -39,10 +39,11 @@ def test_usage_response_contains_pricing_applied_during_aggregation(
     monkeypatch.setattr(app_module, "active_pricing_payload", active_pricing_payload)
 
     response = app_module.api_usage(tool="all", time_range="all", start=None, end=None)
+    payload = json.loads(response.body)
 
     assert events == ["refresh", "aggregate", ("payload", False)]
-    assert response["pricing"] == active_catalog
-    assert response["pricing"]["__meta__"]["models"] == {"gpt-6-sol": "discovered"}
+    assert payload["pricing"] == active_catalog
+    assert payload["pricing"]["__meta__"]["models"] == {"gpt-6-sol": "discovered"}
 
 
 NODE_DASHBOARD_HARNESS = r"""

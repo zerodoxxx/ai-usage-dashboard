@@ -130,7 +130,8 @@ python -m pytest
 
 | Endpoint | Description |
 |:---------|:------------|
-| `GET /api/usage?tool=all&time_range=all` | Aggregated usage, analytics, pricing, and a `store` health block |
+| `GET /api/usage` | Aggregated usage for all tools over the past 30 days by default, with analytics, pricing, and a `store` health block |
+| `GET /api/usage?tool=all&time_range=all` | All-time usage for all tools |
 | `GET /api/usage?tool=codex&time_range=30d` | Codex usage for the past 30 days |
 | `GET /api/usage?tool=agy&time_range=month` | AGY usage for the current calendar month |
 | `GET /api/usage?tool=claude-code&time_range=7d` | Claude Code usage for the past 7 days |

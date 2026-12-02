@@ -15,7 +15,8 @@ import uvicorn
 
 import src.app as app_module
 from src.app import NO_STORE_HEADERS, _static_asset_version, version_static_assets
-from test_store_read_path import TestClient
+from src.usage_store import write_usage_sessions
+from test_store_read_path import TestClient, _make_session
 from tests_agy_support import write_conversation
 
 # Pinned byte for byte: the estimated-token copy shown for AGY sessions with no
@@ -105,12 +106,105 @@ def test_dashboard_lifespan_retries_t3_antigravity_sync(tmp_path, monkeypatch) -
 
     asyncio.run(start_and_wait_for_import())
     with TestClient(app_module.app) as client:
-        response = client.get("/api/usage?tool=agy")
+        response = client.get("/api/usage?tool=agy&time_range=all")
     assert response.status_code == 200
     (session,) = response.json()["sessions"]
     assert session["id"] == "t3-session"
     assert session["total_tokens"] == 130
     assert session["estimated"] is False
+
+
+def test_prewarm_usage_caches_prioritizes_the_dashboard_default(monkeypatch) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def get_usage_response(tool: str, time_range: str) -> bytes:
+        calls.append((tool, time_range))
+        return b"{}"
+
+    monkeypatch.setattr(app_module, "_get_usage_response", get_usage_response)
+    app_module._prewarm_usage_caches()
+
+    assert calls == [("all", "30d"), ("all", "all")]
+
+
+def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
+    calls: list[tuple] = []
+    monkeypatch.setattr(app_module, "refresh_pricing", lambda: calls.append(("refresh_pricing",)))
+    write_usage_sessions("codex", [_make_session(
+        "codex", "prewarm", "Prewarm", "gpt-6-luna",
+        input_tokens=10, cached_tokens=0, output_tokens=1,
+    )])
+    real_usage = app_module.get_tool_usage
+    real_key = app_module.usage_cache_key
+    real_prewarm = app_module._prewarm_usage_caches
+
+    def fixed_minute(*args):
+        return real_key(*args)._replace(minute=1)
+
+    def get_tool_usage(tool, **kwargs):
+        calls.append(("get_tool_usage", tool, kwargs))
+        return real_usage(tool, **kwargs)
+
+    monkeypatch.setattr(app_module, "usage_cache_key", fixed_minute)
+    monkeypatch.setattr(app_module, "get_tool_usage", get_tool_usage)
+
+    async def run_lifespan() -> None:
+        loop = asyncio.get_running_loop()
+        warmed = asyncio.Event()
+
+        def prewarm() -> None:
+            real_prewarm()
+            loop.call_soon_threadsafe(warmed.set)
+
+        monkeypatch.setattr(app_module, "_prewarm_usage_caches", prewarm)
+        async with app_module.app.router.lifespan_context(app_module.app):
+            await asyncio.wait_for(warmed.wait(), timeout=5)
+
+    asyncio.run(run_lifespan())
+    with TestClient(app_module.app) as client:
+        dashboard_response = client.get("/api/usage?tool=all&time_range=30d")
+        response = client.get("/api/usage")
+        all_time_response = client.get("/api/usage?time_range=all")
+    assert dashboard_response.status_code == 200
+    dashboard_usage = dashboard_response.json()
+    assert dashboard_usage["time_range"] == "30d"
+    assert dashboard_usage["sessions"][0]["id"] == "prewarm"
+    assert response.status_code == 200
+    usage = response.json()
+    assert usage["time_range"] == "30d"
+    assert usage["sessions"][0]["id"] == "prewarm"
+    assert usage == dashboard_usage
+    assert all_time_response.status_code == 200
+    all_time_usage = all_time_response.json()
+    assert all_time_usage["time_range"] == "all"
+    assert all_time_usage["sessions"][0]["id"] == "prewarm"
+    assert calls == [
+        ("refresh_pricing",),
+        ("get_tool_usage", "all", {"time_range": "30d", "start": None, "end": None}),
+        ("refresh_pricing",),
+        ("get_tool_usage", "all", {"time_range": "all", "start": None, "end": None}),
+        ("refresh_pricing",),
+        ("refresh_pricing",),
+        ("refresh_pricing",),
+    ]
+
+
+def test_dashboard_lifespan_skips_usage_prewarm_when_disabled(monkeypatch) -> None:
+    monkeypatch.setenv("AI_USAGE_PREWARM", "0")
+    prewarm_started: list[str] = []
+
+    async def record_prewarm() -> None:
+        prewarm_started.append("prewarm")
+
+    monkeypatch.setattr(app_module, "_prewarm_usage", record_prewarm)
+
+    async def run_lifespan() -> None:
+        async with app_module.app.router.lifespan_context(app_module.app):
+            # One loop turn lets a task created by the lifespan run its first step.
+            await asyncio.sleep(0)
+
+    asyncio.run(run_lifespan())
+    assert prewarm_started == []
 
 
 TEST_HOST = "127.0.0.1"
@@ -223,8 +317,8 @@ def main() -> None:
     assert "no-store" in headers.get("cache-control", "")
     print(f"✓ GET /api/pricing passed ({len(pricing)} models)")
 
-    # 5. Test /api/usage?tool=all
-    status, usage_all, headers = fetch_url_with_headers("/api/usage?tool=all")
+    # 5. Test all-time usage across all tools
+    status, usage_all, headers = fetch_url_with_headers("/api/usage?tool=all&time_range=all")
     assert status == 200, f"Expected 200, got {status}"
     assert usage_all["tool"] == "all"
     assert "no-store" in headers.get("cache-control", "")
@@ -248,7 +342,7 @@ def main() -> None:
     s = usage_all["summary"]
     assert s["total_tokens"] > 0
     assert s["cost_cached_usd"] > 0
-    print(f"✓ GET /api/usage?tool=all passed (Total tokens: {s['total_tokens']:,}, Cost: ${s['cost_cached_usd']:.4f})")
+    print(f"✓ All-time usage passed (Total tokens: {s['total_tokens']:,}, Cost: ${s['cost_cached_usd']:.4f})")
 
     # 6. Test /api/usage?tool=codex
     status, usage_codex = fetch_url("/api/usage?tool=codex")
