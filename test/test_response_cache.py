@@ -309,7 +309,7 @@ def test_response_cache_respects_byte_budget(monkeypatch):
 
     def cache(view, size):
         key = app_module.UsageCacheKey((view,), (), (), 1)
-        app_module._cache_usage_response(app_module._UsageResponse(key, {}, b"x" * size))
+        app_module._cache_usage_response(app_module._UsageResponse(key, {}, b"x" * size, '"etag"'))
 
     cache("a", 4)
     cache("b", 4)
@@ -504,9 +504,74 @@ def test_background_failure_backs_off_polls_but_not_fresh_requests(monkeypatch, 
     ("", False), ("&allow_stale=true", True), ("&allow_stale=1", True), ("&allow_stale=false", False),
 ])
 def test_allow_stale_query_param_parsed(monkeypatch, query, expected) -> None:
-    get_usage = Mock(return_value=b"{}")
-    monkeypatch.setattr(app_module, "_get_usage_response", get_usage)
+    get_usage = Mock(return_value=app_module._UsageBody(b"{}", '"etag"'))
+    monkeypatch.setattr(app_module, "_get_usage_body", get_usage)
     with TestClient(app_module.app) as client:
         assert client.get(f"/api/usage?tool=codex{query}").status_code == 200
         assert get_usage.call_args.kwargs == {"allow_stale": expected, "include_sessions": True}
         assert client.get("/api/usage?allow_stale=maybe").status_code == 422
+
+
+USAGE_URL = "/api/usage?tool=codex&time_range=all"
+
+
+def test_etag_returns_empty_304_with_cache_headers(cached_usage) -> None:
+    client, before = cached_usage
+    first = client.get(USAGE_URL)
+    assert first.status_code == 200
+    assert first.json() == before
+    etag = first.headers["etag"]
+    assert etag.startswith('"') and etag.endswith('"')
+
+    revalidated = client.get(USAGE_URL, headers={"If-None-Match": etag})
+    assert revalidated.status_code == 304
+    assert revalidated.content == b""
+    assert revalidated.headers["etag"] == etag
+    assert revalidated.headers["cache-control"].startswith("no-store")
+
+
+def test_etag_uses_weak_list_and_wildcard_comparison(cached_usage) -> None:
+    client, _ = cached_usage
+    etag = client.get(USAGE_URL).headers["etag"]
+
+    def status(if_none_match: str) -> int:
+        return client.get(USAGE_URL, headers={"If-None-Match": if_none_match}).status_code
+
+    assert status(f"W/{etag}") == 304
+    assert status(f'"other", W/{etag}') == 304
+    assert status(f'"a,b", {etag}') == 304
+    assert status("*") == 304
+    assert status('"a,b"') == 200
+    assert status('W/"unrelated"') == 200
+    assert status("") == 200
+
+
+def test_stale_304_still_rebuilds_and_fresh_request_gets_new_etag(monkeypatch, changed_usage) -> None:
+    client, _ = changed_usage
+    old_etag = _cached_entry().etag
+    with _blocked_refresh(monkeypatch) as (started, release):
+        poll = client.get(f"{USAGE_URL}&allow_stale=true", headers={"If-None-Match": old_etag})
+        assert poll.status_code == 304
+        assert poll.content == b""
+        assert poll.headers["etag"] == old_etag
+        assert started.wait(timeout=5)
+        job = _refresh_job()
+        release.set()
+        job.result(timeout=5)
+
+    fresh = client.get(USAGE_URL)
+    assert fresh.status_code == 200
+    assert len(fresh.json()["sessions"]) == 2
+    assert fresh.headers["etag"] != old_etag
+
+
+def test_etag_hash_computed_once_per_build(monkeypatch, changed_usage) -> None:
+    client, _ = changed_usage
+    hashes = Mock(wraps=app_module._usage_etag)
+    monkeypatch.setattr(app_module, "_usage_etag", hashes)
+    etag = client.get(USAGE_URL).headers["etag"]
+    assert hashes.call_count == 1
+
+    assert client.get(USAGE_URL).headers["etag"] == etag
+    assert client.get(USAGE_URL, headers={"If-None-Match": etag}).status_code == 304
+    assert hashes.call_count == 1
