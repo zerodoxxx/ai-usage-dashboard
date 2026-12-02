@@ -10,6 +10,20 @@ PID_FILE="$STATE_DIR/dashboard.pid"
 LOG_FILE="$STATE_DIR/dashboard.log"
 PORT=8765
 OPEN_BROWSER=true
+NICE_LEVEL="${DASHBOARD_NICE:-10}"
+
+if [[ ! "$NICE_LEVEL" =~ ^[0-9]+$ ]]; then
+  echo "Invalid DASHBOARD_NICE '$NICE_LEVEL'; using 10 (expected an integer from 0 to 20)." >&2
+  NICE_LEVEL=10
+else
+  while [[ "$NICE_LEVEL" == 0* && ${#NICE_LEVEL} -gt 1 ]]; do
+    NICE_LEVEL="${NICE_LEVEL#0}"
+  done
+  if [[ ${#NICE_LEVEL} -gt 2 || "$NICE_LEVEL" -gt 20 ]]; then
+    echo "Invalid DASHBOARD_NICE '$DASHBOARD_NICE'; using 10 (expected an integer from 0 to 20)." >&2
+    NICE_LEVEL=10
+  fi
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -114,7 +128,7 @@ echo "Logs: $LOG_FILE"
 
 # nohup ignores terminal hangups; disown removes the job from this shell's job table.
 # launch.sh uses exec for the server, so this PID remains the dashboard process.
-nohup "$SCRIPT_DIR/launch.sh" --port "$PORT" --no-browser >>"$LOG_FILE" 2>&1 < /dev/null &
+nohup nice -n "$NICE_LEVEL" "$SCRIPT_DIR/launch.sh" --port "$PORT" --no-browser >>"$LOG_FILE" 2>&1 < /dev/null &
 pid=$!
 echo "$pid" > "$PID_FILE"
 disown "$pid" 2>/dev/null || true

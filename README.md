@@ -100,7 +100,7 @@ Run these commands from the repository root. Use Python 3.12 or newer. Hook inst
 
    `run.py` also accepts `--host`, `--port` (default 8765), and `--no-reload`. Pricing rates are cached at `~/.cache/ai-usage-dashboard/litellm-pricing.json`; set `AI_USAGE_PRICING_CACHE` to move it.
 
-   `launch.sh` and `launch_background.sh` are conda-based shortcuts: they create or update the `ai-usage-dashboard` conda environment, then start the server in the foreground or detached (`launch_background.sh --status` or `--stop` to manage it; logs go to `~/.ai-usage-dashboard/`).
+   `launch.sh` and `launch_background.sh` are conda-based shortcuts: they create or update the `ai-usage-dashboard` conda environment, then start the server in the foreground or detached (`launch_background.sh --status` or `--stop` to manage it; logs go to `~/.ai-usage-dashboard/`). Set `DASHBOARD_NICE` to an integer from 0 to 20 to choose the background server's scheduling priority (default: 10).
 
 ## Data sources
 
