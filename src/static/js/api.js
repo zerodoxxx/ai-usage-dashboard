@@ -101,9 +101,18 @@
    * @param {string} timeRange
    * @param {boolean} [isUserInitiated=false]
    * @param {{start?: string, end?: string}} [customRange]
-   * @returns {Promise<{status: 'ok'|'skipped'|'aborted', data?: object}>}
+   * @param {{allowStale?: boolean, etag?: string|null, view?: string}} [options]
+   *   allowStale lets the server answer with its last validated snapshot while it
+   *   rebuilds; etag is sent as If-None-Match so an unchanged snapshot is a 304.
+   * @returns {Promise<{status: 'ok'|'not-modified'|'skipped'|'aborted', data?: object, etag?: string|null}>}
    */
-  async function requestUsage(tool, timeRange, isUserInitiated = false, customRange = {}) {
+  async function requestUsage(
+    tool,
+    timeRange,
+    isUserInitiated = false,
+    customRange = {},
+    { allowStale = false, etag = null, view = 'full' } = {},
+  ) {
     if (isUserInitiated) {
       if (currentAbortController) {
         currentAbortController.abort();
@@ -122,27 +131,33 @@
       const query = new URLSearchParams({
         tool,
         time_range: timeRange,
-        _ts: String(Date.now()),
       });
+      if (view && view !== 'full') query.set('view', view);
+      if (allowStale) query.set('allow_stale', 'true');
       if (timeRange === 'custom') {
         if (customRange && customRange.start) query.set('start', customRange.start);
         if (customRange && customRange.end) query.set('end', customRange.end);
       }
-      const res = await fetch(`/api/usage?${query.toString()}`, {
-        signal: controller.signal,
-        cache: 'no-store',
-      });
+      const init = { signal: controller.signal, cache: 'no-store' };
+      if (etag) init.headers = { 'If-None-Match': etag };
+      const res = await fetch(`/api/usage?${query.toString()}`, init);
+      if (res.status === 304) {
+        return { status: 'not-modified' };
+      }
       if (!res.ok) {
         const errorText = await res.text();
         throw new Error(`API error ${res.status}: ${errorText}`);
       }
-      // The usage endpoint has no validator. Keep one body for an exact
-      // comparison so a repeated response can reuse the parsed data.
+      // Servers without ETag support always answer 200. Keep one body for an
+      // exact comparison so a repeated response can reuse the parsed data.
       const body = await res.text();
       if (body !== lastUsageResponse?.body) {
         lastUsageResponse = { body, data: JSON.parse(body) };
       }
-      return { status: 'ok', data: lastUsageResponse.data };
+      const responseEtag = res.headers && typeof res.headers.get === 'function'
+        ? res.headers.get('ETag')
+        : null;
+      return { status: 'ok', data: lastUsageResponse.data, etag: responseEtag || null };
     } catch (err) {
       if (err && err.name === 'AbortError') {
         return { status: 'aborted' };
@@ -156,10 +171,54 @@
     }
   }
 
+  /**
+   * Fetch one page of sessions from /api/usage/sessions. The server filters by
+   * the dashboard query and searches (`q`) across every matching session.
+   *
+   * @param {{tool?: string, timeRange?: string, start?: string, end?: string,
+   *   q?: string, offset?: number, limit?: number}} params
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<{sessions: Array, total: number, offset: number, limit: number, timezone?: string}>}
+   *   Rejects on HTTP errors and on abort (AbortError passes through).
+   */
+  async function requestSessions(
+    { tool = 'all', timeRange = '30d', start = '', end = '', q = '', offset = 0, limit = 100 } = {},
+    { signal } = {},
+  ) {
+    const query = new URLSearchParams({
+      tool,
+      time_range: timeRange,
+      offset: String(offset),
+      limit: String(limit),
+    });
+    if (timeRange === 'custom') {
+      if (start) query.set('start', start);
+      if (end) query.set('end', end);
+    }
+    const text = String(q || '').trim();
+    if (text) query.set('q', text);
+    const init = { cache: 'no-store' };
+    if (signal) init.signal = signal;
+    const res = await fetch(`/api/usage/sessions?${query.toString()}`, init);
+    if (!res.ok) {
+      const errorText = await res.text();
+      throw new Error(`API error ${res.status}: ${errorText}`);
+    }
+    const page = await res.json();
+    return {
+      ...page,
+      sessions: Array.isArray(page && page.sessions) ? page.sessions : [],
+      total: Number(page && page.total) || 0,
+      offset: Number(page && page.offset) || 0,
+      limit: Number(page && page.limit) || limit,
+    };
+  }
+
   window.DashboardApi = {
     fetchPricing,
     updatePricingStatus,
     getModelRates,
     requestUsage,
+    requestSessions,
   };
 })();

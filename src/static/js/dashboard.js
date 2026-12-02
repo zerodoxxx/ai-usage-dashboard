@@ -4,11 +4,14 @@
  * theme toggle and UI dispatch. Data fetching lives in api.js, rendering in
  * charts.js / tables.js / analytics.js, shared helpers in utils.js.
  *
- * Load order (see index.html): odometer.js, utils.js, api.js, charts.js,
+ * Load order (see index.html): activity.js, odometer.js, utils.js, api.js, charts.js,
  * tables.js, analytics.js, then this file.
  */
 (function () {
   'use strict';
+
+  // activity.js is always loaded first on the page; harnesses that omit it get an always-active stub.
+  const PageActivity = window.PageActivity || { isActive: () => true, onChange: () => () => {} };
 
   const THEME_KEY = 'aiud.theme';
   const DEFAULT_TIME_RANGE = '30d';
@@ -35,6 +38,15 @@
   const NO_USAGE = 'No usage in this period';
   let hasRenderedOnce = false;
   let lastUsageRender = null;
+  // ETag of the payload currently on screen, keyed by the request that produced it.
+  // Only a payload that finished rendering is committed; sent as If-None-Match by polls.
+  let committedUsage = null;
+  // The dashboard never downloads the full sessions list; the Sessions tab pages its own.
+  const USAGE_VIEW = 'summary';
+
+  function usageValidatorKey(request) {
+    return JSON.stringify([request.tool, request.timeRange, request.start, request.end, USAGE_VIEW]);
+  }
 
   // Global Dashboard State
   const state = {
@@ -48,9 +60,13 @@
     customDraftTool: null,
     autoRefreshInterval: 30000,
     refreshTimer: null,
+    lastFetchAt: null,
+    pendingRender: null,
+    autoRefreshInFlight: false,
     pricingData: null,
     currentUsageData: null,
-    allSessions: [],
+    // The query of the payload on screen; the Sessions tab pages through the same filters.
+    appliedRequest: null,
     searchQuery: '',
     usageRequestGeneration: 0,
     activeUsageRequest: null,
@@ -242,14 +258,17 @@
   /**
    * Fetch usage data from /api/usage?tool=...&time_range=...[&start=...&end=...]
    * @param {boolean} [isUserInitiated=false]
+   * @param {boolean} [allowInactiveRender=false]
+   * @param {boolean} [isPoll=false] scheduled auto-refresh: send allow_stale and the committed ETag
    */
-  async function fetchUsageData(isUserInitiated = false) {
+  async function fetchUsageData(isUserInitiated = false, allowInactiveRender = false, isPoll = false) {
     if (state.customPending) {
       if (isUserInitiated) {
         window.DashboardUtils.showToast('Apply a custom date range before refreshing.', 'info');
       }
       return;
     }
+    if (isUserInitiated) state.pendingRender = null;
 
     // A skipped poll must not supersede the request whose result is still pending.
     // Keep the guard through pricing and rendering, while user requests may abort it.
@@ -278,8 +297,35 @@
         request.timeRange,
         isUserInitiated,
         { start: request.start, end: request.end },
+        {
+          allowStale: isPoll,
+          etag: isPoll && committedUsage && committedUsage.key === usageValidatorKey(request)
+            ? committedUsage.etag
+            : null,
+          view: USAGE_VIEW,
+        },
       );
       if (!isCurrentUsageRequest(generation)) return;
+      if (result.status === 'not-modified') {
+        // The committed render is still current: no decode, pricing or redraw.
+        state.lastFetchAt = Date.now();
+        state.pendingRender = null;
+        if (lastUsageRender && committedUsage) {
+          const data = lastUsageRender.data;
+          const calendarKey = usageCalendarKey(data.timezone);
+          if (lastUsageRender.calendarKey !== calendarKey) {
+            // The day rolled over: redraw the cached payload so date-based views refresh.
+            if (PageActivity.isActive() || allowInactiveRender) {
+              renderUsagePayload(data, request, true, false, committedUsage.etag);
+            }
+          } else {
+            markUsageSynced(data.timezone || '');
+          }
+        } else {
+          markUsageSynced('');
+        }
+        return;
+      }
       if (result.status !== 'ok') {
         // 'skipped' (background poll while fetching) or 'aborted'
         // (superseded by a newer user-initiated fetch): silently exit.
@@ -295,100 +341,14 @@
 
       if (!isCurrentUsageRequest(generation)) return;
 
-      const ctx = {
-        boot: !hasRenderedOnce,
-        queryKey: JSON.stringify([request.tool, request.timeRange, request.start, request.end]),
-        tool: request.tool,
-        timeRange: request.timeRange,
-      };
-      updateStoreHealth(data.store);
-      // Keep badges and calendar labels current even when the data is unchanged.
-      const calendarKey = usageCalendarKey(data.timezone);
-      if (!isUserInitiated && hasUsagePricing && lastUsageRender?.data === data
-        && lastUsageRender.queryKey === ctx.queryKey && lastUsageRender.calendarKey === calendarKey) {
-        markUsageSynced(data.timezone || '');
+      state.lastFetchAt = Date.now();
+      if (!isUserInitiated && !allowInactiveRender && !PageActivity.isActive()) {
+        state.pendingRender = { data, request, hasUsagePricing, isUserInitiated, etag: result.etag || null };
         return;
       }
-
-      lastUsageRender = null;
-      state.currentUsageData = data;
-      state.allSessions = Array.isArray(data.sessions) ? data.sessions : [];
-
-      // Update UI components
-      updateMeter(data.summary || {}, data.analytics || {}, request, ctx);
-      const rangeLabel = describeRangeLabel(request.timeRange, request.start, request.end);
-      const timezoneSuffix = data.timezone ? ` (${data.timezone})` : '';
-      window.DashboardAnalytics.updateAnalytics(data.analytics || {}, data.summary || {}, {
-        analyticsWindowBadge: elements.analyticsWindowBadge,
-        analyticsCallCount: elements.analyticsCallCount,
-        analyticsAvgCost: elements.analyticsAvgCost,
-        analyticsAvgTokens: elements.analyticsAvgTokens,
-        analyticsMonthlyProjection: elements.analyticsMonthlyProjection,
-        analyticsProjectionBasis: elements.analyticsProjectionBasis,
-        analyticsPeakDayCost: elements.analyticsPeakDayCost,
-        analyticsPeakDayDetail: elements.analyticsPeakDayDetail,
-        analyticsActiveDays: elements.analyticsActiveDays,
-        topSessionsTableBody: elements.topSessionsTableBody,
-        comparisonSubtitle: elements.comparisonSubtitle,
-        comparisonContent: elements.comparisonContent,
-        selectedRangeLabel: `${rangeLabel}${timezoneSuffix}`,
-        timezone: data.timezone || '',
-      });
-      window.DashboardTables.renderModelLedger(data.models || [], elements.modelLedger);
-      window.DashboardTables.renderModelTable(data.models || [], {
-        tbody: elements.modelsTableBody,
-        countBadge: elements.modelsCountBadge,
-        pricingData: state.pricingData,
-        unpricedBanner: elements.unpricedBanner,
-      });
-      window.DashboardTables.renderSessionsTable(state.allSessions, state.searchQuery, {
-        tbody: elements.sessionsTableBody,
-        countBadge: elements.sessionsCountBadge,
-        timezone: data.timezone || '',
-      });
-      try {
-        window.DashboardCharts.updateCharts(data, ctx);
-      } catch (chartErr) {
-        // A chart failure must not take down the meter, ledger and tables.
-        console.error('Failed to render charts:', chartErr);
-      }
-
-      if (window.DashboardMilestones && typeof window.DashboardMilestones.update === 'function') {
-        try {
-          window.DashboardMilestones.update(data, ctx);
-        } catch (featureErr) {
-          console.error('Failed to update milestones:', featureErr);
-        }
-      }
-      if (window.DashboardReceipt && typeof window.DashboardReceipt.update === 'function') {
-        try {
-          window.DashboardReceipt.update(data, ctx);
-          if (elements.storeHealthBanner && !elements.storeHealthBanner.hidden) {
-            const receipt = document.getElementById('receipt');
-            if (receipt) receipt.hidden = true;
-          }
-        } catch (featureErr) {
-          console.error('Failed to update receipt:', featureErr);
-        }
-      }
-      if (window.DashboardSkyline && typeof window.DashboardSkyline.update === 'function') {
-        try {
-          window.DashboardSkyline.update(data, ctx);
-        } catch (featureErr) {
-          console.error('Failed to update skyline:', featureErr);
-        }
-      }
-      if (window.DashboardLinked && typeof window.DashboardLinked.update === 'function') {
-        try {
-          window.DashboardLinked.update(data, ctx);
-        } catch (featureErr) {
-          console.error('Failed to update linked views:', featureErr);
-        }
-      }
-
-      markUsageSynced(data.timezone || '');
-      hasRenderedOnce = true;
-      lastUsageRender = { data, queryKey: ctx.queryKey, calendarKey };
+      state.pendingRender = null;
+      renderUsagePayload(data, request, hasUsagePricing, isUserInitiated, result.etag || null);
+      refreshSessionsAfterUsage();
     } catch (err) {
       if (!isCurrentUsageRequest(generation)) return;
       console.warn('Failed to fetch usage metrics:', err);
@@ -403,6 +363,104 @@
     } finally {
       if (state.activeUsageRequest === generation) state.activeUsageRequest = null;
     }
+  }
+
+
+  function renderUsagePayload(data, request, hasUsagePricing, isUserInitiated, etag = null) {
+    const ctx = {
+      boot: !hasRenderedOnce,
+      queryKey: JSON.stringify([request.tool, request.timeRange, request.start, request.end]),
+      tool: request.tool,
+      timeRange: request.timeRange,
+    };
+    state.appliedRequest = request;
+    resetSessionsScopeIfChanged(request);
+    updateStoreHealth(data.store);
+    // Keep badges and calendar labels current even when the data is unchanged.
+    const calendarKey = usageCalendarKey(data.timezone);
+    if (!isUserInitiated && hasUsagePricing && lastUsageRender?.data === data
+      && lastUsageRender.queryKey === ctx.queryKey && lastUsageRender.calendarKey === calendarKey) {
+      markUsageSynced(data.timezone || '');
+      committedUsage = etag ? { key: usageValidatorKey(request), etag } : null;
+      return;
+    }
+
+    lastUsageRender = null;
+    committedUsage = null;
+    state.currentUsageData = data;
+
+    // Update UI components
+    updateMeter(data.summary || {}, data.analytics || {}, request, ctx);
+    markUsageSynced(data.timezone || '');
+    const rangeLabel = describeRangeLabel(request.timeRange, request.start, request.end);
+    const timezoneSuffix = data.timezone ? ` (${data.timezone})` : '';
+    window.DashboardAnalytics.updateAnalytics(data.analytics || {}, data.summary || {}, {
+      analyticsWindowBadge: elements.analyticsWindowBadge,
+      analyticsCallCount: elements.analyticsCallCount,
+      analyticsAvgCost: elements.analyticsAvgCost,
+      analyticsAvgTokens: elements.analyticsAvgTokens,
+      analyticsMonthlyProjection: elements.analyticsMonthlyProjection,
+      analyticsProjectionBasis: elements.analyticsProjectionBasis,
+      analyticsPeakDayCost: elements.analyticsPeakDayCost,
+      analyticsPeakDayDetail: elements.analyticsPeakDayDetail,
+      analyticsActiveDays: elements.analyticsActiveDays,
+      topSessionsTableBody: elements.topSessionsTableBody,
+      comparisonSubtitle: elements.comparisonSubtitle,
+      comparisonContent: elements.comparisonContent,
+      selectedRangeLabel: `${rangeLabel}${timezoneSuffix}`,
+      timezone: data.timezone || '',
+    });
+    updateSessionsBadgeFromSummary(data.summary || {});
+    window.DashboardTables.renderModelLedger(data.models || [], elements.modelLedger);
+    window.DashboardTables.renderModelTable(data.models || [], {
+      tbody: elements.modelsTableBody,
+      countBadge: elements.modelsCountBadge,
+      pricingData: state.pricingData,
+      unpricedBanner: elements.unpricedBanner,
+    });
+    try {
+      window.DashboardCharts.updateCharts(data, ctx);
+    } catch (chartErr) {
+      // A chart failure must not take down the meter, ledger and tables.
+      console.error('Failed to render charts:', chartErr);
+    }
+
+    if (window.DashboardMilestones && typeof window.DashboardMilestones.update === 'function') {
+      try {
+        window.DashboardMilestones.update(data, ctx);
+      } catch (featureErr) {
+        console.error('Failed to update milestones:', featureErr);
+      }
+    }
+    if (window.DashboardReceipt && typeof window.DashboardReceipt.update === 'function') {
+      try {
+        window.DashboardReceipt.update(data, ctx);
+        if (elements.storeHealthBanner && !elements.storeHealthBanner.hidden) {
+          const receipt = document.getElementById('receipt');
+          if (receipt) receipt.hidden = true;
+        }
+      } catch (featureErr) {
+        console.error('Failed to update receipt:', featureErr);
+      }
+    }
+    if (window.DashboardSkyline && typeof window.DashboardSkyline.update === 'function') {
+      try {
+        window.DashboardSkyline.update(data, ctx);
+      } catch (featureErr) {
+        console.error('Failed to update skyline:', featureErr);
+      }
+    }
+    if (window.DashboardLinked && typeof window.DashboardLinked.update === 'function') {
+      try {
+        window.DashboardLinked.update(data, ctx);
+      } catch (featureErr) {
+        console.error('Failed to update linked views:', featureErr);
+      }
+    }
+
+    hasRenderedOnce = true;
+    lastUsageRender = { data, queryKey: ctx.queryKey, calendarKey };
+    committedUsage = etag ? { key: usageValidatorKey(request), etag } : null;
   }
 
   /* -------------------------------------------------- meter and readout */
@@ -565,17 +623,342 @@
   /**
    * Setup recurring auto-refresh timer
    */
-  function setupAutoRefresh() {
+  function scheduleAutoRefresh(delay) {
     if (state.refreshTimer) {
-      clearInterval(state.refreshTimer);
+      clearTimeout(state.refreshTimer);
       state.refreshTimer = null;
     }
 
-    if (elements.autoRefreshToggle && elements.autoRefreshToggle.checked) {
-      state.refreshTimer = setInterval(() => {
-        fetchUsageData().catch((err) => console.error('Error in auto-refresh fetchUsageData:', err));
-      }, state.autoRefreshInterval);
+    if (!PageActivity.isActive() || !elements.autoRefreshToggle?.checked) return;
+    state.refreshTimer = setTimeout(runAutoRefresh, Math.max(0, delay));
+  }
+
+  async function runAutoRefresh() {
+    state.refreshTimer = null;
+    if (!PageActivity.isActive() || !elements.autoRefreshToggle?.checked) return;
+    if (state.activeUsageRequest !== null || state.autoRefreshInFlight) {
+      scheduleAutoRefresh(1000);
+      return;
     }
+
+    state.autoRefreshInFlight = true;
+    try {
+      await fetchUsageData(false, false, true);
+    } catch (err) {
+      console.error('Error in auto-refresh fetchUsageData:', err);
+    } finally {
+      state.autoRefreshInFlight = false;
+      scheduleAutoRefresh(state.autoRefreshInterval);
+    }
+  }
+
+  function setupAutoRefresh() {
+    if (!PageActivity.isActive()) {
+      if (state.refreshTimer) clearTimeout(state.refreshTimer);
+      state.refreshTimer = null;
+      return;
+    }
+    if (!elements.autoRefreshToggle?.checked) {
+      if (state.refreshTimer) clearTimeout(state.refreshTimer);
+      state.refreshTimer = null;
+      return;
+    }
+    const elapsed = state.lastFetchAt === null ? state.autoRefreshInterval : Date.now() - state.lastFetchAt;
+    scheduleAutoRefresh(state.autoRefreshInterval - elapsed);
+  }
+
+  function handleActivityChange(isActive) {
+    if (state.refreshTimer) clearTimeout(state.refreshTimer);
+    state.refreshTimer = null;
+    if (!isActive) {
+      pauseSessionsWork();
+      return;
+    }
+
+    const refreshEnabled = Boolean(elements.autoRefreshToggle?.checked);
+    const elapsed = state.lastFetchAt === null ? Infinity : Date.now() - state.lastFetchAt;
+    if (refreshEnabled && elapsed >= state.autoRefreshInterval) {
+      state.pendingRender = null;
+      runAutoRefresh();
+      return;
+    }
+
+    if (state.pendingRender) {
+      const pending = state.pendingRender;
+      state.pendingRender = null;
+      try {
+        renderUsagePayload(
+          pending.data,
+          pending.request,
+          pending.hasUsagePricing,
+          pending.isUserInitiated,
+          pending.etag || null,
+        );
+      } catch (err) {
+        console.error('Error rendering deferred usage payload:', err);
+      }
+    }
+    // A completed poll refetches the open Sessions tab itself; otherwise refetch once now.
+    refreshSessionsAfterUsage();
+    setupAutoRefresh();
+  }
+
+  /* ----------------------------------------------------------- sessions tab */
+
+  const SESSIONS_PAGE_SIZE = 100;
+  const SESSIONS_SEARCH_DELAY_MS = 200;
+  const SESSIONS_REFRESH_ERROR = "Couldn't refresh sessions. Showing the last page that loaded.";
+  const SESSIONS_UNAVAILABLE = "Sessions aren't available until usage data loads. Check that the server is running, then refresh.";
+  const SESSIONS_LOAD_ERROR = "Couldn't load sessions. Check that the server is running, then try again.";
+
+  // The Sessions tab owns its request: one in-flight fetch, superseded by a generation counter.
+  const sessionsView = {
+    open: false,
+    offset: 0,
+    total: 0,
+    shown: 0,
+    query: '',
+    scopeKey: null,
+    hasPage: false,
+    shownScope: null,
+    shownOffset: 0,
+    generation: 0,
+    controller: null,
+    timer: null,
+  };
+
+  /** Until the Sessions tab loads a page, the badge shows the summary's session count. */
+  function updateSessionsBadgeFromSummary(summary) {
+    const badge = elements.sessionsCountBadge;
+    if (!badge || sessionsView.hasPage) return;
+    const count = Number(summary.session_count);
+    if (!Number.isFinite(count)) return;
+    badge.textContent = `${window.DashboardUtils.formatInt(count)} ${count === 1 ? 'session' : 'sessions'}`;
+  }
+
+  function sessionsScopeKey(request) {
+    return JSON.stringify([request.tool, request.timeRange, request.start, request.end]);
+  }
+
+  /** New dashboard filters invalidate the shown page and restart from the first one. */
+  function resetSessionsScopeIfChanged(request) {
+    const scopeKey = sessionsScopeKey(request);
+    if (sessionsView.scopeKey === scopeKey) return false;
+    sessionsView.scopeKey = scopeKey;
+    sessionsView.offset = 0;
+    sessionsView.total = 0;
+    sessionsView.shown = 0;
+    sessionsView.hasPage = false;
+    sessionsView.shownScope = null;
+    sessionsView.shownOffset = 0;
+    showSessionsNote(false);
+    return true;
+  }
+
+  function sessionsCanFetch() {
+    return sessionsView.open && PageActivity.isActive() && state.appliedRequest !== null;
+  }
+
+  function setSessionsBusy(busy) {
+    const tbody = elements.sessionsTableBody;
+    if (!tbody || typeof tbody.setAttribute !== 'function') return;
+    if (busy) tbody.setAttribute('aria-busy', 'true');
+    else tbody.removeAttribute('aria-busy');
+  }
+
+  /** Non-blocking note for a failed refresh: the last valid page stays on screen. */
+  function showSessionsNote(visible) {
+    const note = elements.sessionsNote;
+    if (!note) return;
+    note.hidden = !visible;
+    note.textContent = visible ? SESSIONS_REFRESH_ERROR : '';
+  }
+
+  function showSessionsMessage(text) {
+    if (elements.sessionsTableBody) {
+      elements.sessionsTableBody.innerHTML = `<tr><td colspan="7" class="empty-state">${text}</td></tr>`;
+    }
+  }
+
+  function updateSessionsPager(loading = false) {
+    const view = sessionsView;
+    const { sessionsPager, sessionsRange, sessionsPrev, sessionsNext } = elements;
+    if (sessionsPager) sessionsPager.hidden = !view.hasPage || view.total === 0;
+    if (sessionsRange) {
+      const fmt = window.DashboardUtils.formatInt;
+      const first = view.shown > 0 ? view.offset + 1 : 0;
+      sessionsRange.textContent = `${fmt(first)}–${fmt(view.offset + view.shown)} of ${fmt(view.total)}`;
+    }
+    if (sessionsPrev) sessionsPrev.disabled = loading || view.offset <= 0;
+    if (sessionsNext) sessionsNext.disabled = loading || view.offset + SESSIONS_PAGE_SIZE >= view.total;
+  }
+
+  /** Abort the in-flight request and invalidate its result. */
+  function cancelSessionsRequest() {
+    if (sessionsView.controller) {
+      sessionsView.controller.abort();
+      sessionsView.controller = null;
+    }
+    sessionsView.generation += 1;
+    setSessionsBusy(false);
+  }
+
+  /** Adopt the typed search text. Returns true when the server query changed. */
+  function syncSessionsQuery() {
+    if (sessionsView.timer !== null) {
+      clearTimeout(sessionsView.timer);
+      sessionsView.timer = null;
+    }
+    const query = String(state.searchQuery || '').trim();
+    if (query === sessionsView.query) return false;
+    sessionsView.query = query;
+    sessionsView.offset = 0;
+    return true;
+  }
+
+  /** Stop all Sessions work: timers and requests. Used when the tab closes or the page hides. */
+  function pauseSessionsWork() {
+    syncSessionsQuery();
+    cancelSessionsRequest();
+    updateSessionsPager(false);
+  }
+
+  /**
+   * Fetch the current Sessions page for the applied dashboard query. Only runs while
+   * the tab is open and the page is active.
+   * @param {boolean} [navigating=false] a page change: lock the pager until it lands
+   */
+  async function fetchSessions(navigating = false) {
+    if (!sessionsCanFetch()) return;
+    const view = sessionsView;
+    const request = state.appliedRequest;
+    const scopeKey = sessionsScopeKey(request);
+    resetSessionsScopeIfChanged(request);
+    if (!view.hasPage) {
+      showSessionsMessage('Loading sessions');
+      updateSessionsPager(true);
+    } else if (navigating) {
+      updateSessionsPager(true);
+    }
+
+    if (view.controller) view.controller.abort();
+    const controller = new AbortController();
+    view.controller = controller;
+    const generation = ++view.generation;
+    const params = {
+      tool: request.tool,
+      timeRange: request.timeRange,
+      start: request.start,
+      end: request.end,
+      q: view.query,
+      offset: view.offset,
+      limit: SESSIONS_PAGE_SIZE,
+    };
+    const commitKey = JSON.stringify([scopeKey, params.q, params.offset]);
+    // Everything that identifies a result set except its offset.
+    const failedScope = JSON.stringify([scopeKey, params.q]);
+    setSessionsBusy(true);
+
+    let page;
+    try {
+      page = await window.DashboardApi.requestSessions(params, { signal: controller.signal });
+    } catch (err) {
+      if (generation !== view.generation) return;
+      if (err && err.name === 'AbortError') return;
+      view.controller = null;
+      setSessionsBusy(false);
+      console.warn('Failed to fetch sessions:', err);
+      if (view.hasPage && view.shownScope === failedScope) {
+        // A refresh or Prev/Next failed for the page's own filters and search, whatever its
+        // offset: keep the valid page, restore its offset and say so inline.
+        view.offset = view.shownOffset;
+        showSessionsNote(true);
+        updateSessionsPager(false);
+        return;
+      }
+      view.hasPage = false;
+      view.shownScope = null;
+      view.total = 0;
+      view.shown = 0;
+      showSessionsNote(false);
+      showSessionsMessage(SESSIONS_LOAD_ERROR);
+      updateSessionsPager(false);
+      return;
+    }
+
+    // A newer request, a closed tab or changed filters/search make this page stale.
+    if (generation !== view.generation || !sessionsCanFetch()) return;
+    const currentKey = JSON.stringify([sessionsScopeKey(state.appliedRequest), view.query, view.offset]);
+    if (currentKey !== commitKey) return;
+    view.controller = null;
+    setSessionsBusy(false);
+
+    const lastOffset = Math.floor(Math.max(page.total - 1, 0) / SESSIONS_PAGE_SIZE) * SESSIONS_PAGE_SIZE;
+    if (page.sessions.length === 0 && page.total > 0 && lastOffset < view.offset) {
+      // Rows were removed beneath the current page: step back to the last page that exists.
+      view.offset = lastOffset;
+      await fetchSessions(navigating);
+      return;
+    }
+
+    view.total = page.total;
+    view.offset = page.offset;
+    view.shown = page.sessions.length;
+    view.hasPage = true;
+    view.shownOffset = view.offset;
+    view.shownScope = failedScope;
+    showSessionsNote(false);
+    window.DashboardTables.renderSessionsTable(page, {
+      tbody: elements.sessionsTableBody,
+      countBadge: elements.sessionsCountBadge,
+      searchQuery: view.query,
+    });
+    updateSessionsPager(false);
+    if (navigating) {
+      const scroller = elements.sessionsTableBody && elements.sessionsTableBody.closest
+        && elements.sessionsTableBody.closest('.table-scroll');
+      if (scroller) scroller.scrollTop = 0;
+    }
+  }
+
+  /** Refetch the open Sessions tab after the dashboard summary settled (rendered). */
+  function refreshSessionsAfterUsage() {
+    if (!sessionsCanFetch()) return;
+    fetchSessions().catch((err) => console.error('Error refreshing sessions:', err));
+  }
+
+  function setSessionsOpen(open) {
+    if (sessionsView.open === open) return;
+    sessionsView.open = open;
+    if (!open) {
+      pauseSessionsWork();
+      return;
+    }
+    syncSessionsQuery();
+    if (state.appliedRequest === null) {
+      // Usage hasn't loaded (yet): say so; the next settled usage fetch loads the page.
+      showSessionsMessage(SESSIONS_UNAVAILABLE);
+      return;
+    }
+    fetchSessions().catch((err) => console.error('Error fetching sessions:', err));
+  }
+
+  function onSessionsSearchInput(value) {
+    state.searchQuery = value;
+    if (sessionsView.timer !== null) clearTimeout(sessionsView.timer);
+    sessionsView.timer = setTimeout(() => {
+      sessionsView.timer = null;
+      if (!syncSessionsQuery()) return;
+      fetchSessions().catch((err) => console.error('Error searching sessions:', err));
+    }, SESSIONS_SEARCH_DELAY_MS);
+  }
+
+  function goToSessionsPage(direction) {
+    const view = sessionsView;
+    const offset = view.offset + direction * SESSIONS_PAGE_SIZE;
+    if (offset < 0 || offset >= view.total) return;
+    view.offset = offset;
+    fetchSessions(true).catch((err) => console.error('Error changing sessions page:', err));
   }
 
   /* ------------------------------------------------ custom range popover */
@@ -689,6 +1072,7 @@
    * Attach all DOM event listeners
    */
   function setupEventListeners() {
+    PageActivity.onChange(handleActivityChange);
     setupToolFilter();
 
     // Time range dropdown switch
@@ -797,16 +1181,15 @@
       });
     }
 
-    // Sessions search input
+    // Sessions search: debounced, answered by the server across every matching session
     if (elements.sessionsSearch) {
-      elements.sessionsSearch.addEventListener('input', (e) => {
-        state.searchQuery = e.target.value;
-        window.DashboardTables.renderSessionsTable(state.allSessions, state.searchQuery, {
-          tbody: elements.sessionsTableBody,
-          countBadge: elements.sessionsCountBadge,
-          timezone: state.currentUsageData?.timezone || '',
-        });
-      });
+      elements.sessionsSearch.addEventListener('input', (e) => onSessionsSearchInput(e.target.value));
+    }
+    if (elements.sessionsPrev) {
+      elements.sessionsPrev.addEventListener('click', () => goToSessionsPage(-1));
+    }
+    if (elements.sessionsNext) {
+      elements.sessionsNext.addEventListener('click', () => goToSessionsPage(1));
     }
 
     setupDetailsTabs();
@@ -839,6 +1222,7 @@
         const panel = document.getElementById(item.getAttribute('aria-controls'));
         if (panel) panel.hidden = !selected;
       });
+      setSessionsOpen(tab.getAttribute('aria-controls') === 'panel-sessions');
     };
 
     tabs.forEach((tab, index) => {
@@ -919,6 +1303,11 @@
     elements.sessionsCountBadge = document.getElementById('sessions-count-badge');
     elements.sessionsSearch = document.getElementById('sessions-search');
     elements.sessionsTableBody = document.getElementById('sessions-table-body');
+    elements.sessionsNote = document.getElementById('sessions-note');
+    elements.sessionsPager = document.getElementById('sessions-pager');
+    elements.sessionsRange = document.getElementById('sessions-range');
+    elements.sessionsPrev = document.getElementById('sessions-prev');
+    elements.sessionsNext = document.getElementById('sessions-next');
   }
 
   /**
@@ -932,7 +1321,7 @@
 
     // Usage includes the matching pricing catalog on current servers.
     try {
-      await fetchUsageData();
+      await fetchUsageData(false, true);
     } catch (err) {
       console.error('Initial fetchUsageData error:', err);
     }

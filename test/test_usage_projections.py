@@ -1,0 +1,255 @@
+"""Library summary and session-page contracts against the SQLite store."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock
+
+import pytest
+
+from src.parsers import aggregator
+from src.parsers.contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession
+from src.usage_store import write_usage_sessions
+
+NOW = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
+RECENT = datetime(2026, 9, 30, 12, tzinfo=timezone.utc)
+TIE = datetime(2026, 9, 15, 6, tzinfo=timezone.utc)
+CUSTOM_DATES = {"start": "2026-09-14", "end": "2026-09-16"}
+
+
+def _session(
+    tool: str,
+    session_id: str,
+    calls: list[tuple[datetime, float | None]],
+    *,
+    title: str | None = None,
+    model: str = "gpt-6-luna",
+) -> UsageSession:
+    def usage(count: int) -> TokenUsage:
+        return TokenUsage(input_tokens=100 * count, output_tokens=10 * count, total_tokens=110 * count)
+
+    events = [
+        UsageEvent(
+            timestamp=timestamp,
+            model=model,
+            usage=usage(1),
+            event_id=f"{session_id}-{index}",
+            cost=CostEstimate(reported_usd=cost, source="reported") if cost is not None else None,
+        )
+        for index, (timestamp, cost) in enumerate(calls)
+    ]
+    return UsageSession(
+        id=session_id,
+        tool=tool,
+        model=model,
+        title=title or session_id,
+        created_at=calls[0][0],
+        activity_at=calls[-1][0],
+        events=events,
+        usage=usage(len(events)),
+        call_count=len(events),
+    )
+
+
+@pytest.fixture
+def seeded_store(monkeypatch):
+    class Clock(datetime):
+        current = NOW
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz) if tz is not None else cls.current.replace(tzinfo=None)
+
+    monkeypatch.setattr(aggregator, "datetime", Clock)
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "Asia/Kolkata")
+    write_usage_sessions("codex", [
+        _session(
+            "codex",
+            f"session-{index:03}",
+            [(RECENT - timedelta(minutes=index), 0.125)],
+            title="Archive needle" if index == 119 else f"Recent {index}",
+        )
+        for index in range(120)
+    ] + [
+        _session("codex", "range-spanning", [
+            (datetime(2026, 9, 13, 18, 29, tzinfo=timezone.utc), 0.1),
+            (datetime(2026, 9, 13, 18, 30, tzinfo=timezone.utc), 0.2),
+            (TIE, 0.3),
+            (datetime(2026, 9, 16, 18, 30, tzinfo=timezone.utc), 0.4),
+        ]),
+        _session("codex", "range-tie", [(TIE, 0.25)]),
+        _session("codex", "older", [(datetime(2026, 8, 20, tzinfo=timezone.utc), 0.125)]),
+    ])
+    write_usage_sessions("claude-code", [
+        _session("claude-code", "claude-recent", [(RECENT + timedelta(minutes=1), 0.5)]),
+        _session("claude-code", "claude-tie", [(TIE, 0.25)]),
+    ])
+    write_usage_sessions("antigravity", [
+        _session("antigravity", "unpriced", [(RECENT - timedelta(minutes=5), None)], model="projection-test-model"),
+    ])
+    return Clock
+
+
+@pytest.mark.parametrize(("time_range", "dates", "group_order"), [
+    ("all", {}, [("antigravity", ""), ("claude-code", "claude"), ("codex", "")]),
+    ("7d", {}, [("claude-code", "claude"), ("antigravity", ""), ("codex", "")]),
+    ("custom", CUSTOM_DATES, [("claude-code", "claude"), ("codex", "")]),
+])
+def test_summary_matches_full_except_session_projection(monkeypatch, seeded_store, time_range, dates, group_order):
+    read = Mock(wraps=aggregator._read_priced_sessions)
+    aggregate = Mock(wraps=aggregator._aggregate_usage_history)
+    copy = Mock(wraps=aggregator.deepcopy)
+    monkeypatch.setattr(aggregator, "_read_priced_sessions", read)
+    monkeypatch.setattr(aggregator, "_aggregate_usage_history", aggregate)
+    monkeypatch.setattr(aggregator, "deepcopy", copy)
+
+    summary = aggregator.get_tool_usage(time_range=time_range, include_sessions=False, **dates)
+    if time_range != "7d":
+        copy.assert_called_once()
+        assert "sessions" not in copy.call_args.args[0]
+    full = aggregator.get_tool_usage(time_range=time_range, **dates)
+
+    assert "sessions" not in summary
+    assert "tool_costs" not in full
+    assert {key: value for key, value in summary.items() if key != "tool_costs"} == {
+        key: value for key, value in full.items() if key != "sessions"
+    }
+    assert summary["analytics"]["top_sessions"]
+    assert [(row["tool"], row["provider"]) for row in summary["tool_costs"]] == group_order
+    for row in summary["tool_costs"]:
+        assert type(row["cost_cached_usd"]) is float
+        assert row["cost_cached_usd"] == sum(
+            session["cost_cached_usd"] for session in full["sessions"]
+            if (session["tool"], session.get("provider", "")) == (row["tool"], row["provider"])
+        )
+
+    assert json.dumps(aggregator.get_tool_usage(time_range=time_range, include_sessions=True, **dates)) == json.dumps(full)
+    full_key = aggregator.usage_cache_key(time_range=time_range, **dates)
+    summary_key = aggregator.usage_cache_key(time_range=time_range, include_sessions=False, **dates)
+    assert full_key is not None and summary_key is not None
+    assert full_key.view != summary_key.view
+    assert full_key.store == summary_key.store
+    read.assert_called_once()
+
+    if time_range != "7d":
+        seeded_store.current += timedelta(minutes=1)
+        after = aggregator.get_tool_usage(time_range=time_range, include_sessions=False, **dates)
+        assert after["tool_costs"] == summary["tool_costs"]
+        assert aggregate.call_count == (1 if time_range == "all" else 2)
+        if time_range == "all":
+            assert after["analytics"]["window_end"] != summary["analytics"]["window_end"]
+
+
+def test_sessions_search_matches_beyond_first_page(seeded_store):
+    first = aggregator.get_tool_sessions("openai-codex")
+    assert first["tool"] == "codex"
+    assert first["time_range"] == "30d"
+    assert first["timezone"] == "Asia/Kolkata"
+    assert first["total"] == 122
+    assert len(first["sessions"]) == first["limit"] == 100
+    assert "session-119" not in {row["id"] for row in first["sessions"]}
+
+    for query in ("  aRcHiVe nEEDLE  ", "SESSION-119"):
+        found = aggregator.get_tool_sessions("codex", q=query, limit=1)
+        assert found["total"] == 1
+        assert [row["id"] for row in found["sessions"]] == ["session-119"]
+
+    second_match = aggregator.get_tool_sessions(q=" CLAUDE-CODE ", offset=1, limit=1)
+    assert second_match["total"] == 2
+    assert (second_match["offset"], second_match["limit"]) == (1, 1)
+    assert [row["id"] for row in second_match["sessions"]] == ["claude-tie"]
+    by_model = aggregator.get_tool_sessions(q="TEST-MODEL")
+    assert [row["id"] for row in by_model["sessions"]] == ["unpriced"]
+
+
+def test_sessions_page_matches_full_custom_slice_and_order(seeded_store):
+    full = aggregator.get_tool_usage(time_range="custom", **CUSTOM_DATES)
+    page = aggregator.get_tool_sessions(time_range="CUSTOM", offset=1, limit=2, **CUSTOM_DATES)
+
+    assert set(page) == {"tool", "time_range", "timezone", "sessions", "total", "offset", "limit"}
+    assert page["time_range"] == full["time_range"] == "custom"
+    assert page["timezone"] == full["timezone"] == "Asia/Kolkata"
+    assert page["total"] == len(full["sessions"]) == 3
+    assert page["sessions"] == full["sessions"][1:3]
+    assert [session["id"] for session in full["sessions"]] == ["claude-tie", "range-spanning", "range-tie"]
+    spanning, tied = page["sessions"]
+    assert spanning["activity_at"] == tied["activity_at"] == "2026-09-15T11:30:00+05:30"
+    assert spanning["call_count"] == 2
+    assert spanning["cost_cached_usd"] == 0.5
+    assert not {"usage_events", "_usage_bounds"} & spanning.keys()
+
+
+def test_sessions_page_skips_dashboard_aggregation(monkeypatch, seeded_store):
+    aggregate = Mock(side_effect=AssertionError("Session pages must skip dashboard aggregation"))
+    copy = Mock(wraps=aggregator.deepcopy)
+    monkeypatch.setattr(aggregator, "_aggregate_usage_history", aggregate)
+    monkeypatch.setattr(aggregator, "deepcopy", copy)
+
+    page = aggregator.get_tool_sessions(time_range="all", limit=2)
+    assert page["total"] == 126
+    aggregate.assert_not_called()
+    assert copy.call_count == 2
+    for call in copy.call_args_list:
+        assert not {"usage_events", "_usage_bounds"} & call.args[0].keys()
+    page["sessions"][0]["metadata"]["page_test"] = "mutated"
+    fresh = aggregator.get_tool_sessions(time_range="all", limit=1)
+    assert "page_test" not in fresh["sessions"][0]["metadata"]
+
+
+@pytest.fixture
+def two_store_sources(monkeypatch):
+    from src.parsers.store_source import claude_store_source, codex_store_source
+
+    write_usage_sessions("codex", [_session("codex", "codex-1", [(RECENT, None)], model="gpt-6-luna")])
+    write_usage_sessions("claude-code", [_session("claude-code", "claude-1", [(RECENT, None)], model="claude-test-model")])
+    monkeypatch.setattr(aggregator, "_SESSION_ENTRY_CACHE", {})
+    catalog = aggregator.PRICING_CATALOG
+    monkeypatch.setattr(catalog, "_version", catalog._version)  # restored after the test
+    return [codex_store_source(), claude_store_source()]
+
+
+def _bump_catalog() -> None:
+    aggregator.PRICING_CATALOG._version += 1
+
+
+def test_incremental_read_accepts_the_last_allowed_repricing_pass(monkeypatch, two_store_sources):
+    fetches = Mock(wraps=aggregator._fetch_stale_sessions)
+    monkeypatch.setattr(aggregator, "_fetch_stale_sessions", fetches)
+    real_apply = aggregator.apply_used_model_rates
+
+    def apply(models):
+        real_apply(models)
+        # Fetches 2..5 each supersede the other chunk's pricing context; fetch 6 is the final allowed pass and settles.
+        if models and 2 <= fetches.call_count <= 1 + aggregator._MAX_PRICING_PASSES:
+            _bump_catalog()
+
+    monkeypatch.setattr(aggregator, "apply_used_model_rates", apply)
+
+    result = aggregator._read_priced_sessions_incremental(two_store_sources)
+
+    assert result is not None
+    assert {session["id"] for session in result} == {"codex-1", "claude-1"}
+    assert fetches.call_count == 2 + aggregator._MAX_PRICING_PASSES
+
+
+def test_incremental_read_learns_models_up_front_across_sources(monkeypatch, two_store_sources):
+    fetches = Mock(wraps=aggregator._fetch_stale_sessions)
+    monkeypatch.setattr(aggregator, "_fetch_stale_sessions", fetches)
+    real_apply = aggregator.apply_used_model_rates
+    discovered: set[str] = set()
+
+    def apply(models):
+        real_apply(models)
+        new = {model for _provider, model in models} - discovered
+        if new:
+            discovered.update(new)
+            _bump_catalog()  # a newly discovered model changes the catalog
+
+    monkeypatch.setattr(aggregator, "apply_used_model_rates", apply)
+
+    result = aggregator._read_priced_sessions_incremental(two_store_sources)
+
+    assert result is not None
+    assert len(result) == 2
+    assert fetches.call_count == 2  # one fetch per stale session, no repricing pass

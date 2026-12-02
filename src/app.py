@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -14,16 +15,18 @@ from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
-from typing import Any, NamedTuple
+from time import monotonic
+from typing import Annotated, Any, Literal, NamedTuple
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import TypeAdapter
 from starlette.responses import Response
 
-from src.parsers.aggregator import UsageCacheKey, get_tool_usage, usage_cache_key
-from src.pricing import active_pricing_payload, pricing_metadata, refresh_pricing
+from src.parsers.aggregator import UsageCacheKey, get_tool_sessions, get_tool_usage, usage_cache_key
+from src.pricing import active_pricing_payload, pricing_metadata
+from src.pricing import schedule_pricing_refresh as refresh_pricing  # Existing app-level test hook.
 from src.t3_agy_usage import T3AntigravityCapture
 
 logger = logging.getLogger(__name__)
@@ -40,106 +43,279 @@ NO_STORE_HEADERS = {
 }
 
 
+class _UsageBody(NamedTuple):
+    body: bytes
+    etag: str
+
+
 class _UsageResponse(NamedTuple):
     key: UsageCacheKey
     pricing_metadata: dict[str, Any]
     body: bytes
+    etag: str
 
 
-_UsageQuery = tuple[str, str, str | None, str | None]
+_UsageQuery = tuple[str, str, str | None, str | None, bool]
 _USAGE_RESPONSE_CACHE: OrderedDict[tuple[Any, ...], _UsageResponse] = OrderedDict()
 _USAGE_RESPONSE_CACHE_LOCK = RLock()
 _USAGE_RESPONSE_CACHE_LIMIT = 16
-_USAGE_RESPONSE_JOBS: dict[tuple[Any, ...], Future[bytes]] = {}
+_USAGE_RESPONSE_CACHE_BYTES = 64 * 1024 * 1024
+_USAGE_RESPONSE_JOBS: dict[tuple[Any, ...], _UsageJob] = {}
+_USAGE_BUILD_ATTEMPTS = 3
+_USAGE_REFRESH_BACKOFF_SECONDS = 60.0
+_USAGE_REFRESH_FAILURES: dict[tuple[Any, ...], float] = {}
 _USAGE_REFRESH_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="usage-refresh")
 _USAGE_RESPONSE_JSON = TypeAdapter(dict[str, Any])
+_USAGE_ETAG_TAG_RE = re.compile(r'(?:W/)?("[^"]*")')
 _DEFAULT_USAGE_TIME_RANGE = "30d"
 _T3_AGY_SYNC_INTERVAL_SECONDS = 30
 
 
-def _build_usage_response(query: _UsageQuery, key: UsageCacheKey | None) -> bytes:
-    tool, time_range, start, end = query
-    payload = get_tool_usage(tool, time_range=time_range, start=start, end=end)
+def _usage_etag(body: bytes) -> str:
+    """Strong validator for one serialized body; computed once when the body is built."""
+    return f'"sha256-{hashlib.sha256(body).hexdigest()[:32]}"'
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """Weak comparison of an If-None-Match header against one entity tag (RFC 9110 13.1.2)."""
+    if if_none_match is None:
+        return False
+    if if_none_match.strip() == "*":
+        return True
+    # Tags are quoted and may contain commas, so match whole quoted strings instead of splitting.
+    return etag in {match.group(1) for match in _USAGE_ETAG_TAG_RE.finditer(if_none_match)}
+
+
+def _cache_usage_response(entry: _UsageResponse) -> None:
+    view = entry.key.view
+    with _USAGE_RESPONSE_CACHE_LOCK:
+        # The prior entry must survive an oversize body so allow_stale polls still have a body to serve.
+        if len(entry.body) > _USAGE_RESPONSE_CACHE_BYTES:
+            return
+
+        _USAGE_RESPONSE_CACHE.pop(view, None)
+        _USAGE_RESPONSE_CACHE[view] = entry
+        body_bytes = sum(len(item.body) for item in _USAGE_RESPONSE_CACHE.values())
+        while len(_USAGE_RESPONSE_CACHE) > _USAGE_RESPONSE_CACHE_LIMIT or body_bytes > _USAGE_RESPONSE_CACHE_BYTES:
+            # Prefer retaining views that are serving stale data during refresh.
+            oldest = next(key for key in _USAGE_RESPONSE_CACHE if key != view)
+            victim = next(
+                (key for key in _USAGE_RESPONSE_CACHE if key != view and key not in _USAGE_RESPONSE_JOBS),
+                oldest,
+            )
+            body_bytes -= len(_USAGE_RESPONSE_CACHE.pop(victim).body)
+
+
+class _RevisionChanged(Exception):
+    """The store or pricing changed while a response was being built; retry."""
+
+
+def _pricing_provenance(metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Pricing source details, without the per-model rates that discovery updates."""
+    meta = pricing_metadata() if metadata is None else metadata
+    return {name: value for name, value in meta.items() if name != "models"}
+
+
+class _UsageJob(Future):
+    """Single-flight rebuild of one view, tagged with the inputs it is building."""
+
+    def __init__(self, key: UsageCacheKey, provenance: dict[str, Any]) -> None:
+        super().__init__()
+        self.key = key
+        self.provenance = provenance
+
+
+def _same_revision(
+    left: UsageCacheKey, left_provenance: dict[str, Any], right: UsageCacheKey, right_provenance: dict[str, Any],
+) -> bool:
+    """Whether two snapshots describe the same store and pricing revision.
+
+    The minute is excluded: time-dependent parts were computed during the build.
+    A catalog version bump alone is the aggregation discovering models used
+    locally, which it prices consistently. A change of pricing provenance (a
+    refresh) or of the store signature (including the WAL) is a real revision change.
+    """
+    return left.store == right.store and left_provenance == right_provenance
+
+
+def _build_usage_response(
+    query: _UsageQuery, key: UsageCacheKey | None, provenance: dict[str, Any] | None = None,
+    *, final_attempt: bool = False,
+) -> tuple[_UsageBody, _UsageResponse | None]:
+    """Build one response; the entry is None when it must not be cached.
+
+    When the store or pricing moved during the build this raises _RevisionChanged,
+    except on the final attempt: under sustained writes a rebuild may never see a
+    quiet store, so the self-consistent snapshot is returned and cached under its
+    start key, which no longer matches the current key (polls may serve it; the
+    next fresh request rebuilds).
+    """
+    tool, time_range, start, end, include_sessions = query
+    payload = get_tool_usage(
+        tool, time_range=time_range, start=start, end=end, include_sessions=include_sessions,
+    )
     # Aggregation can discover models and update the active rates.
     payload["pricing"] = active_pricing_payload(refresh=False)
     body = _USAGE_RESPONSE_JSON.dump_json(payload)
+    usage = _UsageBody(body, _usage_etag(body))
     store = payload.get("store", {})
-    if key is not None and store.get("database_exists") and store.get("readable"):
-        final_key = usage_cache_key(*query)
-        if final_key is not None and final_key.view == key.view:
-            # Use the discovered pricing revision. Keep the starting store
-            # signature and minute so changes during aggregation are retried.
-            entry = _UsageResponse(key._replace(pricing=final_key.pricing), payload["pricing"]["__meta__"], body)
-            with _USAGE_RESPONSE_CACHE_LOCK:
-                _USAGE_RESPONSE_CACHE[key.view] = entry
-                _USAGE_RESPONSE_CACHE.move_to_end(key.view)
-    return body
+    if key is None or provenance is None or not (store.get("database_exists") and store.get("readable")):
+        return usage, None
+    final_key = usage_cache_key(*query[:4], include_sessions=include_sessions)
+    if final_key is None or final_key.view != key.view:
+        return usage, None
+    if not final_attempt and not _same_revision(
+        key, provenance, final_key, _pricing_provenance(payload["pricing"]["__meta__"]),
+    ):
+        raise _RevisionChanged
+    # Use the discovered pricing version; keep the starting store and minute.
+    entry = _UsageResponse(key._replace(pricing=final_key.pricing), payload["pricing"]["__meta__"], body, usage.etag)
+    return usage, entry
+
+
+def _build_stable_usage_response(
+    query: _UsageQuery, key: UsageCacheKey, job: _UsageJob, *, background: bool,
+) -> tuple[_UsageBody, _UsageResponse | None]:
+    for attempt in range(_USAGE_BUILD_ATTEMPTS):
+        # A queued refresh may start after another write or minute rollover, and
+        # a retry must start from the revision that invalidated the last build.
+        if attempt or background:
+            current_key = usage_cache_key(*query[:4], include_sessions=query[4])
+            if current_key is None:
+                return _build_usage_response(query, None)
+            if current_key.view == key.view:
+                key = current_key
+        job.key = key
+        job.provenance = provenance = _pricing_provenance()
+        try:
+            return _build_usage_response(
+                query, key, provenance, final_attempt=attempt == _USAGE_BUILD_ATTEMPTS - 1,
+            )
+        except _RevisionChanged:
+            continue
+    raise AssertionError("unreachable: the final attempt always returns")
+
+
+def _finish_usage_job(view: tuple[Any, ...], entry: _UsageResponse | None = None) -> None:
+    # Publish and release the slot together so waiters always observe completion.
+    with _USAGE_RESPONSE_CACHE_LOCK:
+        _USAGE_RESPONSE_JOBS.pop(view, None)
+        if entry is not None:
+            _USAGE_REFRESH_FAILURES.pop(view, None)
+            try:
+                _cache_usage_response(entry)
+            except Exception:
+                logger.exception("Could not cache the usage response; serving it uncached")
+
+
+def _note_refresh_failure(view: tuple[Any, ...]) -> None:
+    with _USAGE_RESPONSE_CACHE_LOCK:
+        now = monotonic()
+        for stale in [v for v, at in _USAGE_REFRESH_FAILURES.items() if now - at >= _USAGE_REFRESH_BACKOFF_SECONDS]:
+            del _USAGE_REFRESH_FAILURES[stale]
+        _USAGE_REFRESH_FAILURES[view] = now
+
+
+def _in_refresh_backoff(view: tuple[Any, ...]) -> bool:
+    failed_at = _USAGE_REFRESH_FAILURES.get(view)
+    return failed_at is not None and monotonic() - failed_at < _USAGE_REFRESH_BACKOFF_SECONDS
 
 
 def _run_usage_response_job(
-    query: _UsageQuery, key: UsageCacheKey, job: Future[bytes], *, background: bool = False,
+    query: _UsageQuery, key: UsageCacheKey, job: _UsageJob, *, background: bool = False,
 ) -> None:
+    view = key.view
+    body = entry = failure = None
     try:
-        try:
-            # A queued refresh may start after another write or minute rollover.
-            current_key = usage_cache_key(*query) if background else key
-            if current_key is not None and current_key.view == key.view:
-                key = current_key
-            body = _build_usage_response(query, key)
-        finally:
-            with _USAGE_RESPONSE_CACHE_LOCK:
-                del _USAGE_RESPONSE_JOBS[key.view]
-                if len(_USAGE_RESPONSE_CACHE) > _USAGE_RESPONSE_CACHE_LIMIT:
-                    # A view being refreshed must keep serving its cached body.
-                    for view in _USAGE_RESPONSE_CACHE:
-                        if view not in _USAGE_RESPONSE_JOBS:
-                            del _USAGE_RESPONSE_CACHE[view]
-                            break
+        body, entry = _build_stable_usage_response(query, key, job, background=background)
     except BaseException as exc:
-        if background:
-            logger.exception("Usage cache refresh failed for tool=%s time_range=%s", *query[:2])
-        job.set_exception(exc)
-        if not isinstance(exc, Exception):
-            raise
-    else:
-        job.set_result(body)
+        failure = exc
+    try:
+        _finish_usage_job(view, entry)
+    except BaseException as exc:
+        failure = failure or exc
+    finally:
+        # Waiters must always observe completion, whatever happens below.
+        try:
+            if failure is not None and background:
+                logger.error(
+                    "Usage cache refresh failed for tool=%s time_range=%s", *query[:2], exc_info=failure,
+                )
+                _note_refresh_failure(view)
+        finally:
+            if failure is None:
+                job.set_result(body)
+            else:
+                job.set_exception(failure)
+    if failure is not None and not isinstance(failure, Exception):
+        raise failure
 
 
-def _get_usage_response(tool: str, time_range: str, start: str | None = None, end: str | None = None) -> bytes:
+def _get_usage_response(
+    tool: str, time_range: str, start: str | None = None, end: str | None = None,
+    *, allow_stale: bool = False, include_sessions: bool = True,
+) -> bytes:
+    """Return the serialized usage response; see ``_get_usage_body``."""
+    return _get_usage_body(
+        tool, time_range, start, end, allow_stale=allow_stale, include_sessions=include_sessions,
+    ).body
+
+
+def _get_usage_body(
+    tool: str, time_range: str, start: str | None = None, end: str | None = None,
+    *, allow_stale: bool = False, include_sessions: bool = True,
+) -> _UsageBody:
+    """Return the serialized usage response together with its ETag.
+
+    Only ``allow_stale`` callers (automatic polls) may receive a previously
+    validated body while one background rebuild runs. Everyone else waits for
+    data computed against the current store and pricing revision. A rebuild
+    that fails in the background is not retried for polls for a minute.
+    ``include_sessions=False`` serves the summary view, cached separately.
+    The ETag always describes the returned body, including a stale one.
+    """
     refresh_pricing()
-    query = (tool, time_range, start, end)
-    key = usage_cache_key(*query)
-    if key is None:
-        return _build_usage_response(query, key)
+    query = (tool, time_range, start, end, include_sessions)
+    for waits_left in (1, 0):
+        key = usage_cache_key(*query[:4], include_sessions=include_sessions)
+        if key is None:
+            return _build_usage_response(query, None)[0]
 
-    # Provenance can change even when the pricing catalog version does not.
-    metadata = pricing_metadata()
-    with _USAGE_RESPONSE_CACHE_LOCK:
-        cached = _USAGE_RESPONSE_CACHE.get(key.view)
-        if cached is not None:
-            _USAGE_RESPONSE_CACHE.move_to_end(key.view)
-            if cached.key == key and cached.pricing_metadata == metadata:
-                return cached.body
-        job = _USAGE_RESPONSE_JOBS.get(key.view)
-        start_job = job is None
-        if job is None:
-            job = Future()
-            _USAGE_RESPONSE_JOBS[key.view] = job
+        # Provenance can change even when the pricing catalog version does not.
+        metadata = pricing_metadata()
+        with _USAGE_RESPONSE_CACHE_LOCK:
+            cached = _USAGE_RESPONSE_CACHE.get(key.view)
+            if cached is not None:
+                _USAGE_RESPONSE_CACHE.move_to_end(key.view)
+                if cached.key == key and cached.pricing_metadata == metadata:
+                    return _UsageBody(cached.body, cached.etag)
+            job = _USAGE_RESPONSE_JOBS.get(key.view)
+            if allow_stale and cached is not None and job is None and _in_refresh_backoff(key.view):
+                return _UsageBody(cached.body, cached.etag)
+            start_job = job is None
+            if job is None:
+                job = _USAGE_RESPONSE_JOBS[key.view] = _UsageJob(key, _pricing_provenance(metadata))
 
-    if cached is not None:
+        if allow_stale and cached is not None:
+            if start_job:
+                try:
+                    _USAGE_REFRESH_POOL.submit(_run_usage_response_job, query, key, job, background=True)
+                except RuntimeError as exc:
+                    _finish_usage_job(key.view)
+                    _note_refresh_failure(key.view)
+                    job.set_exception(exc)
+                    logger.exception("Could not schedule usage cache refresh for tool=%s time_range=%s", tool, time_range)
+            return _UsageBody(cached.body, cached.etag)
+
         if start_job:
-            try:
-                _USAGE_REFRESH_POOL.submit(_run_usage_response_job, query, key, job, background=True)
-            except RuntimeError as exc:
-                with _USAGE_RESPONSE_CACHE_LOCK:
-                    del _USAGE_RESPONSE_JOBS[key.view]
-                job.set_exception(exc)
-                logger.exception("Could not schedule usage cache refresh for tool=%s time_range=%s", tool, time_range)
-        return cached.body
-
-    if start_job:
-        _run_usage_response_job(query, key, job)
-    return job.result()
+            _run_usage_response_job(query, key, job)
+            return job.result()
+        body = job.result()
+        # A job already running may have started before this request's revision.
+        # Wait for one newer build at most; under sustained writes accept the snapshot.
+        if not waits_left or _same_revision(job.key, job.provenance, key, _pricing_provenance(metadata)):
+            return body
+    raise AssertionError("unreachable: the last wait returns")
 
 
 async def _sync_t3_agy(capture: T3AntigravityCapture, stop: asyncio.Event) -> None:
@@ -157,8 +333,9 @@ async def _sync_t3_agy(capture: T3AntigravityCapture, stop: asyncio.Event) -> No
 
 
 def _prewarm_usage_caches() -> None:
-    _get_usage_response("all", _DEFAULT_USAGE_TIME_RANGE)
-    _get_usage_response("all", "all")
+    # The dashboard only requests the summary view; sessions are paged separately.
+    _get_usage_response("all", _DEFAULT_USAGE_TIME_RANGE, include_sessions=False)
+    _get_usage_response("all", "all", include_sessions=False)
 
 
 async def _prewarm_usage() -> None:
@@ -269,20 +446,82 @@ def api_usage(
         default=None,
         description="Inclusive custom-range end date (YYYY-MM-DD, dashboard local time). Optional; defaults to the current instant when omitted.",
     ),
+    allow_stale: bool = Query(
+        default=False,
+        description=(
+            "Automatic polls set this to accept the last validated response while one background rebuild runs. "
+            "Initial loads, manual refreshes and filter changes omit it and wait for current data."
+        ),
+    ),
+    view: Literal["full", "summary"] = Query(
+        default="full",
+        description=(
+            "'full' includes the session rows; 'summary' omits them and returns per-tool costs "
+            "in their place. Page sessions with /api/usage/sessions."
+        ),
+    ),
+    if_none_match: Annotated[str | None, Header()] = None,
 ) -> Response:
     """Return real-time usage metrics, summaries, model breakdowns, timelines, and sessions."""
     try:
-        return Response(_get_usage_response(tool, time_range, start, end), media_type="application/json")
+        usage = _get_usage_body(
+            tool, time_range, start, end, allow_stale=allow_stale, include_sessions=view == "full",
+        )
+        if _etag_matches(if_none_match, usage.etag):
+            return Response(status_code=304, headers={"ETag": usage.etag})
+        return Response(usage.body, media_type="application/json", headers={"ETag": usage.etag})
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error aggregating usage metrics: {e}")
 
 
+@app.get("/api/usage/sessions", response_model=dict[str, Any])
+def api_usage_sessions(
+    tool: str = Query(
+        default="all",
+        description="Filter sessions by tool: 'all', 'codex', 'agy', 'antigravity', or 'claude-code'.",
+    ),
+    time_range: str = Query(
+        default=_DEFAULT_USAGE_TIME_RANGE,
+        description="Filter sessions by time, using the same values as /api/usage.",
+    ),
+    start: str | None = Query(
+        default=None,
+        description="Inclusive custom-range start date (YYYY-MM-DD, dashboard local time). Required when time_range=custom.",
+    ),
+    end: str | None = Query(
+        default=None,
+        description="Inclusive custom-range end date (YYYY-MM-DD, dashboard local time). Optional; defaults to the current instant when omitted.",
+    ),
+    q: str = Query(
+        default="",
+        description="Case-insensitive text matched against each session's title, model, tool, and id.",
+    ),
+    offset: int = Query(default=0, ge=0, description="Number of matching sessions to skip."),
+    limit: int = Query(default=100, ge=1, le=100, description="Maximum sessions to return."),
+) -> Response:
+    """Return one page of sessions, searched and sorted across the whole store."""
+    try:
+        refresh_pricing()
+        payload = get_tool_sessions(
+            tool, time_range=time_range, start=start, end=end, q=q, offset=offset, limit=limit,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error loading sessions: {e}")
+    return Response(_USAGE_RESPONSE_JSON.dump_json(payload), media_type="application/json")
+
+
 @app.get("/api/pricing")
 def api_pricing() -> dict[str, Any]:
     """Return active model rates ($/1M tokens) and provenance metadata."""
-    return active_pricing_payload()
+    try:
+        refresh_pricing()
+        return active_pricing_payload(refresh=False)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error loading pricing: {e}")
 
 
 @app.get("/api/health")

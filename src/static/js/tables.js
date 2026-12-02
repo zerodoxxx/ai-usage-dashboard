@@ -29,12 +29,13 @@
   }
 
   function sessionCountLabel(displayCount, totalCount, query) {
+    const fmt = window.DashboardUtils.formatInt;
     const display = Number(displayCount) || 0;
     const total = Number(totalCount) || 0;
     const noun = total === 1 ? 'session' : 'sessions';
     const matching = query ? ' matching' : '';
-    if (display < total) return `Showing ${display} of ${total}${matching} ${noun}`;
-    return `${display}${matching} ${noun}`;
+    if (display < total) return `Showing ${fmt(display)} of ${fmt(total)}${matching} ${noun}`;
+    return `${fmt(display)}${matching} ${noun}`;
   }
 
   const SPEED_HEADER_TITLE = 'Effective output speed: output tokens, including reasoning, divided by the time from request to completed response. Includes queueing and time to first token.';
@@ -457,28 +458,13 @@
     updateUnpricedBanner();
   }
 
-  function filterSessions(allSessions, searchQuery) {
-    const query = String(searchQuery || '').trim().toLowerCase();
-    const sessions = (Array.isArray(allSessions) ? allSessions : []).filter(
-      (session) => session && typeof session === 'object'
-    );
-    if (!query) return sessions;
-    return sessions.filter((session) => {
-      const title = String(session.title || '').toLowerCase();
-      const model = String(session.model || '').toLowerCase();
-      const tool = String(session.tool || '').toLowerCase();
-      const id = String(session.id || '').toLowerCase();
-      return title.includes(query) || model.includes(query) || tool.includes(query) || id.includes(query);
-    });
-  }
-
   /**
-   * Render Recent Sessions Explorer with real-time text search filtering.
-   * @param {Array} allSessions
-   * @param {string} searchQuery
-   * @param {object} ctx { tbody, countBadge, timezone }
+   * Render one server page of the Sessions explorer. Search and paging happen
+   * on the server, so this only draws the rows it is given.
+   * @param {{sessions: Array, total: number, timezone?: string}} page
+   * @param {object} ctx { tbody, countBadge, searchQuery }
    */
-  function renderSessionsTable(allSessions, searchQuery, ctx) {
+  function renderSessionsTable(page, ctx) {
     const tbody = ctx && ctx.tbody;
     if (!tbody) return;
     const {
@@ -490,27 +476,24 @@
       EST_TOOLTIP,
     } = window.DashboardUtils;
 
-    const query = String(searchQuery || '').trim().toLowerCase();
-    const filtered = filterSessions(allSessions, searchQuery);
+    const query = String((ctx && ctx.searchQuery) || '').trim().toLowerCase();
+    const sessions = (Array.isArray(page && page.sessions) ? page.sessions : []).filter(
+      (session) => session && typeof session === 'object'
+    );
+    const total = Math.max(Number(page && page.total) || 0, sessions.length);
+    const timezone = (page && page.timezone) || '';
 
     if (ctx.countBadge) {
-      ctx.countBadge.textContent = sessionCountLabel(
-        Math.min(filtered.length, 100),
-        filtered.length,
-        query,
-      );
+      ctx.countBadge.textContent = sessionCountLabel(total, total, query);
     }
 
-    if (filtered.length === 0) {
+    if (sessions.length === 0) {
       tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No matching sessions</td></tr>';
       return;
     }
 
     let rowsHtml = '';
-    // Show top 100 most recent filtered sessions for high responsiveness
-    const displayList = filtered.slice(0, 100);
-
-    displayList.forEach((s) => {
+    sessions.forEach((s) => {
       if (!s || typeof s !== 'object') return;
       const toolStr = String(s.tool || '');
       const badge = providerBadge(toolStr);
@@ -526,7 +509,7 @@
 
       const dateStr = formatDateTime(
         s.activity_at || s.created_at || s.start_time,
-        ctx.timezone,
+        timezone,
       );
       const titleStr = normalizeSessionTitle(s.title);
       const fullTitle = fullSessionTitle(s.title);

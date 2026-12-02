@@ -18,9 +18,10 @@ from src.usage_store import write_usage_sessions
 
 
 class _Response:
-    def __init__(self, status_code: int, body: bytes) -> None:
+    def __init__(self, status_code: int, body: bytes, headers: dict[str, str]) -> None:
         self.status_code = status_code
         self.content = body
+        self.headers = headers
         self.text = body.decode("utf-8")
 
     def json(self) -> dict:
@@ -41,8 +42,13 @@ class _InProcessASGITestClient:
     def __exit__(self, *_exc) -> None:
         return None
 
-    def get(self, url: str) -> _Response:
+    def get(self, url: str, headers: dict[str, str] | None = None) -> _Response:
         parsed = urlsplit(url)
+        request_headers = [(b"host", b"testserver")]
+        request_headers += [
+            (name.lower().encode("latin-1"), value.encode("latin-1"))
+            for name, value in (headers or {}).items()
+        ]
         messages: list[dict] = []
         request_sent = False
 
@@ -66,7 +72,7 @@ class _InProcessASGITestClient:
             "raw_path": parsed.path.encode("ascii"),
             "query_string": parsed.query.encode("ascii"),
             "root_path": "",
-            "headers": [(b"host", b"testserver")],
+            "headers": request_headers,
             "client": ("testclient", 50000),
             "server": ("testserver", 80),
         }
@@ -77,7 +83,11 @@ class _InProcessASGITestClient:
             for message in messages
             if message["type"] == "http.response.body"
         )
-        return _Response(start["status"], body)
+        response_headers = {
+            name.decode("latin-1").lower(): value.decode("latin-1")
+            for name, value in start.get("headers", [])
+        }
+        return _Response(start["status"], body, response_headers)
 
 
 # Starlette 1.6 requires httpx2 for its TestClient; this environment has

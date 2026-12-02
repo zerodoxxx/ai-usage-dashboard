@@ -5,14 +5,18 @@ from __future__ import annotations
 import copy
 import json
 import math
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
+from threading import Barrier, Event, Thread
 from typing import Any
 from urllib.error import HTTPError
 
 import pytest
 
 import src.pricing as pricing_module
+from src import app as app_module
 from src.litellm_pricing import (
     LITELLM_ALLOWED_HOST,
     LITELLM_MAX_RESPONSE_BYTES,
@@ -34,6 +38,7 @@ from src.pricing import (
     get_pricing_strict,
     pricing_metadata,
     refresh_pricing,
+    schedule_pricing_refresh,
 )
 
 
@@ -53,12 +58,18 @@ def isolate_pricing_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     orig_used_models = set(pricing_module._USED_MODELS)
     orig_applied_pairs_version = dict(pricing_module._APPLIED_PAIRS_VERSION)
     orig_version = pricing_module._PRICING_INDEX_VERSION
+    orig_worker = pricing_module._PRICING_REFRESH_THREAD
 
     default_cache = tmp_path / "default-pricing-cache.json"
     monkeypatch.setenv("AI_USAGE_PRICING_CACHE", str(default_cache))
 
     yield
 
+    worker = pricing_module._PRICING_REFRESH_THREAD
+    if worker is not None and worker is not orig_worker:
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+    pricing_module._PRICING_REFRESH_THREAD = orig_worker
     pricing_module.PRICING_CATALOG._entries = orig_entries
     pricing_module.MODEL_PRICING.clear()
     pricing_module.MODEL_PRICING.update(orig_model_pricing)
@@ -201,6 +212,184 @@ def make_feed_fixture(**overrides: dict[str, Any]) -> dict[str, Any]:
         }
     feed.update(overrides)
     return feed
+
+
+class _FeedResponse(BytesIO):
+    status = 200
+    headers = {"Content-Type": "application/json", "ETag": '"updated"'}
+
+    def __init__(self, feed: dict[str, Any]) -> None:
+        super().__init__(json.dumps(feed).encode())
+
+
+def _finish_background_refresh() -> Thread:
+    worker = pricing_module._PRICING_REFRESH_THREAD
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    return worker
+
+
+@pytest.mark.parametrize("cached_rate", [None, 3.0])
+def test_usage_does_not_wait_for_blocked_pricing_refresh(
+    monkeypatch: pytest.MonkeyPatch, cached_rate: float | None,
+) -> None:
+    model = "gpt-5.6-luna"
+    feed = make_feed_fixture()
+    if cached_rate is not None:
+        feed[model]["input_cost_per_token"] = cached_rate / 1_000_000
+        fetched_at = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        pricing_module._write_pricing_cache(pricing_module.pricing_cache_path(), build_index(feed), fetched_at)
+    feed[model]["input_cost_per_token"] = 4e-6
+    fetch_started = Event()
+    release_fetch = Event()
+
+    def blocked_fetch(*_args: Any, **_kwargs: Any) -> _FeedResponse:
+        fetch_started.set()
+        assert release_fetch.wait(timeout=5)
+        return _FeedResponse(feed)
+
+    def get_tool_usage(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        apply_used_model_rates([("codex", model)])
+        cost = calculate_cost_strict(model, 1_000_000, 0, 0, provider="codex")
+        return {"summary": {"cost_cached_usd": cost["cost_cached_usd"]}}
+
+    monkeypatch.setattr(pricing_module, "urlopen", blocked_fetch)
+    monkeypatch.setattr(app_module, "get_tool_usage", get_tool_usage)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        try:
+            usage = executor.submit(app_module._get_usage_response, "codex", "all")
+            assert fetch_started.wait(timeout=2)
+            payload = json.loads(usage.result(timeout=2))
+            pricing = executor.submit(app_module.api_pricing).result(timeout=2)
+            assert pricing == payload["pricing"]
+            expected_rate = cached_rate if cached_rate is not None else 0.2
+            assert payload["summary"]["cost_cached_usd"] == expected_rate
+            assert pricing[model]["uncached_input"] == expected_rate
+            assert pricing["__meta__"]["source"] == ("bundled" if cached_rate is None else "litellm-cache")
+        finally:
+            release_fetch.set()
+    _finish_background_refresh()
+
+
+def test_background_pricing_is_single_flight_and_publishes_matching_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = "gpt-5.6-luna"
+    feed = make_feed_fixture()
+    feed[model]["input_cost_per_token"] = 3e-6
+    fetch_started = Event()
+    release_fetch = Event()
+    persist_started = Event()
+    release_persist = Event()
+    calls: list[int] = []
+    write_cache = pricing_module._write_pricing_cache
+
+    def blocked_fetch(*_args: Any, **_kwargs: Any) -> _FeedResponse:
+        calls.append(1)
+        fetch_started.set()
+        assert release_fetch.wait(timeout=5)
+        return _FeedResponse(feed)
+
+    def blocked_persist(*args: Any, **kwargs: Any) -> None:
+        persist_started.set()
+        assert release_persist.wait(timeout=5)
+        write_cache(*args, **kwargs)
+
+    monkeypatch.setattr(pricing_module, "urlopen", blocked_fetch)
+    monkeypatch.setattr(pricing_module, "_write_pricing_cache", blocked_persist)
+    callers = 8
+    barrier = Barrier(callers)
+
+    def schedule() -> None:
+        barrier.wait(timeout=5)
+        schedule_pricing_refresh()
+
+    with ThreadPoolExecutor(max_workers=callers) as executor:
+        try:
+            futures = [executor.submit(schedule) for _ in range(callers)]
+            assert fetch_started.wait(timeout=2)
+            for future in futures:
+                future.result(timeout=2)
+            assert len(calls) == 1
+            release_fetch.set()
+            assert persist_started.wait(timeout=2)
+            before = executor.submit(active_pricing_payload, refresh=False).result(timeout=2)
+            assert before[model]["uncached_input"] == 0.2
+            assert before["__meta__"]["source"] == "bundled"
+            # Models first seen during a refresh must be in the new catalog too.
+            executor.submit(apply_used_model_rates, [("codex", model)]).result(timeout=2)
+        finally:
+            release_fetch.set()
+            release_persist.set()
+
+    _finish_background_refresh()
+    after = active_pricing_payload(refresh=False)
+    assert len(calls) == 1
+    assert after[model]["uncached_input"] == 3.0
+    assert after["__meta__"]["source"] == "litellm"
+    assert after["__meta__"]["etag"] == '"updated"'
+    assert after["__meta__"]["models"][model] == {"litellm_key": model, "canonical_model": model}
+    cache = json.loads(pricing_module.pricing_cache_path().read_text(encoding="utf-8"))
+    assert after["__meta__"]["fetched_at"] == cache["fetched_at"]
+    assert after[model]["uncached_input"] == cache["index"][model]["uncached_input"]
+
+
+def test_background_pricing_honors_ttl_and_retry_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    feed = make_feed_fixture()
+    pricing_module._write_pricing_cache(pricing_module.pricing_cache_path(), build_index(feed), now.isoformat())
+    calls: list[int] = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    def fetch(*_args: Any, **_kwargs: Any) -> _FeedResponse:
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("Network unavailable")
+        return _FeedResponse(feed)
+
+    monkeypatch.setattr(pricing_module, "datetime", Clock)
+    monkeypatch.setattr(pricing_module, "urlopen", fetch)
+    previous_worker = pricing_module._PRICING_REFRESH_THREAD
+    schedule_pricing_refresh()
+    assert pricing_module._PRICING_REFRESH_THREAD is previous_worker
+    assert pricing_metadata()["source"] == "litellm-cache"
+    assert pricing_metadata()["stale"] is False
+
+    now += timedelta(seconds=pricing_module.PRICING_TTL_SECONDS)
+    schedule_pricing_refresh()
+    failed_worker = _finish_background_refresh()
+    assert len(calls) == 1
+    retry_at = now + timedelta(seconds=pricing_module.PRICING_RETRY_SECONDS)
+    assert pricing_metadata()["next_retry_at"] == retry_at.isoformat()
+    assert pricing_metadata()["error"] == "Network unavailable"
+
+    now = retry_at - timedelta(seconds=1)
+    schedule_pricing_refresh()
+    assert pricing_module._PRICING_REFRESH_THREAD is failed_worker
+    assert len(calls) == 1
+
+    now = retry_at
+    schedule_pricing_refresh()
+    recovered_worker = _finish_background_refresh()
+    assert len(calls) == 2
+    assert pricing_metadata()["source"] == "litellm"
+    assert pricing_metadata()["next_retry_at"] is None
+    schedule_pricing_refresh()
+    assert pricing_module._PRICING_REFRESH_THREAD is recovered_worker
+
+    # A synchronous writer can make the catalog fresh while the worker queues.
+    now += timedelta(seconds=pricing_module.PRICING_TTL_SECONDS)
+    with pricing_module._PRICING_REFRESH_LOCK:
+        schedule_pricing_refresh()
+        assert pricing_module._PRICING_REFRESH_THREAD is not recovered_worker
+        refresh_pricing()
+    _finish_background_refresh()
+    assert len(calls) == 3
 
 
 def test_build_index_filtering_and_conversion() -> None:
@@ -376,6 +565,27 @@ def test_refresh_pricing_fetch_failure_keeps_prior_rates_and_backs_off(tmp_path:
     suppressed = refresh_pricing(cache_path=cache_file, fetcher=failing_fetch)
     assert len(calls) == 1
     assert suppressed["next_retry_at"] == stale["next_retry_at"]
+
+
+def test_refresh_pricing_publish_failure_backs_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache_file = tmp_path / "pricing.json"
+    feed = make_feed_fixture()
+    calls: list[int] = []
+
+    def fetch():
+        calls.append(1)
+        return feed
+
+    def broken_publish(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("publish failed")
+
+    monkeypatch.setattr(pricing_module, "_publish_fetched_pricing", broken_publish)
+    failed = refresh_pricing(force=True, cache_path=cache_file, fetcher=fetch)
+    assert "publish failed" in failed["error"]
+    assert failed["next_retry_at"] is not None
+
+    refresh_pricing(cache_path=cache_file, fetcher=fetch)
+    assert len(calls) == 1
 
 
 def test_invalid_feed_and_corrupt_cache_rejected(tmp_path: Path) -> None:

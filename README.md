@@ -100,7 +100,7 @@ Run these commands from the repository root. Use Python 3.12 or newer. Hook inst
 
    `run.py` also accepts `--host`, `--port` (default 8765), and `--no-reload`. Pricing rates are cached at `~/.cache/ai-usage-dashboard/litellm-pricing.json`; set `AI_USAGE_PRICING_CACHE` to move it.
 
-   `launch.sh` and `launch_background.sh` are conda-based shortcuts: they create or update the `ai-usage-dashboard` conda environment, then start the server in the foreground or detached (`launch_background.sh --status` or `--stop` to manage it; logs go to `~/.ai-usage-dashboard/`).
+   `launch.sh` and `launch_background.sh` are conda-based shortcuts: they create or update the `ai-usage-dashboard` conda environment, then start the server in the foreground or detached (`launch_background.sh --status` or `--stop` to manage it; logs go to `~/.ai-usage-dashboard/`). Set `DASHBOARD_NICE` to an integer from 0 to 20 to choose the background server's scheduling priority (default: 10).
 
 ## Data sources
 
@@ -136,6 +136,8 @@ python -m pytest
 | `GET /api/usage?tool=agy&time_range=month` | AGY usage for the current calendar month |
 | `GET /api/usage?tool=claude-code&time_range=7d` | Claude Code usage for the past 7 days |
 | `GET /api/usage?tool=all&time_range=custom&start=2026-10-01&end=2026-10-15` | Inclusive local-date range; `end` is optional |
+| `GET /api/usage?view=summary` | Same analytics without session rows; per-tool costs are returned as `tool_costs`. `view=full` (default) is cached separately |
+| `GET /api/usage/sessions` | One page of sessions searched across the store. `q` matches title, model, tool, or id (case-insensitive); `offset` ≥ 0 and `limit` 1–100 (default 100); the response includes `total` |
 | `GET /api/pricing` | Model rates and `__meta__` source/freshness |
 | `GET /api/health` | Server health check |
 

@@ -240,10 +240,13 @@
   }
 
   /** Every colour comes straight from the CSS tokens, read at draw time (parsed colours are cached). */
+  let paletteCache = null;
+
   function readPalette() {
+    if (paletteCache) return paletteCache;
     const style = getComputedStyle(document.documentElement);
     const token = (name, fallback) => parseColor(style.getPropertyValue(`--${name}`).trim() || fallback);
-    return {
+    paletteCache = {
       surface: token('surface', 'white'),
       surface2: token('surface-2', 'whitesmoke'),
       line: token('line', 'gray'),
@@ -251,6 +254,7 @@
       ink: token('ink', 'black'),
       ramp: [1, 2, 3, 4, 5, 6].map((step) => token(`money-${step}`, 'orange')),
     };
+    return paletteCache;
   }
 
   /* OKLab / OKLCH: shade and dim by moving lightness while the hue and (most of) the chroma stay put. */
@@ -380,6 +384,13 @@
   let ctx2d = null;
   let rafId = 0;
   let lastFrame = 0;
+  let active = !window.PageActivity || window.PageActivity.isActive();
+  let inViewport = false;
+  let paused = !active;
+  let dirty = false;
+  let resizeRaf = 0;
+  let hasPendingData = false;
+  let pendingData = null;
   let drag = null;
   let observedWidth = 0;
   let tooltipEl = null;
@@ -641,14 +652,62 @@
   }
 
   function scheduleFrame() {
+    if (paused) {
+      dirty = true;
+      return;
+    }
     if (rafId || !isVisible()) return;
     lastFrame = now();
     rafId = window.requestAnimationFrame(frame);
   }
 
+  function hasUnsettledMotion() {
+    if (state.ghost.anim || state.yawAnim || state.inertia !== 0) return true;
+    const emphasis = activeIndex();
+    return state.towers.some((tower) => tower.anim
+      || tower.dim !== (emphasis >= 0 && tower.i !== emphasis ? 1 : 0));
+  }
+
+  let resizePending = false;
+
+  function refreshPausedState() {
+    const wasPaused = paused;
+    paused = !active || !inViewport;
+    if (paused) {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        dirty = true;
+      }
+      rafId = 0;
+      if (resizeRaf) window.cancelAnimationFrame(resizeRaf);
+      resizeRaf = 0;
+      return;
+    }
+    if (wasPaused && dirty) {
+      dirty = false;
+      if (resizePending) onResize();
+      if (hasPendingData) {
+        const data = pendingData;
+        pendingData = null;
+        hasPendingData = false;
+        update(data);
+        return;
+      }
+      if (isVisible()) {
+        draw();
+        if (hasUnsettledMotion()) scheduleFrame();
+      }
+    }
+  }
+
+  function onActivityChange(value) {
+    active = Boolean(value);
+    refreshPausedState();
+  }
+
   function frame() {
     rafId = 0;
-    if (!isVisible()) return;
+    if (paused || !isVisible()) return;
     const time = now();
     const dt = clamp(time - lastFrame, 0, 64);
     lastFrame = time;
@@ -720,6 +779,11 @@
     };
   }
 
+  // Backing stores above 2x cost GPU memory and fill time with no visible gain on Retina.
+  function cappedDpr() {
+    return Math.min(window.devicePixelRatio || 1, 2);
+  }
+
   function syncCanvasSize() {
     if (!dom.canvas || !dom.stage) return false;
     const width = dom.stage.clientWidth;
@@ -729,7 +793,7 @@
       state.height = 0;
       return false;
     }
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = cappedDpr();
     const bitmapW = Math.round(width * dpr);
     const bitmapH = Math.round(height * dpr);
     if (dom.canvas.width !== bitmapW || dom.canvas.height !== bitmapH) {
@@ -784,6 +848,10 @@
   }
 
   function draw() {
+    if (paused) {
+      dirty = true;
+      return;
+    }
     if (!ctx2d || !isVisible()) return;
     const pal = readPalette();
     if (!state.fit) state.fit = computeFit(state.width, state.height, state.rows, state.towers);
@@ -1295,6 +1363,12 @@
   }
 
   function onResize() {
+    if (paused) {
+      dirty = true;
+      resizePending = true;
+      return;
+    }
+    resizePending = false;
     if (state.view !== 'city') return;
     const width = dom.skyline.clientWidth;
     if (width !== observedWidth) {
@@ -1308,8 +1382,9 @@
   }
 
   function onThemeChange() {
+    paletteCache = null;
+    dirty = true;
     if (isVisible()) {
-      draw();
       scheduleFrame();
     }
   }
@@ -1328,6 +1403,19 @@
     dom.toggle.hidden = false;
     dom.toggle.addEventListener('click', onToggle);
     bindCanvas();
+    if (typeof IntersectionObserver === 'function') {
+      const visibilityObserver = new IntersectionObserver((entries) => {
+        inViewport = Boolean(entries[0] && entries[0].isIntersecting);
+        refreshPausedState();
+      });
+      visibilityObserver.observe(dom.canvas);
+    } else {
+      inViewport = true;
+    }
+    refreshPausedState();
+    if (window.PageActivity && typeof window.PageActivity.onChange === 'function') {
+      window.PageActivity.onChange(onActivityChange);
+    }
 
     document.addEventListener('themechange', onThemeChange);
     try {
@@ -1338,11 +1426,13 @@
       /* matchMedia unavailable */
     }
     if (typeof ResizeObserver === 'function') {
-      let pending = 0;
       const observer = new ResizeObserver(() => {
-        if (pending) return;
-        pending = window.requestAnimationFrame(() => {
-          pending = 0;
+        if (paused || resizeRaf) {
+          if (paused) dirty = true;
+          return;
+        }
+        resizeRaf = window.requestAnimationFrame(() => {
+          resizeRaf = 0;
           onResize();
         });
       });
@@ -1371,6 +1461,12 @@
 
   function update(data) {
     if (!state.ready) return;
+    if (paused) {
+      pendingData = data;
+      hasPendingData = true;
+      dirty = true;
+      return;
+    }
     const cells = normalizeRows(data && data.heatmap_daily);
     const empty = !cells.length || !hasUsage(cells);
     const wasEmpty = state.empty;
