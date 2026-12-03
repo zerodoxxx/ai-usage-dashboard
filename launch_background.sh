@@ -54,11 +54,11 @@ STATE_DIR="$(cd "$STATE_DIR" && pwd -P)"
 PID_FILE="$STATE_DIR/dashboard.pid"
 LOG_FILE="$STATE_DIR/dashboard.log"
 LOCK_FILE="$STATE_DIR/dashboard.lock"
-RUNNER_LOCK_FILE="$STATE_DIR/dashboard.runner.lock"
 PLIST_FILE="$STATE_DIR/dashboard.plist"
 APP_DIR="$STATE_DIR/app"
 RUNNER_APP="$STATE_DIR/runner.app"
-if [[ -d "$CONDA_BASE" ]]; then
+REQUEST_FILE=""
+if [[ "$CONDA_BASE" != /* && -d "$CONDA_BASE" ]]; then
   CONDA_BASE="$(cd "$CONDA_BASE" && pwd -P)"
   if [[ -n "${AI_USAGE_CONDA_BASE+set}" ]]; then
     export AI_USAGE_CONDA_BASE="$CONDA_BASE"
@@ -70,7 +70,7 @@ if ! shlock -f "$LOCK_FILE" -p "$$"; then
   echo "Another dashboard launcher operation is in progress. See $LOG_FILE" >&2
   exit 1
 fi
-trap 'rm -f "$LOCK_FILE"' EXIT
+trap 'rm -f "$LOCK_FILE" ${REQUEST_FILE:+"$REQUEST_FILE"}' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -139,12 +139,6 @@ cleanup_owned_markers() {
     read -r file_pid _ < "$PID_FILE" || true
     if [[ "$file_pid" == "$owner_pid" ]]; then
       rm -f "$PID_FILE"
-    fi
-  fi
-  if [[ -s "$RUNNER_LOCK_FILE" ]]; then
-    read -r file_pid _ < "$RUNNER_LOCK_FILE" || true
-    if [[ "$file_pid" == "$owner_pid" ]]; then
-      rm -f "$RUNNER_LOCK_FILE"
     fi
   fi
 }
@@ -229,13 +223,13 @@ bootout_legacy_job() {
   done
 }
 
-terminate_pid_or_pgid() {
-  local pid="$1" use_pgid="$2" target="$1" group
-  if $use_pgid; then
+stop_dashboard() {
+  local target="$RUNNING_PID" group
+  if $PROCESS_STARTING; then
     # A detached startup owns its process group, including Conda and pip.
-    group="$(ps -p "$pid" -o pgid= 2>/dev/null || true)"
-    if [[ "$group" =~ ^[[:space:]]*$pid[[:space:]]*$ ]]; then
-      target="-$pid"
+    group="$(ps -p "$RUNNING_PID" -o pgid= 2>/dev/null || true)"
+    if [[ "$group" =~ ^[[:space:]]*$RUNNING_PID[[:space:]]*$ ]]; then
+      target="-$RUNNING_PID"
     fi
   fi
   kill -TERM -- "$target"
@@ -244,71 +238,15 @@ terminate_pid_or_pgid() {
     sleep 0.25
   done
   if kill -0 -- "$target" 2>/dev/null; then
-    echo "Dashboard did not stop within 5 seconds (PID $pid). See $LOG_FILE" >&2
+    echo "Dashboard did not stop within 5 seconds (PID $RUNNING_PID). See $LOG_FILE" >&2
     exit 1
   fi
-  cleanup_owned_markers "$pid"
+  cleanup_owned_markers "$RUNNING_PID"
   bootout_legacy_job
   echo "Dashboard stopped"
 }
 
-stop_dashboard() {
-  terminate_pid_or_pgid "$RUNNING_PID" "$PROCESS_STARTING"
-}
-
-recover_or_handle_active_worker() {
-  local lock_pid="" command="" cwd_fields="" dir
-  [[ -s "$RUNNER_LOCK_FILE" ]] || return 1
-  read -r lock_pid _ < "$RUNNER_LOCK_FILE" || true
-  if [[ ! "$lock_pid" =~ ^[1-9][0-9]*$ ]] || ! kill -0 "$lock_pid" 2>/dev/null; then
-    rm -f "$RUNNER_LOCK_FILE"
-    return 1
-  fi
-  command="$(ps -ww -p "$lock_pid" -o command= 2>/dev/null || true)"
-  case "$command" in
-    "$RUNNER_APP/Contents/MacOS/runner -c "*|\
-    "bash $APP_DIR/launch.sh "*|"/usr/bin/env bash $APP_DIR/launch.sh "*|\
-    "nice -n "[0-9]" $APP_DIR/launch.sh "*|"nice -n "[0-9][0-9]" $APP_DIR/launch.sh "*)
-      ;;
-    "$PYTHON run.py --port "*)
-      cwd_fields="$(lsof -a -p "$lock_pid" -d cwd -Fn 2>/dev/null || true)"
-      local matched=false
-      for dir in "$APP_DIR" "$SCRIPT_DIR"; do
-        if [[ "$cwd_fields" == *$'\n'"n$dir"$'\n'* || "$cwd_fields" == *$'\n'"n$dir" ]]; then
-          matched=true
-          break
-        fi
-      done
-      if ! $matched; then
-        echo "Dashboard worker lock is held by PID $lock_pid. See $LOG_FILE" >&2
-        exit 1
-      fi
-      ;;
-    *)
-      echo "Dashboard worker lock is held by PID $lock_pid. See $LOG_FILE" >&2
-      exit 1
-      ;;
-  esac
-  # Live worker holds RUNNER_LOCK_FILE; give it a moment to finish publishing PID_FILE.
-  for _ in {1..20}; do
-    if managed_process; then
-      return 0
-    fi
-    if ! kill -0 "$lock_pid" 2>/dev/null; then
-      rm -f "$RUNNER_LOCK_FILE"
-      return 1
-    fi
-    sleep 0.1
-  done
-  if [[ "$ACTION" == stop ]]; then
-    terminate_pid_or_pgid "$lock_pid" true
-    exit 0
-  fi
-  echo "Dashboard is starting (PID $lock_pid). See $LOG_FILE" >&2
-  exit 1
-}
-
-if managed_process || recover_or_handle_active_worker; then
+if managed_process; then
   if [[ "$ACTION" == stop ]]; then
     stop_dashboard
     exit 0
@@ -383,49 +321,54 @@ if ! sync_app >>"$LOG_FILE" 2>&1; then
 fi
 ensure_runner_app
 
+REQUEST_FILE="$(mktemp "$STATE_DIR/dashboard.start.XXXXXX")"
+
 # Launch via a minimal LSBackgroundOnly runner.app so LaunchServices assigns its own coalition.
-# The worker acquires RUNNER_LOCK_FILE, publishes PID+port, and execs nice/staged launch.sh.
+# The worker writes $$ and port to the transient request file, waits for the controller to
+# atomically move it to PID_FILE, and then execs nice/staged launch.sh.
 worker_script='
 set -euo pipefail
-runner_lock_file="$1"
-pid_file="$2"
-log_file="$3"
-port="$4"
-nice_level="$5"
-launch_script="$6"
-shift 6
+controller_pid="$1"
+request_file="$2"
+pid_file="$3"
+log_file="$4"
+port="$5"
+nice_level="$6"
+launch_script="$7"
+shift 7
 
+[[ -f "$request_file" ]] || exit 0
 exec </dev/null >>"$log_file" 2>&1
-if ! shlock -f "$runner_lock_file" -p "$$"; then
-  exit 0
-fi
-
-pid_tmp=""
-cleanup_worker() {
-  local file_pid=""
-  if [[ -s "$pid_file" ]]; then
-    read -r file_pid _ < "$pid_file" || true
-    if [[ "$file_pid" == "$$" ]]; then
-      rm -f "$pid_file"
-    fi
-  fi
-  rm -f "$runner_lock_file" ${pid_tmp:+"$pid_tmp"}
-}
-trap cleanup_worker EXIT
+trap "rm -f \"\$request_file\"" EXIT
 trap "exit 130" INT
 trap "exit 143" TERM
 
-pid_tmp="$(mktemp "$pid_file.XXXXXX")"
-printf "%s %s\n" "$$" "$port" > "$pid_tmp"
-mv -f "$pid_tmp" "$pid_file"
-pid_tmp=""
+printf "%s %s\n" "$$" "$port" > "$request_file"
 
+ack=false
+for _ in {1..100}; do
+  if [[ ! -e "$request_file" ]]; then
+    file_pid=""
+    file_port=""
+    if [[ -s "$pid_file" ]]; then
+      read -r file_pid file_port _ < "$pid_file" || true
+    fi
+    [[ "$file_pid" == "$$" && "$file_port" == "$port" ]] || exit 1
+    ack=true
+    break
+  fi
+  kill -0 "$controller_pid" 2>/dev/null || exit 1
+  sleep 0.1
+done
+$ack || exit 1
+
+trap - EXIT INT TERM
 shopt -s execfail
 exec nice -n "$nice_level" "$launch_script" "$@"
 '
 
 if ! /usr/bin/open -n -g -j --env BASH_ENV= "$RUNNER_APP" --args -c "$worker_script" \
-  runner-worker "$RUNNER_LOCK_FILE" "$PID_FILE" "$LOG_FILE" "$PORT" "$NICE_LEVEL" "$APP_DIR/launch.sh" "${launch_args[@]}" >>"$LOG_FILE" 2>&1; then
+  runner-worker "$$" "$REQUEST_FILE" "$PID_FILE" "$LOG_FILE" "$PORT" "$NICE_LEVEL" "$APP_DIR/launch.sh" "${launch_args[@]}" >>"$LOG_FILE" 2>&1; then
   echo "Dashboard failed to start. See $LOG_FILE" >&2
   exit 1
 fi
@@ -434,13 +377,9 @@ pid=""
 published_pid=""
 published_port=""
 for _ in {1..100}; do
-  if [[ -s "$PID_FILE" ]]; then
-    read -r published_pid published_port _ < "$PID_FILE" || true
-    if [[ "$published_pid" =~ ^[1-9][0-9]*$ && "$published_port" =~ ^[1-9][0-9]{0,4}$ ]]; then
-      if [[ "$published_port" != "$PORT" ]]; then
-        echo "Dashboard is starting on port $published_port (PID $published_pid). See $LOG_FILE" >&2
-        exit 1
-      fi
+  if [[ -s "$REQUEST_FILE" ]] && IFS=' ' read -r published_pid published_port _ < "$REQUEST_FILE"; then
+    if [[ "$published_pid" =~ ^[1-9][0-9]*$ && "$published_port" == "$PORT" ]]; then
+      mv -f "$REQUEST_FILE" "$PID_FILE"
       pid="$published_pid"
       break
     fi

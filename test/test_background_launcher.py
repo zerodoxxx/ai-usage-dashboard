@@ -295,6 +295,7 @@ def test_stop_does_not_signal_an_unrelated_pid(launcher):
     with subprocess.Popen(["sleep", "30"]) as sleeper:
         try:
             (state / "dashboard.pid").write_text(f"{sleeper.pid} 8765\n", encoding="utf-8")
+            (state / "dashboard.runner.lock").write_text(f"{sleeper.pid}\n", encoding="utf-8")
             result = run("--stop")
             assert result.returncode == 0, result.stderr
             assert sleeper.poll() is None
@@ -335,7 +336,11 @@ def test_legacy_launchd_instance_status_and_restart(launcher):
     app_dir = state / "app"
     app_dir.mkdir(parents=True)
     shutil.copy2(project / "run.py", app_dir / "run.py")
-    python_bin = Path(run.env["AI_USAGE_CONDA_BASE"]) / "envs" / "ai-usage-dashboard" / "bin" / "python"
+    conda_base = Path(run.env["AI_USAGE_CONDA_BASE"])
+    symlinked_conda_base = conda_base.parent / "conda-symlink"
+    symlinked_conda_base.symlink_to(conda_base)
+    run.env["AI_USAGE_CONDA_BASE"] = str(symlinked_conda_base)
+    python_bin = symlinked_conda_base / "envs" / "ai-usage-dashboard" / "bin" / "python"
     plist_path = state / "dashboard.plist"
     domain = launchd_domain()
 
