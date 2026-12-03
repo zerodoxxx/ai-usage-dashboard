@@ -146,22 +146,9 @@ cleanup_owned_markers() {
 sync_app() {
   [[ "$SCRIPT_DIR" == "$APP_DIR" ]] && return 0
   mkdir -p "$APP_DIR"
-  /usr/bin/rsync -a --delete \
-    --exclude='__pycache__' \
-    --exclude='*.pyc' \
-    --exclude='*.pyo' \
-    --exclude='.DS_Store' \
-    --exclude='.env' \
-    --exclude='.env.*' \
-    --exclude='*.db' \
-    --exclude='*.db-*' \
-    --include='/launch.sh' \
-    --include='/run.py' \
-    --include='/requirements.txt' \
-    --include='/src/' \
-    --include='/src/**' \
-    --exclude='*' \
-    "$SCRIPT_DIR/" "$APP_DIR/"
+  rsync -a --delete --exclude=/.git --exclude=/.worktrees --exclude=/.claude --exclude=/.omc \
+    --exclude=/.pytest_cache --exclude=/.ruff_cache --exclude=/test --exclude=/tmp --exclude=__pycache__ \
+    --exclude=node_modules --exclude=.env --exclude='*.db' --exclude='*.db-*' "$SCRIPT_DIR/" "$APP_DIR/"
 }
 
 ensure_runner_app() {
@@ -367,7 +354,16 @@ shopt -s execfail
 exec nice -n "$nice_level" "$launch_script" "$@"
 '
 
-if ! /usr/bin/open -n -g -j --env BASH_ENV= "$RUNNER_APP" --args -c "$worker_script" \
+# LaunchServices inherits open's environment unless cleared; pass only what launch.sh and run.py read.
+open_env=(/usr/bin/env -i)
+while IFS= read -r name; do
+  if [[ -n "${!name+set}" ]]; then
+    open_env+=("$name=${!name}")
+  fi
+done < <(compgen -e | grep -E '^(AI_USAGE_|DASHBOARD_)' || true; printf '%s\n' PATH HOME TMPDIR XDG_CACHE_HOME \
+  CLAUDE_CONFIG_DIR CLAUDE_DIR GEMINI_HOME T3CODE_HOME)
+
+if ! "${open_env[@]}" /usr/bin/open -n -g -j --env BASH_ENV= "$RUNNER_APP" --args -c "$worker_script" \
   runner-worker "$$" "$REQUEST_FILE" "$PID_FILE" "$LOG_FILE" "$PORT" "$NICE_LEVEL" "$APP_DIR/launch.sh" "${launch_args[@]}" >>"$LOG_FILE" 2>&1; then
   echo "Dashboard failed to start. See $LOG_FILE" >&2
   exit 1

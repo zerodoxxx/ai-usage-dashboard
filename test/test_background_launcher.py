@@ -12,8 +12,8 @@ import shutil
 import signal
 import socket
 import subprocess
-import sys
 import time
+import venv
 from pathlib import Path
 from textwrap import dedent
 
@@ -34,12 +34,13 @@ def launcher(tmp_path):
         shutil.copy2(ROOT / script, project)
 
     conda_base = tmp_path / "conda"
-    env_bin = conda_base / "envs" / "ai-usage-dashboard" / "bin"
-    env_bin.mkdir(parents=True)
-    (env_bin / "python").symlink_to(sys.executable)
+    conda_env = conda_base / "envs" / "ai-usage-dashboard"
+    conda_env.parent.mkdir(parents=True)
+    venv.create(conda_env, with_pip=False, symlinks=True)
 
     (project / "requirements.txt").write_text("test-package==1\n", encoding="utf-8")
-    pip = project / "pip"
+    site_packages = next((conda_env / "lib").glob("python*/site-packages"))
+    pip = site_packages / "pip"
     pip.mkdir()
     (pip / "__init__.py").touch()
     (pip / "__main__.py").write_text(
@@ -90,12 +91,6 @@ def launcher(tmp_path):
         "DASHBOARD_NICE": "0",
         # The server runs from a copy, so the stubs record into the checkout via an absolute path.
         "AI_USAGE_TEST_OUT": str(project),
-        # The product only copies its runtime allowlist to state/app, so expose the pip stub via PYTHONPATH.
-        "PYTHONPATH": (
-            f"{project}{os.pathsep}{os.environ['PYTHONPATH']}"
-            if os.environ.get("PYTHONPATH")
-            else str(project)
-        ),
         # A unique launchd label keeps tests away from the real dashboard job.
         "AI_USAGE_LAUNCHD_LABEL": f"com.zerodoxxx.ai-usage-dashboard.test.{os.getpid()}.{tmp_path.name}",
     }
@@ -295,7 +290,6 @@ def test_stop_does_not_signal_an_unrelated_pid(launcher):
     with subprocess.Popen(["sleep", "30"]) as sleeper:
         try:
             (state / "dashboard.pid").write_text(f"{sleeper.pid} 8765\n", encoding="utf-8")
-            (state / "dashboard.runner.lock").write_text(f"{sleeper.pid}\n", encoding="utf-8")
             result = run("--stop")
             assert result.returncode == 0, result.stderr
             assert sleeper.poll() is None
@@ -399,3 +393,33 @@ def test_legacy_launchd_instance_status_and_restart(launcher):
         for dom in (f"gui/{os.getuid()}", f"user/{os.getuid()}"):
             subprocess.run(["launchctl", "bootout", f"{dom}/{label}"], capture_output=True)
         assert not launchd_job_exists(label)
+
+
+@pytest.mark.parametrize("env_var", ["PYTHONHOME", "PYTHONPATH"])
+def test_launcher_ignores_inherited_python_env(launcher, tmp_path, env_var):
+    run, project, state = launcher
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    if env_var == "PYTHONHOME":
+        bad_value = str(tmp_path / "bad-pythonhome")
+    else:
+        poison_dir = tmp_path / "poison-pythonpath"
+        poison_pip = poison_dir / "pip"
+        poison_pip.mkdir(parents=True)
+        (poison_pip / "__init__.py").write_text(
+            'raise RuntimeError("poison pip loaded from PYTHONPATH")\n',
+            encoding="utf-8",
+        )
+        bad_value = str(poison_dir)
+
+    started = run("--port", str(port), "--no-browser", **{env_var: bad_value})
+    log_text = (state / "dashboard.log").read_text(encoding="utf-8") if (state / "dashboard.log").exists() else ""
+    assert started.returncode == 0, f"{started.stderr}\n{log_text}"
+    assert (project / "pip.log").read_text(encoding="utf-8").splitlines() == ["test-package==1"]
+    assert len((project / "servers.log").read_text(encoding="utf-8").splitlines()) == 1
+
+    status = run("--status")
+    assert status.returncode == 0, status.stderr
+    assert f"http://127.0.0.1:{port}" in status.stdout
