@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import pty
 import re
 import select
@@ -11,8 +12,8 @@ import shutil
 import signal
 import socket
 import subprocess
-import sys
 import time
+import venv
 from pathlib import Path
 from textwrap import dedent
 
@@ -20,7 +21,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(
-    any(shutil.which(command) is None for command in ("bash", "curl", "lsof", "shlock")),
+    any(shutil.which(command) is None for command in ("bash", "curl", "lsof", "lsappinfo", "shlock")),
     reason="launcher requires the macOS command-line tools",
 )
 
@@ -33,12 +34,13 @@ def launcher(tmp_path):
         shutil.copy2(ROOT / script, project)
 
     conda_base = tmp_path / "conda"
-    env_bin = conda_base / "envs" / "ai-usage-dashboard" / "bin"
-    env_bin.mkdir(parents=True)
-    (env_bin / "python").symlink_to(sys.executable)
+    conda_env = conda_base / "envs" / "ai-usage-dashboard"
+    conda_env.parent.mkdir(parents=True)
+    venv.create(conda_env, with_pip=False, symlinks=True)
 
     (project / "requirements.txt").write_text("test-package==1\n", encoding="utf-8")
-    pip = project / "pip"
+    site_packages = next((conda_env / "lib").glob("python*/site-packages"))
+    pip = site_packages / "pip"
     pip.mkdir()
     (pip / "__init__.py").touch()
     (pip / "__main__.py").write_text(
@@ -57,6 +59,7 @@ def launcher(tmp_path):
         dedent(
             """
             import os
+            import socket
             import sys
             import json
             from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -67,10 +70,15 @@ def launcher(tmp_path):
                     self.send_response(200 if self.path == "/api/health" else 404)
                     self.end_headers()
 
-            with (Path(os.environ["AI_USAGE_TEST_OUT"]) / "servers.log").open("a") as log:
-                log.write(json.dumps([os.getpid(), os.environ.get("AI_USAGE_PREWARM")]) + "\\n")
+            if out_dir := os.environ.get("AI_USAGE_TEST_OUT"):
+                with (Path(out_dir) / "servers.log").open("a") as log:
+                    log.write(json.dumps([os.getpid(), os.environ.get("AI_USAGE_PREWARM")]) + "\\n")
 
-            HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
+            server = HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler)
+            if ready_port := os.environ.get("AI_USAGE_TEST_READY_PORT"):
+                with socket.create_connection(("127.0.0.1", int(ready_port)), timeout=5) as conn:
+                    conn.sendall(f"{os.getpid()}\\n".encode())
+            server.serve_forever()
             """
         ),
         encoding="utf-8",
@@ -111,12 +119,31 @@ def launcher(tmp_path):
         subprocess.run(["launchctl", "bootout", f"{domain}/{env['AI_USAGE_LAUNCHD_LABEL']}"], capture_output=True)
 
 
-def launchd_job_pid(label):
+def launchd_job_exists(label):
     for domain in (f"gui/{os.getuid()}", f"user/{os.getuid()}"):
-        job = subprocess.run(["launchctl", "print", f"{domain}/{label}"], capture_output=True, text=True)
-        if job.returncode == 0:
-            match = re.search(r"^\s*pid = (\d+)$", job.stdout, re.MULTILINE)
-            return int(match.group(1)) if match else None
+        if subprocess.run(["launchctl", "print", f"{domain}/{label}"], capture_output=True).returncode == 0:
+            return True
+    return False
+
+
+def launchd_domain():
+    uid = os.getuid()
+    for domain in (f"gui/{uid}", f"user/{uid}"):
+        if subprocess.run(["launchctl", "print", domain], capture_output=True).returncode == 0:
+            return domain
+    pytest.fail("No valid launchd domain available for legacy launchd setup")
+
+
+def process_cwd(pid):
+    cwd_output = subprocess.run(
+        ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    for line in cwd_output.splitlines():
+        if line.startswith("n"):
+            return Path(line[1:]).resolve()
     return None
 
 
@@ -166,6 +193,7 @@ def test_dashboard_survives_terminal_closure(launcher):
             run.env,
         )
 
+    closed = False
     try:
         output = b""
         deadline = time.monotonic() + 20
@@ -176,19 +204,28 @@ def test_dashboard_survives_terminal_closure(launcher):
         assert re.search(rb"launcher-exit=0\r?\n", output), output
         server_pid = int((state / "dashboard.pid").read_text().split()[0])
 
-        # The server must belong to launchd, not to anything the terminal spawned.
-        ppid = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(server_pid)],
-                                  capture_output=True, text=True).stdout)
-        assert ppid == 1
+        # The server must run in its own LaunchServices BackgroundOnly app from the runtime snapshot,
+        # detached from the terminal's session and process group.
+        app_info = subprocess.run(
+            ["lsappinfo", "info", f"#{server_pid}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert 'bundleID="com.zerodoxxx.ai-usage-dashboard.runner"' in app_info, app_info
+        assert 'type="BackgroundOnly"' in app_info, app_info
+        assert os.getpgid(server_pid) == server_pid
         assert os.getsid(server_pid) != shell_pid
         assert os.getpgid(server_pid) != os.getpgid(shell_pid)
-        assert launchd_job_pid(run.env["AI_USAGE_LAUNCHD_LABEL"]) == server_pid
-        cwd = subprocess.run(["lsof", "-a", "-p", str(server_pid), "-d", "cwd", "-Fn"],
-                             capture_output=True, text=True).stdout
-        assert f"\nn{state.resolve() / 'app'}\n" in cwd, "server should run from the snapshot copy"
+        assert process_cwd(server_pid) == (state / "app").resolve()
+        assert not (state / "dashboard.plist").exists()
+        assert not launchd_job_exists(run.env["AI_USAGE_LAUNCHD_LABEL"])
 
         kill_terminal(shell_pid)
+        closed = True
     finally:
+        if not closed:
+            kill_terminal(shell_pid)
         os.close(master)
         os.waitpid(shell_pid, 0)
 
@@ -247,6 +284,55 @@ def test_reuse_restart_and_sync_only_changed_requirements(launcher):
     assert (project / "pip.log").read_text().splitlines() == ["test-package==1", "test-package==2", "test-package==2"]
 
 
+def test_restart_accepts_a_changed_conda_base(launcher, monkeypatch):
+    run, _project, state = launcher
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    conda_base = Path(run.env["AI_USAGE_CONDA_BASE"])
+    symlinked_conda_base = conda_base.parent / "conda-symlink"
+    symlinked_conda_base.symlink_to(conda_base)
+
+    started = run("--port", str(port), "--no-browser")
+    assert started.returncode == 0, started.stderr
+    marker = state / "dashboard.pid"
+    original_marker = marker.read_text(encoding="utf-8")
+    old_pid = int(original_marker.split()[0])
+
+    try:
+        restarted = run(
+            "--restart", "--port", str(port), "--no-browser", AI_USAGE_CONDA_BASE=str(symlinked_conda_base),
+        )
+    finally:
+        # Restore the marker for fixture cleanup if a faulty restart orphaned the old server.
+        if not marker.exists():
+            marker.write_text(original_marker, encoding="utf-8")
+    assert restarted.returncode == 0, restarted.stderr
+    new_pid, recorded_port = map(int, marker.read_text(encoding="utf-8").split())
+    assert new_pid != old_pid
+    assert recorded_port == port
+    assert f"PID {new_pid}" in restarted.stdout
+    assert subprocess.run(["ps", "-p", str(old_pid)], capture_output=True).returncode != 0
+
+    run.env["AI_USAGE_CONDA_BASE"] = str(symlinked_conda_base)
+    with monkeypatch.context() as config:
+        config.delitem(run.env, "AI_USAGE_CONDA_BASE")
+        status = run("--status")
+    assert status.returncode == 0, status.stderr
+    assert f"PID {new_pid}" in status.stdout
+    assert f"http://127.0.0.1:{port}" in status.stdout
+    assert marker.exists()
+
+    other_conda_base = conda_base.parent / "other-conda"
+    shutil.copytree(conda_base, other_conda_base, symlinks=True)
+    stopped = run("--stop", AI_USAGE_CONDA_BASE=str(other_conda_base))
+    assert stopped.returncode == 0, stopped.stderr
+    assert "Dashboard stopped" in stopped.stdout
+    assert not marker.exists()
+    assert subprocess.run(["ps", "-p", str(new_pid)], capture_output=True).returncode != 0
+
+
 def test_stop_does_not_signal_an_unrelated_pid(launcher):
     run, _project, state = launcher
     state.mkdir()
@@ -281,3 +367,108 @@ def test_stop_recovers_an_interrupted_startup(launcher):
     assert result.returncode == 0, result.stderr
     assert not (state / "dashboard.pid").exists()
     assert subprocess.run(["ps", "-p", pip_pid], capture_output=True).returncode != 0
+
+
+def test_legacy_launchd_instance_status_and_restart(launcher):
+    run, project, state = launcher
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    label = run.env["AI_USAGE_LAUNCHD_LABEL"]
+    app_dir = state / "app"
+    app_dir.mkdir(parents=True)
+    shutil.copy2(project / "run.py", app_dir / "run.py")
+    conda_base = Path(run.env["AI_USAGE_CONDA_BASE"])
+    symlinked_conda_base = conda_base.parent / "conda-symlink"
+    symlinked_conda_base.symlink_to(conda_base)
+    run.env["AI_USAGE_CONDA_BASE"] = str(symlinked_conda_base)
+    python_bin = symlinked_conda_base / "envs" / "ai-usage-dashboard" / "bin" / "python"
+    plist_path = state / "dashboard.plist"
+    domain = launchd_domain()
+
+    try:
+        with socket.socket() as ready_sock:
+            ready_sock.bind(("127.0.0.1", 0))
+            ready_sock.listen(1)
+            ready_sock.settimeout(10)
+            ready_port = ready_sock.getsockname()[1]
+
+            plist_data = {
+                "Label": label,
+                "ProgramArguments": [str(python_bin), "run.py", "--port", str(port), "--no-reload"],
+                "WorkingDirectory": str(app_dir),
+                "StandardOutPath": str(state / "dashboard.log"),
+                "StandardErrorPath": str(state / "dashboard.log"),
+                "RunAtLoad": True,
+                "KeepAlive": False,
+                "EnvironmentVariables": {"AI_USAGE_TEST_READY_PORT": str(ready_port)},
+            }
+            plist_path.write_bytes(plistlib.dumps(plist_data))
+
+            bootstrap = subprocess.run(
+                ["launchctl", "bootstrap", domain, str(plist_path)],
+                capture_output=True,
+                text=True,
+            )
+            assert bootstrap.returncode == 0, f"launchctl bootstrap failed: {bootstrap.stderr}"
+
+            conn, _ = ready_sock.accept()
+            with conn:
+                conn.settimeout(5)
+                chunks = []
+                while chunk := conn.recv(64):
+                    chunks.append(chunk)
+            legacy_pid = int(b"".join(chunks).decode().strip())
+
+        (state / "dashboard.pid").write_text(f"{legacy_pid} {port}\n", encoding="utf-8")
+
+        status = run("--status")
+        assert status.returncode == 0, status.stderr
+        assert f"http://127.0.0.1:{port}" in status.stdout
+        assert f"PID {legacy_pid}" in status.stdout
+
+        restarted = run("--restart", "--no-browser")
+        assert restarted.returncode == 0, restarted.stderr
+        assert f"http://127.0.0.1:{port}" in restarted.stdout
+        new_pid = int((state / "dashboard.pid").read_text(encoding="utf-8").split()[0])
+        assert new_pid != legacy_pid
+        assert f"PID {new_pid}" in restarted.stdout
+        assert not launchd_job_exists(label)
+        assert subprocess.run(["ps", "-p", str(legacy_pid)], capture_output=True).returncode != 0
+        assert subprocess.run(["ps", "-p", str(new_pid)], capture_output=True).returncode == 0
+    finally:
+        run("--stop")
+        for dom in (f"gui/{os.getuid()}", f"user/{os.getuid()}"):
+            subprocess.run(["launchctl", "bootout", f"{dom}/{label}"], capture_output=True)
+        assert not launchd_job_exists(label)
+
+
+@pytest.mark.parametrize("env_var", ["PYTHONHOME", "PYTHONPATH"])
+def test_launcher_ignores_inherited_python_env(launcher, tmp_path, env_var):
+    run, project, state = launcher
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    if env_var == "PYTHONHOME":
+        bad_value = str(tmp_path / "bad-pythonhome")
+    else:
+        poison_dir = tmp_path / "poison-pythonpath"
+        poison_pip = poison_dir / "pip"
+        poison_pip.mkdir(parents=True)
+        (poison_pip / "__init__.py").write_text(
+            'raise RuntimeError("poison pip loaded from PYTHONPATH")\n',
+            encoding="utf-8",
+        )
+        bad_value = str(poison_dir)
+
+    started = run("--port", str(port), "--no-browser", **{env_var: bad_value})
+    log_text = (state / "dashboard.log").read_text(encoding="utf-8") if (state / "dashboard.log").exists() else ""
+    assert started.returncode == 0, f"{started.stderr}\n{log_text}"
+    assert (project / "pip.log").read_text(encoding="utf-8").splitlines() == ["test-package==1"]
+    assert len((project / "servers.log").read_text(encoding="utf-8").splitlines()) == 1
+
+    status = run("--status")
+    assert status.returncode == 0, status.stderr
+    assert f"http://127.0.0.1:{port}" in status.stdout
