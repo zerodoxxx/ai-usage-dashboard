@@ -14,7 +14,7 @@
   const PageActivity = window.PageActivity || { isActive: () => true, onChange: () => () => {} };
 
   const THEME_KEY = 'aiud.theme';
-  const DEFAULT_TIME_RANGE = '30d';
+  const DEFAULT_TIME_RANGE = 'month';
   const DEFAULT_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 
   const RANGE_PHRASES = {
