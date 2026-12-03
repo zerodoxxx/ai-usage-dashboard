@@ -192,12 +192,17 @@ fi
 echo "Starting dashboard in the background..."
 echo "Logs: $LOG_FILE"
 
-# Give this job a separate process group so a stopped startup also stops setup.
+SESSION_PYTHON="$PYTHON"
+if [[ ! -x "$SESSION_PYTHON" ]]; then
+  SESSION_PYTHON="$CONDA_BASE/bin/python"
+fi
+
+# A new session detaches the dashboard from the terminal and gives setup its own process group.
 # launch.sh execs the server, so its PID remains the dashboard's PID.
-set -m
-nohup nice -n "$NICE_LEVEL" "$SCRIPT_DIR/launch.sh" "${launch_args[@]}" >>"$LOG_FILE" 2>&1 < /dev/null &
-pid=$!
 set +m
+nohup "$SESSION_PYTHON" -S -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+  nice -n "$NICE_LEVEL" "$SCRIPT_DIR/launch.sh" "${launch_args[@]}" >>"$LOG_FILE" 2>&1 < /dev/null &
+pid=$!
 printf '%s %s\n' "$pid" "$PORT" > "$PID_FILE"
 disown "$pid" 2>/dev/null || true
 

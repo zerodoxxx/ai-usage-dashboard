@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import pty
+import re
+import select
 import shutil
 import socket
 import subprocess
@@ -97,6 +100,48 @@ def launcher(tmp_path):
 
     yield run, project, state
     run("--stop")
+
+
+def test_dashboard_survives_terminal_closure(launcher):
+    run, project, state = launcher
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    env = {
+        **os.environ,
+        "AI_USAGE_CONDA_BASE": str(state.parent / "conda"),
+        "AI_USAGE_DASHBOARD_STATE_DIR": str(state),
+        "DASHBOARD_NICE": "0",
+    }
+    shell_pid, master = pty.fork()
+    if shell_pid == 0:
+        os.chdir(project)
+        os.execvpe(
+            "bash",
+            ["bash", "-c", '"$@"; result=$?; printf "\\nlauncher-exit=%s\\n" "$result"; read -r _',
+             "shell", "bash", str(project / "launch_background.sh"), "--port", str(port), "--no-browser"],
+            env,
+        )
+
+    try:
+        output = b""
+        deadline = time.monotonic() + 20
+        while not re.search(rb"launcher-exit=\d+\r?\n", output):
+            remaining = deadline - time.monotonic()
+            assert remaining > 0 and select.select([master], [], [], remaining)[0], output
+            output += os.read(master, 4096)
+        assert re.search(rb"launcher-exit=0\r?\n", output), output
+        server_pid = int((state / "dashboard.pid").read_text().split()[0])
+        server_session = os.getsid(server_pid)
+    finally:
+        os.close(master)
+        os.waitpid(shell_pid, 0)
+
+    status = run("--status")
+    assert status.returncode == 0, status.stderr
+    assert f"http://127.0.0.1:{port}" in status.stdout
+    assert server_session != shell_pid, "dashboard still belongs to the terminal session"
 
 
 def test_reuse_restart_and_sync_only_changed_requirements(launcher):
