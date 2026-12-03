@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import pty
 import re
 import select
@@ -20,7 +21,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(
-    any(shutil.which(command) is None for command in ("bash", "curl", "lsof", "shlock")),
+    any(shutil.which(command) is None for command in ("bash", "curl", "lsof", "lsappinfo", "shlock")),
     reason="launcher requires the macOS command-line tools",
 )
 
@@ -57,6 +58,7 @@ def launcher(tmp_path):
         dedent(
             """
             import os
+            import socket
             import sys
             import json
             from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -67,10 +69,15 @@ def launcher(tmp_path):
                     self.send_response(200 if self.path == "/api/health" else 404)
                     self.end_headers()
 
-            with (Path(os.environ["AI_USAGE_TEST_OUT"]) / "servers.log").open("a") as log:
-                log.write(json.dumps([os.getpid(), os.environ.get("AI_USAGE_PREWARM")]) + "\\n")
+            if out_dir := os.environ.get("AI_USAGE_TEST_OUT"):
+                with (Path(out_dir) / "servers.log").open("a") as log:
+                    log.write(json.dumps([os.getpid(), os.environ.get("AI_USAGE_PREWARM")]) + "\\n")
 
-            HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
+            server = HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler)
+            if ready_port := os.environ.get("AI_USAGE_TEST_READY_PORT"):
+                with socket.create_connection(("127.0.0.1", int(ready_port)), timeout=5) as conn:
+                    conn.sendall(f"{os.getpid()}\\n".encode())
+            server.serve_forever()
             """
         ),
         encoding="utf-8",
@@ -83,6 +90,12 @@ def launcher(tmp_path):
         "DASHBOARD_NICE": "0",
         # The server runs from a copy, so the stubs record into the checkout via an absolute path.
         "AI_USAGE_TEST_OUT": str(project),
+        # The product only copies its runtime allowlist to state/app, so expose the pip stub via PYTHONPATH.
+        "PYTHONPATH": (
+            f"{project}{os.pathsep}{os.environ['PYTHONPATH']}"
+            if os.environ.get("PYTHONPATH")
+            else str(project)
+        ),
         # A unique launchd label keeps tests away from the real dashboard job.
         "AI_USAGE_LAUNCHD_LABEL": f"com.zerodoxxx.ai-usage-dashboard.test.{os.getpid()}.{tmp_path.name}",
     }
@@ -111,12 +124,31 @@ def launcher(tmp_path):
         subprocess.run(["launchctl", "bootout", f"{domain}/{env['AI_USAGE_LAUNCHD_LABEL']}"], capture_output=True)
 
 
-def launchd_job_pid(label):
+def launchd_job_exists(label):
     for domain in (f"gui/{os.getuid()}", f"user/{os.getuid()}"):
-        job = subprocess.run(["launchctl", "print", f"{domain}/{label}"], capture_output=True, text=True)
-        if job.returncode == 0:
-            match = re.search(r"^\s*pid = (\d+)$", job.stdout, re.MULTILINE)
-            return int(match.group(1)) if match else None
+        if subprocess.run(["launchctl", "print", f"{domain}/{label}"], capture_output=True).returncode == 0:
+            return True
+    return False
+
+
+def launchd_domain():
+    uid = os.getuid()
+    for domain in (f"gui/{uid}", f"user/{uid}"):
+        if subprocess.run(["launchctl", "print", domain], capture_output=True).returncode == 0:
+            return domain
+    pytest.fail("No valid launchd domain available for legacy launchd setup")
+
+
+def process_cwd(pid):
+    cwd_output = subprocess.run(
+        ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    for line in cwd_output.splitlines():
+        if line.startswith("n"):
+            return Path(line[1:]).resolve()
     return None
 
 
@@ -166,6 +198,7 @@ def test_dashboard_survives_terminal_closure(launcher):
             run.env,
         )
 
+    closed = False
     try:
         output = b""
         deadline = time.monotonic() + 20
@@ -176,19 +209,28 @@ def test_dashboard_survives_terminal_closure(launcher):
         assert re.search(rb"launcher-exit=0\r?\n", output), output
         server_pid = int((state / "dashboard.pid").read_text().split()[0])
 
-        # The server must belong to launchd, not to anything the terminal spawned.
-        ppid = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(server_pid)],
-                                  capture_output=True, text=True).stdout)
-        assert ppid == 1
+        # The server must run in its own LaunchServices BackgroundOnly app from the runtime snapshot,
+        # detached from the terminal's session and process group.
+        app_info = subprocess.run(
+            ["lsappinfo", "info", f"#{server_pid}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert 'bundleID="com.zerodoxxx.ai-usage-dashboard.runner"' in app_info, app_info
+        assert 'type="BackgroundOnly"' in app_info, app_info
+        assert os.getpgid(server_pid) == server_pid
         assert os.getsid(server_pid) != shell_pid
         assert os.getpgid(server_pid) != os.getpgid(shell_pid)
-        assert launchd_job_pid(run.env["AI_USAGE_LAUNCHD_LABEL"]) == server_pid
-        cwd = subprocess.run(["lsof", "-a", "-p", str(server_pid), "-d", "cwd", "-Fn"],
-                             capture_output=True, text=True).stdout
-        assert f"\nn{state.resolve() / 'app'}\n" in cwd, "server should run from the snapshot copy"
+        assert process_cwd(server_pid) == (state / "app").resolve()
+        assert not (state / "dashboard.plist").exists()
+        assert not launchd_job_exists(run.env["AI_USAGE_LAUNCHD_LABEL"])
 
         kill_terminal(shell_pid)
+        closed = True
     finally:
+        if not closed:
+            kill_terminal(shell_pid)
         os.close(master)
         os.waitpid(shell_pid, 0)
 
@@ -281,3 +323,74 @@ def test_stop_recovers_an_interrupted_startup(launcher):
     assert result.returncode == 0, result.stderr
     assert not (state / "dashboard.pid").exists()
     assert subprocess.run(["ps", "-p", pip_pid], capture_output=True).returncode != 0
+
+
+def test_legacy_launchd_instance_status_and_restart(launcher):
+    run, project, state = launcher
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    label = run.env["AI_USAGE_LAUNCHD_LABEL"]
+    app_dir = state / "app"
+    app_dir.mkdir(parents=True)
+    shutil.copy2(project / "run.py", app_dir / "run.py")
+    python_bin = Path(run.env["AI_USAGE_CONDA_BASE"]) / "envs" / "ai-usage-dashboard" / "bin" / "python"
+    plist_path = state / "dashboard.plist"
+    domain = launchd_domain()
+
+    try:
+        with socket.socket() as ready_sock:
+            ready_sock.bind(("127.0.0.1", 0))
+            ready_sock.listen(1)
+            ready_sock.settimeout(10)
+            ready_port = ready_sock.getsockname()[1]
+
+            plist_data = {
+                "Label": label,
+                "ProgramArguments": [str(python_bin), "run.py", "--port", str(port), "--no-reload"],
+                "WorkingDirectory": str(app_dir),
+                "StandardOutPath": str(state / "dashboard.log"),
+                "StandardErrorPath": str(state / "dashboard.log"),
+                "RunAtLoad": True,
+                "KeepAlive": False,
+                "EnvironmentVariables": {"AI_USAGE_TEST_READY_PORT": str(ready_port)},
+            }
+            plist_path.write_bytes(plistlib.dumps(plist_data))
+
+            bootstrap = subprocess.run(
+                ["launchctl", "bootstrap", domain, str(plist_path)],
+                capture_output=True,
+                text=True,
+            )
+            assert bootstrap.returncode == 0, f"launchctl bootstrap failed: {bootstrap.stderr}"
+
+            conn, _ = ready_sock.accept()
+            with conn:
+                conn.settimeout(5)
+                chunks = []
+                while chunk := conn.recv(64):
+                    chunks.append(chunk)
+            legacy_pid = int(b"".join(chunks).decode().strip())
+
+        (state / "dashboard.pid").write_text(f"{legacy_pid} {port}\n", encoding="utf-8")
+
+        status = run("--status")
+        assert status.returncode == 0, status.stderr
+        assert f"http://127.0.0.1:{port}" in status.stdout
+        assert f"PID {legacy_pid}" in status.stdout
+
+        restarted = run("--restart", "--no-browser")
+        assert restarted.returncode == 0, restarted.stderr
+        assert f"http://127.0.0.1:{port}" in restarted.stdout
+        new_pid = int((state / "dashboard.pid").read_text(encoding="utf-8").split()[0])
+        assert new_pid != legacy_pid
+        assert f"PID {new_pid}" in restarted.stdout
+        assert not launchd_job_exists(label)
+        assert subprocess.run(["ps", "-p", str(legacy_pid)], capture_output=True).returncode != 0
+        assert subprocess.run(["ps", "-p", str(new_pid)], capture_output=True).returncode == 0
+    finally:
+        run("--stop")
+        for dom in (f"gui/{os.getuid()}", f"user/{os.getuid()}"):
+            subprocess.run(["launchctl", "bootout", f"{dom}/{label}"], capture_output=True)
+        assert not launchd_job_exists(label)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start or reuse the dashboard as a launchd job so it outlives this terminal.
+# Start or reuse the dashboard as a macOS background app.
 # Usage: bash launch_background.sh [--port 8765] [--no-browser] [--restart] [--setup]
 #        bash launch_background.sh --status | --stop | --log
 set -euo pipefail
@@ -12,11 +12,6 @@ LOG_FILE="$STATE_DIR/dashboard.log"
 LOCK_FILE="$STATE_DIR/dashboard.lock"
 PLIST_FILE="$STATE_DIR/dashboard.plist"
 LAUNCHD_LABEL="${AI_USAGE_LAUNCHD_LABEL:-com.zerodoxxx.ai-usage-dashboard.server}"
-LAUNCHD_DOMAIN="gui/$(id -u)"
-if ! launchctl print "$LAUNCHD_DOMAIN" >/dev/null 2>&1; then
-  LAUNCHD_DOMAIN="user/$(id -u)"
-fi
-LAUNCHD_JOB="$LAUNCHD_DOMAIN/$LAUNCHD_LABEL"
 CONDA_BASE="${AI_USAGE_CONDA_BASE:-/opt/homebrew/Caskroom/miniconda/base}"
 PYTHON="$CONDA_BASE/envs/ai-usage-dashboard/bin/python"
 PORT=""
@@ -55,8 +50,21 @@ if [[ "$ACTION" == log ]]; then
 fi
 
 mkdir -p "$STATE_DIR"
-# launchd jobs cannot read privacy-protected folders such as ~/Desktop, so the job runs a snapshot copy.
-APP_DIR="$(cd "$STATE_DIR" && pwd -P)/app"
+STATE_DIR="$(cd "$STATE_DIR" && pwd -P)"
+PID_FILE="$STATE_DIR/dashboard.pid"
+LOG_FILE="$STATE_DIR/dashboard.log"
+LOCK_FILE="$STATE_DIR/dashboard.lock"
+RUNNER_LOCK_FILE="$STATE_DIR/dashboard.runner.lock"
+PLIST_FILE="$STATE_DIR/dashboard.plist"
+APP_DIR="$STATE_DIR/app"
+RUNNER_APP="$STATE_DIR/runner.app"
+if [[ -d "$CONDA_BASE" ]]; then
+  CONDA_BASE="$(cd "$CONDA_BASE" && pwd -P)"
+  if [[ -n "${AI_USAGE_CONDA_BASE+set}" ]]; then
+    export AI_USAGE_CONDA_BASE="$CONDA_BASE"
+  fi
+  PYTHON="$CONDA_BASE/envs/ai-usage-dashboard/bin/python"
+fi
 # macOS shlock acquires the lock atomically and clears it if the owning PID dies.
 if ! shlock -f "$LOCK_FILE" -p "$$"; then
   echo "Another dashboard launcher operation is in progress. See $LOG_FILE" >&2
@@ -89,8 +97,19 @@ managed_process() {
       done
       return 1
       ;;
-    "bash $APP_DIR/launch.sh --port $RUNNING_PORT --no-browser"|"bash $APP_DIR/launch.sh --port $RUNNING_PORT --no-browser --setup"|\
-    "bash $SCRIPT_DIR/launch.sh --port $RUNNING_PORT --no-browser"|"bash $SCRIPT_DIR/launch.sh --port $RUNNING_PORT --no-browser --setup")
+    "bash $APP_DIR/launch.sh --port $RUNNING_PORT --no-browser"|\
+    "bash $APP_DIR/launch.sh --port $RUNNING_PORT --no-browser --setup"|\
+    "/usr/bin/env bash $APP_DIR/launch.sh --port $RUNNING_PORT --no-browser"|\
+    "/usr/bin/env bash $APP_DIR/launch.sh --port $RUNNING_PORT --no-browser --setup"|\
+    "nice -n "[0-9]" $APP_DIR/launch.sh --port $RUNNING_PORT --no-browser"|\
+    "nice -n "[0-9]" $APP_DIR/launch.sh --port $RUNNING_PORT --no-browser --setup"|\
+    "nice -n "[0-9][0-9]" $APP_DIR/launch.sh --port $RUNNING_PORT --no-browser"|\
+    "nice -n "[0-9][0-9]" $APP_DIR/launch.sh --port $RUNNING_PORT --no-browser --setup"|\
+    "$RUNNER_APP/Contents/MacOS/runner -c "*|\
+    "bash $SCRIPT_DIR/launch.sh --port $RUNNING_PORT --no-browser"|\
+    "bash $SCRIPT_DIR/launch.sh --port $RUNNING_PORT --no-browser --setup"|\
+    "/usr/bin/env bash $SCRIPT_DIR/launch.sh --port $RUNNING_PORT --no-browser"|\
+    "/usr/bin/env bash $SCRIPT_DIR/launch.sh --port $RUNNING_PORT --no-browser --setup")
       PROCESS_STARTING=true
       ;;
     *) return 1 ;;
@@ -114,65 +133,109 @@ open_browser() {
   fi
 }
 
-remove_job() {
-  launchctl bootout "$LAUNCHD_JOB" >/dev/null 2>&1 || true
-}
-
-job_pid() {
-  launchctl print "$LAUNCHD_JOB" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\)$/\1/p' | head -n 1
-}
-
-xml_escape() {
-  local value="$1"
-  value="${value//&/&amp;}"
-  value="${value//</&lt;}"
-  value="${value//>/&gt;}"
-  printf '%s' "$value"
-}
-
-write_plist() {
-  local arg name
-  {
-    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
-      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-      '<plist version="1.0">' '<dict>'
-    printf '<key>Label</key><string>%s</string>\n' "$(xml_escape "$LAUNCHD_LABEL")"
-    printf '<key>ProgramArguments</key><array>\n'
-    for arg in /usr/bin/nice -n "$NICE_LEVEL" "$APP_DIR/launch.sh" "$@"; do
-      printf '<string>%s</string>\n' "$(xml_escape "$arg")"
-    done
-    printf '</array>\n'
-    printf '<key>WorkingDirectory</key><string>%s</string>\n' "$(xml_escape "$APP_DIR")"
-    printf '<key>StandardOutPath</key><string>%s</string>\n' "$(xml_escape "$LOG_FILE")"
-    printf '<key>StandardErrorPath</key><string>%s</string>\n' "$(xml_escape "$LOG_FILE")"
-    printf '<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><false/>\n'
-    printf '<key>EnvironmentVariables</key><dict>\n'
-    # The job does not inherit this shell's environment; pass what launch.sh and run.py read.
-    while IFS= read -r name; do
-      if [[ -n "${!name+set}" ]]; then
-        printf '<key>%s</key><string>%s</string>\n' "$name" "$(xml_escape "${!name}")"
-      fi
-    done < <(compgen -e | grep -E '^(AI_USAGE_|DASHBOARD_)'; printf '%s\n' PATH HOME TMPDIR XDG_CACHE_HOME \
-      CLAUDE_CONFIG_DIR CLAUDE_DIR GEMINI_HOME T3CODE_HOME)
-    printf '%s\n' '</dict>' '</dict>' '</plist>'
-  } > "$PLIST_FILE"
+cleanup_owned_markers() {
+  local owner_pid="$1" file_pid=""
+  if [[ -s "$PID_FILE" ]]; then
+    read -r file_pid _ < "$PID_FILE" || true
+    if [[ "$file_pid" == "$owner_pid" ]]; then
+      rm -f "$PID_FILE"
+    fi
+  fi
+  if [[ -s "$RUNNER_LOCK_FILE" ]]; then
+    read -r file_pid _ < "$RUNNER_LOCK_FILE" || true
+    if [[ "$file_pid" == "$owner_pid" ]]; then
+      rm -f "$RUNNER_LOCK_FILE"
+    fi
+  fi
 }
 
 sync_app() {
   [[ "$SCRIPT_DIR" == "$APP_DIR" ]] && return 0
   mkdir -p "$APP_DIR"
-  rsync -a --delete --exclude=/.git --exclude=/.worktrees --exclude=/.claude --exclude=/.omc \
-    --exclude=/.pytest_cache --exclude=/.ruff_cache --exclude=/test --exclude=/tmp --exclude=__pycache__ \
-    --exclude=node_modules --exclude=.env --exclude='*.db' --exclude='*.db-*' "$SCRIPT_DIR/" "$APP_DIR/"
+  /usr/bin/rsync -a --delete \
+    --exclude='__pycache__' \
+    --exclude='*.pyc' \
+    --exclude='*.pyo' \
+    --exclude='.DS_Store' \
+    --exclude='.env' \
+    --exclude='.env.*' \
+    --exclude='*.db' \
+    --exclude='*.db-*' \
+    --include='/launch.sh' \
+    --include='/run.py' \
+    --include='/requirements.txt' \
+    --include='/src/' \
+    --include='/src/**' \
+    --exclude='*' \
+    "$SCRIPT_DIR/" "$APP_DIR/"
 }
 
-stop_dashboard() {
-  local target="$RUNNING_PID" group
-  if $PROCESS_STARTING; then
+ensure_runner_app() {
+  local macos_dir="$RUNNER_APP/Contents/MacOS"
+  local plist_path="$RUNNER_APP/Contents/Info.plist"
+  local exe_path="$macos_dir/runner"
+  local plist_tmp
+
+  mkdir -p "$macos_dir"
+  if [[ ! -L "$exe_path" || "$(readlink "$exe_path" 2>/dev/null || true)" != "/bin/bash" ]]; then
+    ln -sfn /bin/bash "$exe_path"
+  fi
+
+  plist_tmp="$(mktemp "$RUNNER_APP/Contents/Info.plist.XXXXXX")"
+  cat > "$plist_tmp" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.zerodoxxx.ai-usage-dashboard.runner</string>
+  <key>CFBundleName</key>
+  <string>runner</string>
+  <key>CFBundleExecutable</key>
+  <string>runner</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>LSBackgroundOnly</key>
+  <true/>
+</dict>
+</plist>
+EOF
+  if [[ -f "$plist_path" ]] && cmp -s "$plist_tmp" "$plist_path"; then
+    rm -f "$plist_tmp"
+  else
+    mv -f "$plist_tmp" "$plist_path"
+  fi
+}
+
+bootout_legacy_job() {
+  [[ -f "$PLIST_FILE" ]] || return 0
+  local uid domain print_out line service_path
+  uid="$(id -u)"
+  for domain in "gui/$uid" "user/$uid"; do
+    print_out="$(launchctl print "$domain/$LAUNCHD_LABEL" 2>/dev/null)" || continue
+    service_path=""
+    while IFS= read -r line; do
+      if [[ "$line" =~ ^[[:space:]]*path\ =\ (.+)$ ]]; then
+        service_path="${BASH_REMATCH[1]}"
+        break
+      fi
+    done <<< "$print_out"
+    if [[ -n "$service_path" && "$service_path" -ef "$PLIST_FILE" ]]; then
+      if ! launchctl bootout "$domain/$LAUNCHD_LABEL" >/dev/null; then
+        echo "Could not unload legacy launchd job $domain/$LAUNCHD_LABEL. See $LOG_FILE" >&2
+        return 1
+      fi
+    fi
+  done
+}
+
+terminate_pid_or_pgid() {
+  local pid="$1" use_pgid="$2" target="$1" group
+  if $use_pgid; then
     # A detached startup owns its process group, including Conda and pip.
-    group="$(ps -p "$RUNNING_PID" -o pgid= 2>/dev/null || true)"
-    if [[ "$group" =~ ^[[:space:]]*$RUNNING_PID[[:space:]]*$ ]]; then
-      target="-$RUNNING_PID"
+    group="$(ps -p "$pid" -o pgid= 2>/dev/null || true)"
+    if [[ "$group" =~ ^[[:space:]]*$pid[[:space:]]*$ ]]; then
+      target="-$pid"
     fi
   fi
   kill -TERM -- "$target"
@@ -181,15 +244,71 @@ stop_dashboard() {
     sleep 0.25
   done
   if kill -0 -- "$target" 2>/dev/null; then
-    echo "Dashboard did not stop within 5 seconds (PID $RUNNING_PID). See $LOG_FILE" >&2
+    echo "Dashboard did not stop within 5 seconds (PID $pid). See $LOG_FILE" >&2
     exit 1
   fi
-  remove_job
-  rm -f "$PID_FILE"
+  cleanup_owned_markers "$pid"
+  bootout_legacy_job
   echo "Dashboard stopped"
 }
 
-if managed_process; then
+stop_dashboard() {
+  terminate_pid_or_pgid "$RUNNING_PID" "$PROCESS_STARTING"
+}
+
+recover_or_handle_active_worker() {
+  local lock_pid="" command="" cwd_fields="" dir
+  [[ -s "$RUNNER_LOCK_FILE" ]] || return 1
+  read -r lock_pid _ < "$RUNNER_LOCK_FILE" || true
+  if [[ ! "$lock_pid" =~ ^[1-9][0-9]*$ ]] || ! kill -0 "$lock_pid" 2>/dev/null; then
+    rm -f "$RUNNER_LOCK_FILE"
+    return 1
+  fi
+  command="$(ps -ww -p "$lock_pid" -o command= 2>/dev/null || true)"
+  case "$command" in
+    "$RUNNER_APP/Contents/MacOS/runner -c "*|\
+    "bash $APP_DIR/launch.sh "*|"/usr/bin/env bash $APP_DIR/launch.sh "*|\
+    "nice -n "[0-9]" $APP_DIR/launch.sh "*|"nice -n "[0-9][0-9]" $APP_DIR/launch.sh "*)
+      ;;
+    "$PYTHON run.py --port "*)
+      cwd_fields="$(lsof -a -p "$lock_pid" -d cwd -Fn 2>/dev/null || true)"
+      local matched=false
+      for dir in "$APP_DIR" "$SCRIPT_DIR"; do
+        if [[ "$cwd_fields" == *$'\n'"n$dir"$'\n'* || "$cwd_fields" == *$'\n'"n$dir" ]]; then
+          matched=true
+          break
+        fi
+      done
+      if ! $matched; then
+        echo "Dashboard worker lock is held by PID $lock_pid. See $LOG_FILE" >&2
+        exit 1
+      fi
+      ;;
+    *)
+      echo "Dashboard worker lock is held by PID $lock_pid. See $LOG_FILE" >&2
+      exit 1
+      ;;
+  esac
+  # Live worker holds RUNNER_LOCK_FILE; give it a moment to finish publishing PID_FILE.
+  for _ in {1..20}; do
+    if managed_process; then
+      return 0
+    fi
+    if ! kill -0 "$lock_pid" 2>/dev/null; then
+      rm -f "$RUNNER_LOCK_FILE"
+      return 1
+    fi
+    sleep 0.1
+  done
+  if [[ "$ACTION" == stop ]]; then
+    terminate_pid_or_pgid "$lock_pid" true
+    exit 0
+  fi
+  echo "Dashboard is starting (PID $lock_pid). See $LOG_FILE" >&2
+  exit 1
+}
+
+if managed_process || recover_or_handle_active_worker; then
   if [[ "$ACTION" == stop ]]; then
     stop_dashboard
     exit 0
@@ -226,7 +345,7 @@ if managed_process; then
 else
   rm -f "$PID_FILE"
   [[ "$ACTION" == status ]] && { echo "Dashboard is not running"; exit 1; }
-  remove_job
+  bootout_legacy_job
   [[ "$ACTION" == stop ]] && { echo "Dashboard is not running"; exit 0; }
 fi
 
@@ -258,42 +377,88 @@ fi
 echo "Starting dashboard in the background..."
 echo "Logs: $LOG_FILE"
 
-# launchd owns the job, so nothing the terminal kills on close can reach it.
-# nice and launch.sh exec, so the job's PID becomes the dashboard's PID.
 if ! sync_app >>"$LOG_FILE" 2>&1; then
   echo "Could not copy the dashboard to $APP_DIR. See $LOG_FILE" >&2
   exit 1
 fi
-write_plist "${launch_args[@]}"
-remove_job
-if ! launchctl bootstrap "$LAUNCHD_DOMAIN" "$PLIST_FILE"; then
-  echo "Could not load launchd job $LAUNCHD_JOB. See $LOG_FILE" >&2
+ensure_runner_app
+
+# Launch via a minimal LSBackgroundOnly runner.app so LaunchServices assigns its own coalition.
+# The worker acquires RUNNER_LOCK_FILE, publishes PID+port, and execs nice/staged launch.sh.
+worker_script='
+set -euo pipefail
+runner_lock_file="$1"
+pid_file="$2"
+log_file="$3"
+port="$4"
+nice_level="$5"
+launch_script="$6"
+shift 6
+
+exec </dev/null >>"$log_file" 2>&1
+if ! shlock -f "$runner_lock_file" -p "$$"; then
+  exit 0
+fi
+
+pid_tmp=""
+cleanup_worker() {
+  local file_pid=""
+  if [[ -s "$pid_file" ]]; then
+    read -r file_pid _ < "$pid_file" || true
+    if [[ "$file_pid" == "$$" ]]; then
+      rm -f "$pid_file"
+    fi
+  fi
+  rm -f "$runner_lock_file" ${pid_tmp:+"$pid_tmp"}
+}
+trap cleanup_worker EXIT
+trap "exit 130" INT
+trap "exit 143" TERM
+
+pid_tmp="$(mktemp "$pid_file.XXXXXX")"
+printf "%s %s\n" "$$" "$port" > "$pid_tmp"
+mv -f "$pid_tmp" "$pid_file"
+pid_tmp=""
+
+shopt -s execfail
+exec nice -n "$nice_level" "$launch_script" "$@"
+'
+
+if ! /usr/bin/open -n -g -j --env BASH_ENV= "$RUNNER_APP" --args -c "$worker_script" \
+  runner-worker "$RUNNER_LOCK_FILE" "$PID_FILE" "$LOG_FILE" "$PORT" "$NICE_LEVEL" "$APP_DIR/launch.sh" "${launch_args[@]}" >>"$LOG_FILE" 2>&1; then
+  echo "Dashboard failed to start. See $LOG_FILE" >&2
   exit 1
 fi
+
 pid=""
-for _ in {1..50}; do
-  pid="$(job_pid || true)"
-  [[ -n "$pid" ]] && break
+published_pid=""
+published_port=""
+for _ in {1..100}; do
+  if [[ -s "$PID_FILE" ]]; then
+    read -r published_pid published_port _ < "$PID_FILE" || true
+    if [[ "$published_pid" =~ ^[1-9][0-9]*$ && "$published_port" =~ ^[1-9][0-9]{0,4}$ ]]; then
+      if [[ "$published_port" != "$PORT" ]]; then
+        echo "Dashboard is starting on port $published_port (PID $published_pid). See $LOG_FILE" >&2
+        exit 1
+      fi
+      pid="$published_pid"
+      break
+    fi
+  fi
   sleep 0.1
 done
 if [[ -z "$pid" ]]; then
   echo "Dashboard failed to start. See $LOG_FILE" >&2
-  remove_job
   exit 1
 fi
-printf '%s %s\n' "$pid" "$PORT" > "$PID_FILE"
 
 for _ in {1..120}; do
-  # ps, not kill -0: until launchd's root-owned spawner execs, signalling the PID is denied.
-  if ! ps -p "$pid" >/dev/null 2>&1; then
+  if ! kill -0 "$pid" 2>/dev/null; then
     echo "Dashboard failed to start. See $LOG_FILE" >&2
-    remove_job
-    rm -f "$PID_FILE"
+    cleanup_owned_markers "$pid"
     exit 1
   fi
-  if curl --silent --fail --max-time 1 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 &&
-      managed_process && ! $PROCESS_STARTING && [[ "$RUNNING_PID" == "$pid" ]] &&
-      lsof -nP -a -p "$pid" -iTCP:"$PORT" -sTCP:LISTEN -t >/dev/null 2>&1; then
+  if healthy "$pid" "$PORT" && managed_process && ! $PROCESS_STARTING && [[ "$RUNNING_PID" == "$pid" ]]; then
     show_running "$pid" "$PORT"
     open_browser "$PORT"
     exit 0
