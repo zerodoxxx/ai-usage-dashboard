@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start or reuse the dashboard and detach it from this terminal.
+# Start or reuse the dashboard as a launchd job so it outlives this terminal.
 # Usage: bash launch_background.sh [--port 8765] [--no-browser] [--restart] [--setup]
 #        bash launch_background.sh --status | --stop | --log
 set -euo pipefail
@@ -10,6 +10,13 @@ STATE_DIR="${AI_USAGE_DASHBOARD_STATE_DIR:-$USER_HOME/.ai-usage-dashboard}"
 PID_FILE="$STATE_DIR/dashboard.pid"
 LOG_FILE="$STATE_DIR/dashboard.log"
 LOCK_FILE="$STATE_DIR/dashboard.lock"
+PLIST_FILE="$STATE_DIR/dashboard.plist"
+LAUNCHD_LABEL="${AI_USAGE_LAUNCHD_LABEL:-com.zerodoxxx.ai-usage-dashboard.server}"
+LAUNCHD_DOMAIN="gui/$(id -u)"
+if ! launchctl print "$LAUNCHD_DOMAIN" >/dev/null 2>&1; then
+  LAUNCHD_DOMAIN="user/$(id -u)"
+fi
+LAUNCHD_JOB="$LAUNCHD_DOMAIN/$LAUNCHD_LABEL"
 CONDA_BASE="${AI_USAGE_CONDA_BASE:-/opt/homebrew/Caskroom/miniconda/base}"
 PYTHON="$CONDA_BASE/envs/ai-usage-dashboard/bin/python"
 PORT=""
@@ -48,6 +55,8 @@ if [[ "$ACTION" == log ]]; then
 fi
 
 mkdir -p "$STATE_DIR"
+# launchd jobs cannot read privacy-protected folders such as ~/Desktop, so the job runs a snapshot copy.
+APP_DIR="$(cd "$STATE_DIR" && pwd -P)/app"
 # macOS shlock acquires the lock atomically and clears it if the owning PID dies.
 if ! shlock -f "$LOCK_FILE" -p "$$"; then
   echo "Another dashboard launcher operation is in progress. See $LOG_FILE" >&2
@@ -58,7 +67,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 managed_process() {
-  local command cwd_fields
+  local command cwd_fields dir
   [[ -s "$PID_FILE" ]] || return 1
   read -r RUNNING_PID RUNNING_PORT _ <<< "$(<"$PID_FILE")"
   [[ "$RUNNING_PID" =~ ^[1-9][0-9]*$ ]] || return 1
@@ -74,8 +83,13 @@ managed_process() {
   case "$command" in
     "$PYTHON run.py --port $RUNNING_PORT --no-reload")
       cwd_fields="$(lsof -a -p "$RUNNING_PID" -d cwd -Fn 2>/dev/null)" || return 1
-      [[ "$cwd_fields" == *$'\n'"n$SCRIPT_DIR"$'\n'* || "$cwd_fields" == *$'\n'"n$SCRIPT_DIR" ]]
+      # Dashboards started by older launchers run from the checkout instead of the copy.
+      for dir in "$APP_DIR" "$SCRIPT_DIR"; do
+        [[ "$cwd_fields" == *$'\n'"n$dir"$'\n'* || "$cwd_fields" == *$'\n'"n$dir" ]] && return 0
+      done
+      return 1
       ;;
+    "bash $APP_DIR/launch.sh --port $RUNNING_PORT --no-browser"|"bash $APP_DIR/launch.sh --port $RUNNING_PORT --no-browser --setup"|\
     "bash $SCRIPT_DIR/launch.sh --port $RUNNING_PORT --no-browser"|"bash $SCRIPT_DIR/launch.sh --port $RUNNING_PORT --no-browser --setup")
       PROCESS_STARTING=true
       ;;
@@ -100,6 +114,58 @@ open_browser() {
   fi
 }
 
+remove_job() {
+  launchctl bootout "$LAUNCHD_JOB" >/dev/null 2>&1 || true
+}
+
+job_pid() {
+  launchctl print "$LAUNCHD_JOB" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\)$/\1/p' | head -n 1
+}
+
+xml_escape() {
+  local value="$1"
+  value="${value//&/&amp;}"
+  value="${value//</&lt;}"
+  value="${value//>/&gt;}"
+  printf '%s' "$value"
+}
+
+write_plist() {
+  local arg name
+  {
+    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+      '<plist version="1.0">' '<dict>'
+    printf '<key>Label</key><string>%s</string>\n' "$(xml_escape "$LAUNCHD_LABEL")"
+    printf '<key>ProgramArguments</key><array>\n'
+    for arg in /usr/bin/nice -n "$NICE_LEVEL" "$APP_DIR/launch.sh" "$@"; do
+      printf '<string>%s</string>\n' "$(xml_escape "$arg")"
+    done
+    printf '</array>\n'
+    printf '<key>WorkingDirectory</key><string>%s</string>\n' "$(xml_escape "$APP_DIR")"
+    printf '<key>StandardOutPath</key><string>%s</string>\n' "$(xml_escape "$LOG_FILE")"
+    printf '<key>StandardErrorPath</key><string>%s</string>\n' "$(xml_escape "$LOG_FILE")"
+    printf '<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><false/>\n'
+    printf '<key>EnvironmentVariables</key><dict>\n'
+    # The job does not inherit this shell's environment; pass what launch.sh and run.py read.
+    while IFS= read -r name; do
+      if [[ -n "${!name+set}" ]]; then
+        printf '<key>%s</key><string>%s</string>\n' "$name" "$(xml_escape "${!name}")"
+      fi
+    done < <(compgen -e | grep -E '^(AI_USAGE_|DASHBOARD_)'; printf '%s\n' PATH HOME TMPDIR XDG_CACHE_HOME \
+      CLAUDE_CONFIG_DIR CLAUDE_DIR GEMINI_HOME T3CODE_HOME)
+    printf '%s\n' '</dict>' '</dict>' '</plist>'
+  } > "$PLIST_FILE"
+}
+
+sync_app() {
+  [[ "$SCRIPT_DIR" == "$APP_DIR" ]] && return 0
+  mkdir -p "$APP_DIR"
+  rsync -a --delete --exclude=/.git --exclude=/.worktrees --exclude=/.claude --exclude=/.omc \
+    --exclude=/.pytest_cache --exclude=/.ruff_cache --exclude=/test --exclude=/tmp --exclude=__pycache__ \
+    --exclude=node_modules --exclude=.env --exclude='*.db' --exclude='*.db-*' "$SCRIPT_DIR/" "$APP_DIR/"
+}
+
 stop_dashboard() {
   local target="$RUNNING_PID" group
   if $PROCESS_STARTING; then
@@ -118,6 +184,7 @@ stop_dashboard() {
     echo "Dashboard did not stop within 5 seconds (PID $RUNNING_PID). See $LOG_FILE" >&2
     exit 1
   fi
+  remove_job
   rm -f "$PID_FILE"
   echo "Dashboard stopped"
 }
@@ -158,10 +225,9 @@ if managed_process; then
   esac
 else
   rm -f "$PID_FILE"
-  case "$ACTION" in
-    status) echo "Dashboard is not running"; exit 1 ;;
-    stop) echo "Dashboard is not running"; exit 0 ;;
-  esac
+  [[ "$ACTION" == status ]] && { echo "Dashboard is not running"; exit 1; }
+  remove_job
+  [[ "$ACTION" == stop ]] && { echo "Dashboard is not running"; exit 0; }
 fi
 
 PORT="${PORT:-8765}"
@@ -192,23 +258,36 @@ fi
 echo "Starting dashboard in the background..."
 echo "Logs: $LOG_FILE"
 
-SESSION_PYTHON="$PYTHON"
-if [[ ! -x "$SESSION_PYTHON" ]]; then
-  SESSION_PYTHON="$CONDA_BASE/bin/python"
+# launchd owns the job, so nothing the terminal kills on close can reach it.
+# nice and launch.sh exec, so the job's PID becomes the dashboard's PID.
+if ! sync_app >>"$LOG_FILE" 2>&1; then
+  echo "Could not copy the dashboard to $APP_DIR. See $LOG_FILE" >&2
+  exit 1
 fi
-
-# A new session detaches the dashboard from the terminal and gives setup its own process group.
-# launch.sh execs the server, so its PID remains the dashboard's PID.
-set +m
-nohup "$SESSION_PYTHON" -S -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
-  nice -n "$NICE_LEVEL" "$SCRIPT_DIR/launch.sh" "${launch_args[@]}" >>"$LOG_FILE" 2>&1 < /dev/null &
-pid=$!
+write_plist "${launch_args[@]}"
+remove_job
+if ! launchctl bootstrap "$LAUNCHD_DOMAIN" "$PLIST_FILE"; then
+  echo "Could not load launchd job $LAUNCHD_JOB. See $LOG_FILE" >&2
+  exit 1
+fi
+pid=""
+for _ in {1..50}; do
+  pid="$(job_pid || true)"
+  [[ -n "$pid" ]] && break
+  sleep 0.1
+done
+if [[ -z "$pid" ]]; then
+  echo "Dashboard failed to start. See $LOG_FILE" >&2
+  remove_job
+  exit 1
+fi
 printf '%s %s\n' "$pid" "$PORT" > "$PID_FILE"
-disown "$pid" 2>/dev/null || true
 
 for _ in {1..120}; do
-  if ! kill -0 "$pid" 2>/dev/null; then
+  # ps, not kill -0: until launchd's root-owned spawner execs, signalling the PID is denied.
+  if ! ps -p "$pid" >/dev/null 2>&1; then
     echo "Dashboard failed to start. See $LOG_FILE" >&2
+    remove_job
     rm -f "$PID_FILE"
     exit 1
   fi

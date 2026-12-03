@@ -8,6 +8,7 @@ import pty
 import re
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -44,10 +45,11 @@ def launcher(tmp_path):
         'import os\n'
         'import time\n'
         'from pathlib import Path\n'
-        'if os.environ.get("TEST_WAIT_IN_PIP"):\n'
-        '    Path("pip-running").write_text(str(os.getpid()))\n'
+        'out = Path(os.environ["AI_USAGE_TEST_OUT"])\n'
+        'if os.environ.get("AI_USAGE_TEST_WAIT_IN_PIP"):\n'
+        '    (out / "pip-running").write_text(str(os.getpid()))\n'
         '    time.sleep(30)\n'
-        'with Path("pip.log").open("a") as log:\n'
+        'with (out / "pip.log").open("a") as log:\n'
         '    log.write(Path("requirements.txt").read_text())\n',
         encoding="utf-8",
     )
@@ -65,7 +67,7 @@ def launcher(tmp_path):
                     self.send_response(200 if self.path == "/api/health" else 404)
                     self.end_headers()
 
-            with Path("servers.log").open("a") as log:
+            with (Path(os.environ["AI_USAGE_TEST_OUT"]) / "servers.log").open("a") as log:
                 log.write(json.dumps([os.getpid(), os.environ.get("AI_USAGE_PREWARM")]) + "\\n")
 
             HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
@@ -79,6 +81,10 @@ def launcher(tmp_path):
         "AI_USAGE_CONDA_BASE": str(conda_base),
         "AI_USAGE_DASHBOARD_STATE_DIR": str(state),
         "DASHBOARD_NICE": "0",
+        # The server runs from a copy, so the stubs record into the checkout via an absolute path.
+        "AI_USAGE_TEST_OUT": str(project),
+        # A unique launchd label keeps tests away from the real dashboard job.
+        "AI_USAGE_LAUNCHD_LABEL": f"com.zerodoxxx.ai-usage-dashboard.test.{os.getpid()}.{tmp_path.name}",
     }
     env.pop("AI_USAGE_PREWARM", None)
 
@@ -98,8 +104,50 @@ def launcher(tmp_path):
             timeout=20,
         )
 
+    run.env = env
     yield run, project, state
     run("--stop")
+    for domain in (f"gui/{os.getuid()}", f"user/{os.getuid()}"):
+        subprocess.run(["launchctl", "bootout", f"{domain}/{env['AI_USAGE_LAUNCHD_LABEL']}"], capture_output=True)
+
+
+def launchd_job_pid(label):
+    for domain in (f"gui/{os.getuid()}", f"user/{os.getuid()}"):
+        job = subprocess.run(["launchctl", "print", f"{domain}/{label}"], capture_output=True, text=True)
+        if job.returncode == 0:
+            match = re.search(r"^\s*pid = (\d+)$", job.stdout, re.MULTILINE)
+            return int(match.group(1)) if match else None
+    return None
+
+
+def kill_terminal(shell_pid):
+    """Kill the terminal like an aggressive host would: its group, session, and descendants."""
+    try:
+        os.killpg(shell_pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    table = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, check=True).stdout
+    children = {}
+    for line in table.splitlines():
+        pid, ppid = map(int, line.split())
+        children.setdefault(ppid, []).append(pid)
+    doomed, stack = set(), [shell_pid]
+    while stack:
+        pid = stack.pop()
+        if pid not in doomed:
+            doomed.add(pid)
+            stack.extend(children.get(pid, []))
+    for pid in [pid for ppid in children for pid in children[ppid]]:
+        try:
+            if os.getsid(pid) == shell_pid:
+                doomed.add(pid)
+        except OSError:
+            pass
+    for pid in doomed:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def test_dashboard_survives_terminal_closure(launcher):
@@ -108,12 +156,6 @@ def test_dashboard_survives_terminal_closure(launcher):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
 
-    env = {
-        **os.environ,
-        "AI_USAGE_CONDA_BASE": str(state.parent / "conda"),
-        "AI_USAGE_DASHBOARD_STATE_DIR": str(state),
-        "DASHBOARD_NICE": "0",
-    }
     shell_pid, master = pty.fork()
     if shell_pid == 0:
         os.chdir(project)
@@ -121,7 +163,7 @@ def test_dashboard_survives_terminal_closure(launcher):
             "bash",
             ["bash", "-c", '"$@"; result=$?; printf "\\nlauncher-exit=%s\\n" "$result"; read -r _',
              "shell", "bash", str(project / "launch_background.sh"), "--port", str(port), "--no-browser"],
-            env,
+            run.env,
         )
 
     try:
@@ -133,7 +175,19 @@ def test_dashboard_survives_terminal_closure(launcher):
             output += os.read(master, 4096)
         assert re.search(rb"launcher-exit=0\r?\n", output), output
         server_pid = int((state / "dashboard.pid").read_text().split()[0])
-        server_session = os.getsid(server_pid)
+
+        # The server must belong to launchd, not to anything the terminal spawned.
+        ppid = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(server_pid)],
+                                  capture_output=True, text=True).stdout)
+        assert ppid == 1
+        assert os.getsid(server_pid) != shell_pid
+        assert os.getpgid(server_pid) != os.getpgid(shell_pid)
+        assert launchd_job_pid(run.env["AI_USAGE_LAUNCHD_LABEL"]) == server_pid
+        cwd = subprocess.run(["lsof", "-a", "-p", str(server_pid), "-d", "cwd", "-Fn"],
+                             capture_output=True, text=True).stdout
+        assert f"\nn{state.resolve() / 'app'}\n" in cwd, "server should run from the snapshot copy"
+
+        kill_terminal(shell_pid)
     finally:
         os.close(master)
         os.waitpid(shell_pid, 0)
@@ -141,7 +195,7 @@ def test_dashboard_survives_terminal_closure(launcher):
     status = run("--status")
     assert status.returncode == 0, status.stderr
     assert f"http://127.0.0.1:{port}" in status.stdout
-    assert server_session != shell_pid, "dashboard still belongs to the terminal session"
+    assert f"PID {server_pid}" in status.stdout
 
 
 def test_reuse_restart_and_sync_only_changed_requirements(launcher):
@@ -212,7 +266,7 @@ def test_stop_recovers_an_interrupted_startup(launcher):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    start = run("--port", str(port), "--no-browser", wait=False, TEST_WAIT_IN_PIP="1")
+    start = run("--port", str(port), "--no-browser", wait=False, AI_USAGE_TEST_WAIT_IN_PIP="1")
     try:
         deadline = time.monotonic() + 5
         child_marker = project / "pip-running"
