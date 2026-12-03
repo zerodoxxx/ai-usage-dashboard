@@ -82,18 +82,27 @@ managed_process() {
   command="$(ps -ww -p "$RUNNING_PID" -o command= 2>/dev/null)" || return 1
   if [[ -z "$RUNNING_PORT" ]]; then
     # Older launchers store just the PID. Recover the port from the command.
-    local args="${command#"$PYTHON run.py --port "}"
+    local args="${command##* run.py --port }"
     RUNNING_PORT="${args% --no-reload}"
   fi
   [[ "$RUNNING_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
 
   PROCESS_STARTING=false
   case "$command" in
-    "$PYTHON run.py --port $RUNNING_PORT --no-reload")
+    *"/envs/ai-usage-dashboard/bin/python run.py --port $RUNNING_PORT --no-reload")
       cwd_fields="$(lsof -a -p "$RUNNING_PID" -d cwd -Fn 2>/dev/null)" || return 1
       # Dashboards started by older launchers run from the checkout instead of the copy.
       for dir in "$APP_DIR" "$SCRIPT_DIR"; do
-        [[ "$cwd_fields" == *$'\n'"n$dir"$'\n'* || "$cwd_fields" == *$'\n'"n$dir" ]] && return 0
+        [[ "$cwd_fields" == *$'\n'"n$dir"$'\n'* || "$cwd_fields" == *$'\n'"n$dir" ]] || continue
+        [[ "$command" == "$PYTHON run.py --port $RUNNING_PORT --no-reload" ]] && return 0
+        [[ "$dir" == "$APP_DIR" ]] || return 1
+
+        # LaunchServices keeps the runner's identity after it execs Python, even if Conda changes.
+        local app_info bundle_path_pattern=$'\n[[:blank:]]*bundle path="([^\n]+)"\n'
+        app_info="$(/usr/bin/lsappinfo info -only bundleID,bundlepath "#$RUNNING_PID" 2>/dev/null)" || return 1
+        [[ "$app_info" == *$'\n    bundleID="com.zerodoxxx.ai-usage-dashboard.runner"\n'* &&
+           "$app_info" =~ $bundle_path_pattern && "${BASH_REMATCH[1]}" -ef "$RUNNER_APP" ]]
+        return
       done
       return 1
       ;;

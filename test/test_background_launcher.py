@@ -284,6 +284,55 @@ def test_reuse_restart_and_sync_only_changed_requirements(launcher):
     assert (project / "pip.log").read_text().splitlines() == ["test-package==1", "test-package==2", "test-package==2"]
 
 
+def test_restart_accepts_a_changed_conda_base(launcher, monkeypatch):
+    run, _project, state = launcher
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    conda_base = Path(run.env["AI_USAGE_CONDA_BASE"])
+    symlinked_conda_base = conda_base.parent / "conda-symlink"
+    symlinked_conda_base.symlink_to(conda_base)
+
+    started = run("--port", str(port), "--no-browser")
+    assert started.returncode == 0, started.stderr
+    marker = state / "dashboard.pid"
+    original_marker = marker.read_text(encoding="utf-8")
+    old_pid = int(original_marker.split()[0])
+
+    try:
+        restarted = run(
+            "--restart", "--port", str(port), "--no-browser", AI_USAGE_CONDA_BASE=str(symlinked_conda_base),
+        )
+    finally:
+        # Restore the marker for fixture cleanup if a faulty restart orphaned the old server.
+        if not marker.exists():
+            marker.write_text(original_marker, encoding="utf-8")
+    assert restarted.returncode == 0, restarted.stderr
+    new_pid, recorded_port = map(int, marker.read_text(encoding="utf-8").split())
+    assert new_pid != old_pid
+    assert recorded_port == port
+    assert f"PID {new_pid}" in restarted.stdout
+    assert subprocess.run(["ps", "-p", str(old_pid)], capture_output=True).returncode != 0
+
+    run.env["AI_USAGE_CONDA_BASE"] = str(symlinked_conda_base)
+    with monkeypatch.context() as config:
+        config.delitem(run.env, "AI_USAGE_CONDA_BASE")
+        status = run("--status")
+    assert status.returncode == 0, status.stderr
+    assert f"PID {new_pid}" in status.stdout
+    assert f"http://127.0.0.1:{port}" in status.stdout
+    assert marker.exists()
+
+    other_conda_base = conda_base.parent / "other-conda"
+    shutil.copytree(conda_base, other_conda_base, symlinks=True)
+    stopped = run("--stop", AI_USAGE_CONDA_BASE=str(other_conda_base))
+    assert stopped.returncode == 0, stopped.stderr
+    assert "Dashboard stopped" in stopped.stdout
+    assert not marker.exists()
+    assert subprocess.run(["ps", "-p", str(new_pid)], capture_output=True).returncode != 0
+
+
 def test_stop_does_not_signal_an_unrelated_pid(launcher):
     run, _project, state = launcher
     state.mkdir()
