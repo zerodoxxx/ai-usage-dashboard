@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import pty
 import re
 import select
@@ -80,6 +81,7 @@ def launcher(tmp_path):
         **os.environ,
         "AI_USAGE_CONDA_BASE": str(conda_base),
         "AI_USAGE_DASHBOARD_STATE_DIR": str(state),
+        "AI_USAGE_LAUNCH_AGENTS_DIR": str(tmp_path / "LaunchAgents"),
         "DASHBOARD_NICE": "0",
         # The server runs from a copy, so the stubs record into the checkout via an absolute path.
         "AI_USAGE_TEST_OUT": str(project),
@@ -281,3 +283,63 @@ def test_stop_recovers_an_interrupted_startup(launcher):
     assert result.returncode == 0, result.stderr
     assert not (state / "dashboard.pid").exists()
     assert subprocess.run(["ps", "-p", pip_pid], capture_output=True).returncode != 0
+
+
+def start_instance(run):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    result = run("--port", str(port), "--no-browser")
+    assert result.returncode == 0, result.stderr
+    return port
+
+
+def test_job_is_an_always_on_launch_agent(launcher):
+    run, _project, state = launcher
+    label = run.env["AI_USAGE_LAUNCHD_LABEL"]
+    start_instance(run)
+
+    plist_file = Path(run.env["AI_USAGE_LAUNCH_AGENTS_DIR"]) / f"{label}.plist"
+    assert not (state / "dashboard.plist").exists()
+    plist = plistlib.loads(plist_file.read_bytes())
+    assert plist["KeepAlive"] is True
+    assert plist["RunAtLoad"] is True
+    assert {"PATH", "HOME"} <= set(plist["EnvironmentVariables"])
+    loaded = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"], capture_output=True, text=True)
+    assert f"path = {plist_file}" in loaded.stdout
+
+
+def test_stop_unloads_the_job_and_removes_the_plist(launcher):
+    run, _project, _state = launcher
+    label = run.env["AI_USAGE_LAUNCHD_LABEL"]
+    start_instance(run)
+
+    result = run("--stop")
+    assert result.returncode == 0, result.stderr
+    assert launchd_job_pid(label) is None
+    assert subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"], capture_output=True).returncode != 0
+    assert not (Path(run.env["AI_USAGE_LAUNCH_AGENTS_DIR"]) / f"{label}.plist").exists()
+
+
+def test_launchd_restarts_the_server_and_status_follows(launcher):
+    run, _project, _state = launcher
+    label = run.env["AI_USAGE_LAUNCHD_LABEL"]
+    port = start_instance(run)
+    old_pid = launchd_job_pid(label)
+    os.kill(old_pid, signal.SIGTERM)
+
+    deadline = time.monotonic() + 20
+    new_pid = None
+    while time.monotonic() < deadline:
+        new_pid = launchd_job_pid(label)
+        if new_pid and new_pid != old_pid:
+            health = subprocess.run(["curl", "-sf", f"http://127.0.0.1:{port}/api/health"], capture_output=True)
+            if health.returncode == 0:
+                break
+        time.sleep(0.3)
+    else:
+        pytest.fail(f"launchd did not restart the server (pid {new_pid})")
+
+    status = run("--status")
+    assert status.returncode == 0, status.stderr
+    assert f"PID {new_pid}" in status.stdout

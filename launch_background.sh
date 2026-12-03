@@ -10,8 +10,10 @@ STATE_DIR="${AI_USAGE_DASHBOARD_STATE_DIR:-$USER_HOME/.ai-usage-dashboard}"
 PID_FILE="$STATE_DIR/dashboard.pid"
 LOG_FILE="$STATE_DIR/dashboard.log"
 LOCK_FILE="$STATE_DIR/dashboard.lock"
-PLIST_FILE="$STATE_DIR/dashboard.plist"
 LAUNCHD_LABEL="${AI_USAGE_LAUNCHD_LABEL:-com.zerodoxxx.ai-usage-dashboard.server}"
+# launchd unloads jobs whose plist is outside ~/Library/LaunchAgents when the terminal app quits.
+LAUNCH_AGENTS_DIR="${AI_USAGE_LAUNCH_AGENTS_DIR:-$USER_HOME/Library/LaunchAgents}"
+PLIST_FILE="$LAUNCH_AGENTS_DIR/$LAUNCHD_LABEL.plist"
 LAUNCHD_DOMAIN="gui/$(id -u)"
 if ! launchctl print "$LAUNCHD_DOMAIN" >/dev/null 2>&1; then
   LAUNCHD_DOMAIN="user/$(id -u)"
@@ -67,9 +69,19 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 managed_process() {
-  local command cwd_fields dir
-  [[ -s "$PID_FILE" ]] || return 1
-  read -r RUNNING_PID RUNNING_PORT _ <<< "$(<"$PID_FILE")"
+  local command cwd_fields dir current_pid
+  current_pid="$(job_pid || true)"
+  if [[ -n "$current_pid" ]]; then
+    # KeepAlive restarts the job under a new PID, so the loaded job is the source of truth.
+    RUNNING_PID="$current_pid"
+    RUNNING_PORT="$(job_port || true)"
+    if [[ "$RUNNING_PORT" =~ ^[1-9][0-9]{0,4}$ ]]; then
+      printf '%s %s\n' "$RUNNING_PID" "$RUNNING_PORT" > "$PID_FILE"
+    fi
+  else
+    [[ -s "$PID_FILE" ]] || return 1
+    read -r RUNNING_PID RUNNING_PORT _ <<< "$(<"$PID_FILE")"
+  fi
   [[ "$RUNNING_PID" =~ ^[1-9][0-9]*$ ]] || return 1
   command="$(ps -ww -p "$RUNNING_PID" -o command= 2>/dev/null)" || return 1
   if [[ -z "$RUNNING_PORT" ]]; then
@@ -118,8 +130,22 @@ remove_job() {
   launchctl bootout "$LAUNCHD_JOB" >/dev/null 2>&1 || true
 }
 
+uninstall_job() {
+  remove_job
+  rm -f "$PLIST_FILE"
+}
+
 job_pid() {
   launchctl print "$LAUNCHD_JOB" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\)$/\1/p' | head -n 1
+}
+
+job_port() {
+  launchctl print "$LAUNCHD_JOB" 2>/dev/null | awk '
+    /^[[:space:]]*arguments = \{$/ { inargs = 1; next }
+    inargs && /^[[:space:]]*\}$/ { exit }
+    inargs && /^[[:space:]]*--port$/ { want = 1; next }
+    inargs && want { gsub(/[[:space:]]/, ""); print; exit }
+  '
 }
 
 xml_escape() {
@@ -131,7 +157,7 @@ xml_escape() {
 }
 
 write_plist() {
-  local arg name
+  local arg name names
   {
     printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
       '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -145,15 +171,16 @@ write_plist() {
     printf '<key>WorkingDirectory</key><string>%s</string>\n' "$(xml_escape "$APP_DIR")"
     printf '<key>StandardOutPath</key><string>%s</string>\n' "$(xml_escape "$LOG_FILE")"
     printf '<key>StandardErrorPath</key><string>%s</string>\n' "$(xml_escape "$LOG_FILE")"
-    printf '<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><false/>\n'
+    printf '<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>10</integer>\n'
     printf '<key>EnvironmentVariables</key><dict>\n'
     # The job does not inherit this shell's environment; pass what launch.sh and run.py read.
-    while IFS= read -r name; do
+    # A process substitution here would let set -e abort the script when no variable matches.
+    names="$(compgen -e | grep -E '^(AI_USAGE_|DASHBOARD_)' || true)"
+    for name in $names PATH HOME TMPDIR XDG_CACHE_HOME CLAUDE_CONFIG_DIR CLAUDE_DIR GEMINI_HOME T3CODE_HOME; do
       if [[ -n "${!name+set}" ]]; then
         printf '<key>%s</key><string>%s</string>\n' "$name" "$(xml_escape "${!name}")"
       fi
-    done < <(compgen -e | grep -E '^(AI_USAGE_|DASHBOARD_)'; printf '%s\n' PATH HOME TMPDIR XDG_CACHE_HOME \
-      CLAUDE_CONFIG_DIR CLAUDE_DIR GEMINI_HOME T3CODE_HOME)
+    done
     printf '%s\n' '</dict>' '</dict>' '</plist>'
   } > "$PLIST_FILE"
 }
@@ -175,16 +202,29 @@ stop_dashboard() {
       target="-$RUNNING_PID"
     fi
   fi
-  kill -TERM -- "$target"
-  for _ in {1..20}; do
-    kill -0 -- "$target" 2>/dev/null || break
-    sleep 0.25
-  done
-  if kill -0 -- "$target" 2>/dev/null; then
-    echo "Dashboard did not stop within 5 seconds (PID $RUNNING_PID). See $LOG_FILE" >&2
-    exit 1
+  if launchctl print "$LAUNCHD_JOB" >/dev/null 2>&1; then
+    # KeepAlive would respawn a killed process, so unload the job instead of signalling it.
+    launchctl bootout "$LAUNCHD_JOB" >/dev/null 2>&1 || true
+    for _ in {1..20}; do
+      ps -p "$RUNNING_PID" >/dev/null 2>&1 || break
+      sleep 0.25
+    done
+    if ps -p "$RUNNING_PID" >/dev/null 2>&1; then
+      echo "Dashboard did not stop within 5 seconds (PID $RUNNING_PID). See $LOG_FILE" >&2
+      exit 1
+    fi
+  else
+    kill -TERM -- "$target"
+    for _ in {1..20}; do
+      kill -0 -- "$target" 2>/dev/null || break
+      sleep 0.25
+    done
+    if kill -0 -- "$target" 2>/dev/null; then
+      echo "Dashboard did not stop within 5 seconds (PID $RUNNING_PID). See $LOG_FILE" >&2
+      exit 1
+    fi
   fi
-  remove_job
+  uninstall_job
   rm -f "$PID_FILE"
   echo "Dashboard stopped"
 }
@@ -226,7 +266,7 @@ if managed_process; then
 else
   rm -f "$PID_FILE"
   [[ "$ACTION" == status ]] && { echo "Dashboard is not running"; exit 1; }
-  remove_job
+  uninstall_job
   [[ "$ACTION" == stop ]] && { echo "Dashboard is not running"; exit 0; }
 fi
 
@@ -264,10 +304,14 @@ if ! sync_app >>"$LOG_FILE" 2>&1; then
   echo "Could not copy the dashboard to $APP_DIR. See $LOG_FILE" >&2
   exit 1
 fi
-write_plist "${launch_args[@]}"
+# Earlier launchers kept the plist in the state directory, where launchd never loads it at login.
+rm -f "$STATE_DIR/dashboard.plist"
+mkdir -p "$LAUNCH_AGENTS_DIR"
 remove_job
+write_plist "${launch_args[@]}"
 if ! launchctl bootstrap "$LAUNCHD_DOMAIN" "$PLIST_FILE"; then
   echo "Could not load launchd job $LAUNCHD_JOB. See $LOG_FILE" >&2
+  uninstall_job
   exit 1
 fi
 pid=""
@@ -278,7 +322,8 @@ for _ in {1..50}; do
 done
 if [[ -z "$pid" ]]; then
   echo "Dashboard failed to start. See $LOG_FILE" >&2
-  remove_job
+  uninstall_job
+  rm -f "$PID_FILE"
   exit 1
 fi
 printf '%s %s\n' "$pid" "$PORT" > "$PID_FILE"
@@ -287,7 +332,7 @@ for _ in {1..120}; do
   # ps, not kill -0: until launchd's root-owned spawner execs, signalling the PID is denied.
   if ! ps -p "$pid" >/dev/null 2>&1; then
     echo "Dashboard failed to start. See $LOG_FILE" >&2
-    remove_job
+    uninstall_job
     rm -f "$PID_FILE"
     exit 1
   fi
@@ -301,5 +346,7 @@ for _ in {1..120}; do
   sleep 0.5
 done
 
+uninstall_job
+rm -f "$PID_FILE"
 echo "Dashboard did not become ready within 60 seconds. See $LOG_FILE" >&2
 exit 1
