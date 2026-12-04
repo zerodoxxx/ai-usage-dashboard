@@ -325,7 +325,18 @@ function spendDriverRounding() {
   assert.deepEqual(driverChanges(render([['A', 2.5, 0.1234]])), ['+$2.3766', '+$2.3766']);
 }
 
-({ splitModes, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding })[scenario]();
+function spendDriverSubcentRemainder() {
+  const { render } = spendHarness();
+  const html = render([['A', 0.004, 0], ['B', 0.004, 0], ['C', 0.004, 0]]);
+  const label = html.match(/class="drivers__remainder">\s*<th[^>]*>([^<]+)/)?.[1] || html.replace(/<[^>]+>/g, '');
+  assert.equal(label, '3 other models');
+  assert.deepEqual(driverChanges(html), ['+$0.0120', '+$0.0120']);
+  assert.doesNotMatch(html, /drivers__name|drivers__bar/);
+  assert.match(render([['A', 0.004, 0]]), />1 other model</);
+  assert.match(render([['A', 0.004, 0], ['B', 0, 0.004]]), /Spend by model didn't change\./);
+}
+
+({ splitModes, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding, spendDriverSubcentRemainder })[scenario]();
 """
 
 
@@ -358,3 +369,7 @@ def test_spend_drivers_render_statuses_and_reconcile_visible_amounts() -> None:
 
 def test_spend_drivers_reconcile_to_displayed_period_costs() -> None:
     _run_dashboard_harness("spendDriverRounding")
+
+
+def test_spend_drivers_show_combined_subcent_changes_in_remainder() -> None:
+    _run_dashboard_harness("spendDriverSubcentRemainder")

@@ -234,8 +234,11 @@
         delta: roundCost(currentCost - previousCost, 6),
       };
     }).sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+    const currentTotal = formatCurrency(comparison.current?.cost_cached_usd);
+    const previousTotal = formatCurrency(comparison.previous?.cost_cached_usd);
+    const target = displayedCostUnits(currentTotal) - displayedCostUnits(previousTotal);
     const top = rows.slice(0, DRIVER_LIMIT).filter((row) => Math.abs(row.delta) >= DRIVER_MIN_CHANGE);
-    if (!top.length) {
+    if (!top.length && !target) {
       content.innerHTML = '<p class="comparison__empty">Spend by model didn\'t change.</p>';
       return;
     }
@@ -247,13 +250,10 @@
       sum.delta += row.delta;
       return sum;
     }, { now: 0, before: 0, delta: 0 });
-    const currentTotal = formatCurrency(comparison.current?.cost_cached_usd);
-    const previousTotal = formatCurrency(comparison.previous?.cost_cached_usd);
-    const target = displayedCostUnits(currentTotal) - displayedCostUnits(previousTotal);
-    reconcileDriverAmounts(rest.length ? [...top, remainder] : top, target);
+    if (rows.length) reconcileDriverAmounts(rest.length ? [...top, remainder] : top, target);
     const net = target / DISPLAY_UNITS_PER_DOLLAR;
     const netPrecision = target % DISPLAY_UNITS_PER_CENT ? 4 : currencyPrecision(net);
-    const max = Math.abs(top[0].delta);
+    const max = Math.abs(top[0]?.delta ?? 0);
     const amount = (row) => `<span class="drivers__amount">${signedCost(row.amount / DISPLAY_UNITS_PER_DOLLAR, row.precision)}</span>`;
     const prices = (current, previous) => `<td class="cell-num">${current}</td>
       <td class="cell-num cell-muted drivers__before">${previous}</td>`;
