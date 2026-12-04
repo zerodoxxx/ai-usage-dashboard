@@ -458,7 +458,7 @@ def test_opening_the_tab_fetches_the_first_page_with_the_applied_query() -> None
     assert steps["open"]["calls"] == 1
     assert steps["open"]["params"] == {
         "tool": "all",
-        "timeRange": "30d",
+        "timeRange": "month",
         "start": "",
         "end": "",
         "q": "",
