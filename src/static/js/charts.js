@@ -2153,7 +2153,9 @@
       ? `<rect class="spark-band" y="${y(band[1]).toFixed(2)}" width="${SPARK_WIDTH}" height="${(y(band[0]) - y(band[1])).toFixed(2)}"></rect>`
       : '';
     const stroke = lines.map((line) => `<polyline points="${line}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></polyline>`).join('');
-    mount.innerHTML = `<svg class="spark-svg spark-svg--${token}" width="${SPARK_WIDTH}" height="${SPARK_HEIGHT}" viewBox="0 0 ${SPARK_WIDTH} ${SPARK_HEIGHT}" aria-hidden="true" focusable="false">${target}${area}${stroke}<circle cx="${lastX}" cy="${lastY}" r="2.5" fill="currentColor"></circle></svg>`;
+    const isolated = segments.slice(0, -1).filter((points) => points.length === 1)
+      .map(([[x, y]]) => `<circle cx="${x}" cy="${y}" r="0.75" fill="currentColor"></circle>`).join('');
+    mount.innerHTML = `<svg class="spark-svg spark-svg--${token}" width="${SPARK_WIDTH}" height="${SPARK_HEIGHT}" viewBox="0 0 ${SPARK_WIDTH} ${SPARK_HEIGHT}" aria-hidden="true" focusable="false">${target}${area}${stroke}${isolated}<circle cx="${lastX}" cy="${lastY}" r="2.5" fill="currentColor"></circle></svg>`;
   }
 
   function shareTokens(row, excludeCache) {

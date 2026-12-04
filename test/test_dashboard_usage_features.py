@@ -187,6 +187,13 @@ function haikuShare() {
   assert.match(svg, /points="3\.00,11\.90 25\.50,9\.80"/);
   assert.match(svg, /points="70\.50,24\.50 93\.00,11\.90"/);
   assert.doesNotMatch(svg, /<path|48\.00,/);
+  h.DashboardCharts.updateCharts({
+    models: [{ model: 'Haiku', total_tokens: 13 }], timeline: timeline.slice(0, 3), model_index,
+    timeline_by_model: { h: daily([6, 0, 7]) },
+  });
+  h.flush();
+  assert.match(h.mounts['sparkline-haiku'].innerHTML, /<circle cx="3\.00" cy="3\.50" r="0\.75"/);
+  assert.match(h.mounts['sparkline-haiku'].innerHTML, /<circle cx="93\.00" cy="3\.50" r="2\.5"/);
 
   h.DashboardCharts.updateCharts({ models: [{ model: 'GPT', total_tokens: 100 }] });
   h.flush();
@@ -276,15 +283,17 @@ function spendDrivers() {
   assert.doesNotMatch(markup, /data-model-key/);
   function checkTotal(html) {
     const displayed = (amount) => Number(amount.replace(/[\$,]/g, '').replace('−', '-'));
+    const cents = (value) => Math.sign(value) * Math.round((Math.abs(value) + Number.EPSILON) * 100) || 0;
     const deltas = [...html.matchAll(/class="drivers__amount">([^<]+)</g)].map((match) => displayed(match[1]));
     const delta = deltas.pop();
-    assert.equal(Math.round(deltas.reduce((sum, number) => sum + number, 0) * 100), Math.round(delta * 100));
+    assert.equal(cents(deltas.reduce((sum, number) => sum + number, 0)), cents(delta));
     const [current, before] = [...ctx.comparisonContent.innerHTML.matchAll(/class="cell-num[^\"]*">(\$[^<]+)</g)];
     const footer = html.split('<tfoot>')[1];
     assert.ok(footer.includes(current[1]) && footer.includes(before[1]));
   }
   checkTotal(markup);
   checkTotal(render(fixture.slice(0, 6)));
+  checkTotal(render([['A', 2.001, 0], ['B', 0.005, 0], ['C', 0, 2.004]]));
   assert.match(render([['A', 1.004, 1]]), /Spend by model didn't change\./);
   window.DashboardAnalytics.updateAnalytics({ comparison: null }, {}, ctx);
   assert.match(ctx.driversContent.innerHTML, /All time has no previous period/);

@@ -172,7 +172,8 @@
       row.amount = roundCost(row.delta, row.precision);
       return sum + row.amount;
     }, 0);
-    const pennies = Math.round((roundCost(net, 2) - roundCost(total, 2)) * 100);
+    const target = roundCost(net, 2);
+    const pennies = Math.round((target - roundCost(total, 2)) * 100);
     if (!pennies) return;
     const direction = Math.sign(pennies);
     // Put rounding pennies on the lines with the most rounding room in that direction.
@@ -186,6 +187,10 @@
       if (!left) break;
     }
     if (left) candidates[0].amount += direction * left / 100;
+    const settled = roundCost(rows.reduce((sum, row) => sum + row.amount, 0), 2);
+    // A half-cent tie can round away from zero on both sides of zero.
+    const fine = candidates.find((row) => row.precision === 4);
+    if (fine && settled !== target) fine.amount += Math.sign(target - settled) / 10000;
   }
 
   function signedCost(amount, precision = currencyPrecision(amount)) {
