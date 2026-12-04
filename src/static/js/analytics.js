@@ -209,6 +209,10 @@
     return `${sign}${window.DashboardUtils.formatUsd(Math.abs(amount), precision)}`;
   }
 
+  function hasModelUsage(row) {
+    return Number(row?.total_tokens) > 0 || Number(row?.call_count) > 0;
+  }
+
   function renderSpendDrivers(comparison, ctx) {
     const { driversSubtitle: subtitle, driversContent: content } = ctx;
     if (!content) return;
@@ -231,8 +235,8 @@
       const previousCost = Number(previous?.cost_cached_usd || 0);
       return {
         model: current || previous, now: currentCost, before: previousCost,
-        usedNow: Number(current?.total_tokens || 0) > 0,
-        usedBefore: Number(previous?.total_tokens || 0) > 0,
+        usedNow: hasModelUsage(current),
+        usedBefore: hasModelUsage(previous),
         delta: roundCost(currentCost - previousCost, 6),
       };
     }).sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));

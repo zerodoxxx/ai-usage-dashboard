@@ -1854,9 +1854,10 @@ def _previous_summary(
                 "tool": model["tool"],
                 "cost_cached_usd": model["est_cost_cached_usd"],
                 "total_tokens": model["total_tokens"],
+                "call_count": model["call_count"],
             }
             for model in sorted(models, key=lambda model: -model["est_cost_cached_usd"])
-            if model["est_cost_cached_usd"] or model["total_tokens"]
+            if model["est_cost_cached_usd"] or model["total_tokens"] or model["call_count"]
         ],
     }
 

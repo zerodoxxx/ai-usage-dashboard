@@ -25,8 +25,11 @@ def _session(
     *,
     title: str | None = None,
     model: str = "gpt-6-luna",
+    with_tokens: bool = True,
 ) -> UsageSession:
     def usage(count: int) -> TokenUsage:
+        if not with_tokens:
+            return TokenUsage()
         return TokenUsage(input_tokens=100 * count, output_tokens=10 * count, total_tokens=110 * count)
 
     events = [
@@ -159,7 +162,8 @@ def test_comparison_projects_previous_model_contributions(monkeypatch):
     expected = aggregator.get_tool_usage("codex", time_range="custom", start="2026-09-11", end="2026-09-13")
     assert previous["models"] == [
         {"key": row["key"], "model": row["model"], "tool": row["tool"],
-         "cost_cached_usd": row["est_cost_cached_usd"], "total_tokens": row["total_tokens"]}
+         "cost_cached_usd": row["est_cost_cached_usd"], "total_tokens": row["total_tokens"],
+         "call_count": row["call_count"]}
         for row in sorted(expected["models"], key=lambda row: -row["est_cost_cached_usd"])
     ]
     models = {row["model"]: row for row in previous["models"]}
@@ -169,6 +173,23 @@ def test_comparison_projects_previous_model_contributions(monkeypatch):
     assert round(sum(row["cost_cached_usd"] for row in models.values()), 2) == round(previous["cost_cached_usd"], 2)
     assert sum(row["total_tokens"] for row in models.values()) == previous["total_tokens"]
     assert aggregator.get_tool_usage("codex", time_range="all")["analytics"]["comparison"] is None
+
+
+def test_comparison_keeps_previous_models_with_calls_only(monkeypatch):
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "Asia/Kolkata")
+    start = datetime(2026, 9, 12, 12, tzinfo=timezone.utc)
+    write_usage_sessions("codex", [
+        _session("codex", "call-only", [(start, 0.0)], with_tokens=False),
+        _session("codex", "paid-call", [(TIE, 2.0)]),
+    ])
+
+    result = aggregator.get_tool_usage("codex", time_range="custom", include_sessions=False, **CUSTOM_DATES)
+    previous = result["analytics"]["comparison"]["previous"]
+    assert previous["call_count"] == 1
+    assert previous["models"] == [{
+        "key": result["models"][0]["key"], "model": "gpt-6-luna", "tool": "codex",
+        "cost_cached_usd": 0.0, "total_tokens": 0, "call_count": 1,
+    }]
 
 
 def test_rolling_projection_caches_each_window_until_membership_changes(monkeypatch):

@@ -257,10 +257,12 @@ function spendHarness() {
     const previous = rows.reduce((sum, row) => sum + row[2], 0);
     const previousModels = [];
     ctx.models = [];
-    for (const [model, now, before, nowTokens = now ? 100 : undefined, beforeTokens = before ? 100 : undefined] of rows) {
+    for (const row of rows) {
+      const [model, now, before, nowTokens = now ? 100 : undefined, beforeTokens = before ? 100 : undefined,
+        nowCalls, beforeCalls] = row;
       const identity = { key: `codex|${model}`, model, tool: 'codex' };
-      if (nowTokens !== undefined) ctx.models.push({ ...identity, est_cost_cached_usd: now, total_tokens: nowTokens });
-      if (beforeTokens !== undefined) previousModels.push({ ...identity, cost_cached_usd: before, total_tokens: beforeTokens });
+      if (nowTokens !== undefined) ctx.models.push({ ...identity, est_cost_cached_usd: now, total_tokens: nowTokens, call_count: nowCalls });
+      if (beforeTokens !== undefined) previousModels.push({ ...identity, cost_cached_usd: before, total_tokens: beforeTokens, call_count: beforeCalls });
     }
     window.DashboardAnalytics.updateAnalytics({ comparison: {
       label: 'previous 30 days', current: { cost_cached_usd: current },
@@ -338,16 +340,25 @@ function spendDriverSubcentRemainder() {
   assert.match(render([['A', 0.004, 0], ['B', 0, 0.004]]), /Spend by model didn't change\./);
 }
 
+function driverStatuses(html) {
+  return [...html.matchAll(/class="drivers__tool">([^<]+)</g)].map((match) => match[1]);
+}
+
 function spendDriverUsageStatus() {
   const { render } = spendHarness();
-  const statuses = (html) => [...html.matchAll(/class="drivers__tool">([^<]+)</g)].map((match) => match[1]);
-  assert.deepEqual(statuses(render([['A', 0, 2, 100, 100], ['B', 2, 0, 100, 100]])), ['Codex', 'Codex']);
-  assert.deepEqual(statuses(render([['A', 2, 0, 100, 0], ['B', 0, 2, 0, 100]])),
+  assert.deepEqual(driverStatuses(render([['A', 0, 2, 100, 100], ['B', 2, 0, 100, 100]])), ['Codex', 'Codex']);
+  assert.deepEqual(driverStatuses(render([['A', 2, 0, 100, 0], ['B', 0, 2, 0, 100]])),
     ['Codex, new this period', 'Codex, not used this period']);
 }
 
+function spendDriverCallsWithoutTokens() {
+  const { render } = spendHarness();
+  assert.deepEqual(driverStatuses(render([['A', 2, 0, 100, 0, 1, 1]])), ['Codex']);
+  assert.deepEqual(driverStatuses(render([['A', 0, 2, 0, 100, 1, 1]])), ['Codex']);
+}
+
 ({ splitModes, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding, spendDriverSubcentRemainder,
-  spendDriverUsageStatus })[scenario]();
+  spendDriverUsageStatus, spendDriverCallsWithoutTokens })[scenario]();
 """
 
 
@@ -388,3 +399,7 @@ def test_spend_drivers_show_combined_subcent_changes_in_remainder() -> None:
 
 def test_spend_drivers_base_new_and_vanished_labels_on_usage() -> None:
     _run_dashboard_harness("spendDriverUsageStatus")
+
+
+def test_spend_drivers_count_calls_without_tokens_as_usage() -> None:
+    _run_dashboard_harness("spendDriverCallsWithoutTokens")
