@@ -532,8 +532,8 @@ function spendDriverRounding() {
   assert.equal(changes.pop(), '+$0.0100');
   assert.equal(changes.reduce((sum, amount) => sum + displayedCostUnits(amount), 0), 100);
 
-  // The displayed difference can cross $1 and still need four decimal places.
-  assert.deepEqual(driverChanges(render([['A', 2.5, 0.1234]])), ['+$2.3766', '+$2.3766']);
+  // Mixed-precision totals keep 4 decimals on the footer while rows keep their own precision.
+  assert.deepEqual(driverChanges(render([['A', 2.5, 0.1234]])), ['+$2.38', '−$0.0034', '+$2.3766']);
 }
 
 function spendDriverSubcentRemainder() {
@@ -614,15 +614,109 @@ function driverRoundingInvariants() {
     const visible = new Set(rows.map((row) => row.name));
     const deltaMicros = ([, current, previous]) => Math.round((current - previous) * 1e6);
     for (const row of rows) {
+      const units = displayedCostUnits(row.amount);
+      assert.notEqual(units, 0, `${context}: ${row.name} rendered ${row.amount}`);
+      assert.match(row.amount, Math.abs(units) >= 10000 ? /\.\d{2}$/ : /\.\d{4}$/, `${context}: ${row.name} rendered ${row.amount}`);
       const raw = fixture.find(([name]) => name === row.name);
       const delta = raw ? deltaMicros(raw) : / other models?$/.test(row.name)
         ? fixture.filter(([name]) => !visible.has(name)).reduce((sum, model) => sum + deltaMicros(model), 0)
         : null;
       if (delta === null) continue;
-      const sign = Math.sign(displayedCostUnits(row.amount));
-      assert.equal(sign, Math.sign(delta), `${context}: ${row.name} rendered ${row.amount}`);
+      assert.equal(Math.sign(units), Math.sign(delta), `${context}: ${row.name} rendered ${row.amount}`);
+      const step = Math.abs(delta) >= 1e6 ? 100 : 1;
+      const rounded = Math.sign(delta) * Math.round(Math.abs(delta) / (step * 100)) * step;
+      assert.ok(Math.abs(units - rounded) <= step, `${context}: ${row.name} moved from ${rounded} to ${units}`);
     }
   }
+}
+
+function driverRepro1a() {
+  const { render } = spendHarness();
+  const html = render([['A', 10.0149, 5], ['B', 20.0149, 10]]);
+  const rows = driverBodyRows(html);
+  assert.deepEqual(rows.map((row) => row.name), ['B', 'A']);
+  assert.ok(
+    (rows[0].amount === '+$10.02' && rows[1].amount === '+$5.01')
+    || (rows[0].amount === '+$10.01' && rows[1].amount === '+$5.02'),
+    `unexpected rows: ${JSON.stringify(rows.map((r) => [r.name, r.amount]))}`,
+  );
+  for (const row of rows) assert.match(row.amount, /\.\d{2}$/);
+  const changes = driverChanges(html);
+  assert.equal(changes.pop(), '+$15.03');
+  assert.equal(changes.reduce((sum, amount) => sum + displayedCostUnits(amount), 0), 150300);
+}
+
+function driverRepro1b() {
+  const { render } = spendHarness();
+  const html = render([
+    ['M0', 122.130544, 52.647931],
+    ['M1', 73.847377, 67.497424],
+    ['M2', 4.278425, 130.036665],
+  ]);
+  const rows = driverBodyRows(html);
+  for (const row of rows) {
+    if (row.name === 'Rounding') continue;
+    assert.ok(Math.abs(displayedCostUnits(row.amount)) >= 10000);
+    assert.match(row.amount, /\.\d{2}$/, `${row.name} rendered ${row.amount}`);
+  }
+  const footer = driverChanges(html.split('<tfoot>')[1] || '');
+  assert.equal(footer[0], '−$49.92');
+  assert.equal(rows.reduce((sum, row) => sum + displayedCostUnits(row.amount), 0), displayedCostUnits(footer[0]));
+}
+
+function driverRepro1c() {
+  const { render } = spendHarness();
+  const html = render([['A', 3, 2], ['B', 0.0050, 0.0069]]);
+  const rows = driverBodyRows(html);
+  assert.equal(rows.find((row) => row.name === 'A')?.amount, '+$1.00');
+  const rest = rows.filter((row) => row.name !== 'A');
+  assert.ok(rest.some((row) => row.name === '1 other model') && rest.some((row) => row.name === 'Rounding'));
+  for (const row of rest) assert.match(row.amount, /\.\d{4}$/);
+  assert.equal(rest.reduce((sum, row) => sum + displayedCostUnits(row.amount), 0), 0);
+  const footer = driverChanges(html.split('<tfoot>')[1] || '');
+  assert.equal(footer[0], '+$1.00');
+  assert.equal(rows.reduce((sum, row) => sum + displayedCostUnits(row.amount), 0), displayedCostUnits(footer[0]));
+}
+
+function driverRepro1dBoundary() {
+  const { render } = spendHarness();
+  const html = render([['A', 0.99994, 0], ['B', 1.004, 0]], [2.00, 0]);
+  assert.deepEqual(driverBodyRows(html).map((row) => [row.name, row.amount]), [
+    ['B', '+$1.00'],
+    ['A', '+$0.9999'],
+    ['Rounding', '+$0.0001'],
+  ]);
+  const subDollarHtml = render([['A', 0.99994, 0], ['B', 0.5, 0]], [1.50, 0]);
+  assert.deepEqual(driverBodyRows(subDollarHtml).map((row) => [row.name, row.amount]), [
+    ['A', '+$0.9999'],
+    ['B', '+$0.5000'],
+    ['Rounding', '+$0.0001'],
+  ]);
+}
+
+function driverZeroRoundedRemainderOmitted() {
+  const { render } = spendHarness();
+  const html = render([['A', 5, 1], ['B', 1.00002, 1]], [6.005, 2.00]);
+  assert.deepEqual(driverBodyRows(html).map((row) => [row.name, row.amount]), [
+    ['A', '+$4.00'],
+    ['Rounding', '+$0.0100'],
+  ]);
+  const withUnchanged = render([['A', 5, 1], ['B', 1.002, 1], ['C', 1, 1]]);
+  assert.deepEqual(driverBodyRows(withUnchanged).map((row) => [row.name, row.amount]), [
+    ['A', '+$4.00'],
+    ['1 other model', '+$0.0020'],
+    ['Rounding', '−$0.0020'],
+  ]);
+}
+
+function driverRepro2() {
+  const { render } = spendHarness();
+  const html = render([['A', 10.002, 9.996]]);
+  const rows = driverBodyRows(html);
+  assert.deepEqual(rows.map((row) => [row.name, row.amount]), [
+    ['A', '+$0.0060'],
+    ['Rounding', '−$0.0060'],
+  ]);
 }
 
 function driverStatuses(html) {
@@ -652,7 +746,7 @@ function sharedSpendDrivers() {
 ({ splitModes, sharedModelLabels, sharedModelToolFocus, toolDailyFocus, sharedOtherModels, sharedSpendDrivers, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding, spendDriverSubcentRemainder,
   spendDriverUsageStatus, spendDriverCallsWithoutTokens, legacyModelShares, modelSplitOmitsZeroShares, modelSplitNamesUnknownTools,
   receiptToolSplit, driverSignRegression, driverRemainderSignRegression, driverRoundingRow, driverUnattributedRow,
-  driverRoundingInvariants })[scenario]();
+  driverRoundingInvariants, driverRepro1a, driverRepro1b, driverRepro1c, driverRepro1dBoundary, driverZeroRoundedRemainderOmitted, driverRepro2 })[scenario]();
 """
 
 
@@ -782,6 +876,12 @@ def test_linked_tool_heatmap_uses_history_outside_selected_range(fixed_usage_clo
     "driverRoundingRow",
     "driverUnattributedRow",
     "driverRoundingInvariants",
+    "driverRepro1a",
+    "driverRepro1b",
+    "driverRepro1c",
+    "driverRepro1dBoundary",
+    "driverZeroRoundedRemainderOmitted",
+    "driverRepro2",
     "legacyModelShares",
     "modelSplitOmitsZeroShares",
     "modelSplitNamesUnknownTools",

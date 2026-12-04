@@ -172,36 +172,46 @@
     return Math.round(Number(formatted.replace(/[$,]/g, '')) * DISPLAY_UNITS_PER_DOLLAR);
   }
 
+  function roundedDriverUnits(delta) {
+    const micros = Math.round(Math.abs(delta) * 1e6);
+    const precision = currencyPrecision(delta);
+    const step = precision === 2 ? DISPLAY_UNITS_PER_CENT : 1;
+    const steps = Math.round(micros / (step * 100));
+    return {
+      amount: Math.sign(delta) * steps * step,
+      step,
+    };
+  }
+
   function reconcileDriverAmounts(rows, target) {
     const total = rows.reduce((sum, row) => {
-      row.precision = currencyPrecision(row.delta);
-      const units = Math.round(Math.abs(roundCost(row.delta, row.precision)) * DISPLAY_UNITS_PER_DOLLAR);
-      row.amount = Math.sign(row.delta) * Math.max(1, units);
-      return sum + row.amount;
+      const { amount, step } = roundedDriverUnits(row.delta);
+      row.amount = amount;
+      row.step = step;
+      row.precision = currencyPrecision(amount / DISPLAY_UNITS_PER_DOLLAR);
+      return sum + amount;
     }, 0);
     const balance = target - total;
     const direction = Math.sign(balance);
+    if (!direction) return 0;
     const microsPerUnit = 1e6 / DISPLAY_UNITS_PER_DOLLAR;
     const roundingRoom = (row) => direction * (Math.round(row.delta * 1e6) - row.amount * microsPerUnit);
-    const capacity = (row) => Math.sign(row.delta) === direction ? Infinity : Math.abs(row.amount) - 1;
+    const canAdjust = (row, remaining) => {
+      if (row.step > remaining) return false;
+      const next = row.amount + direction * row.step;
+      if (next === 0 || Math.sign(next) !== Math.sign(row.delta)) return false;
+      if (currencyPrecision(next / DISPLAY_UNITS_PER_DOLLAR) !== row.precision) return false;
+      return next % (row.precision === 2 ? DISPLAY_UNITS_PER_CENT : 1) === 0;
+    };
+    const ordered = rows
+      .filter((row) => row.delta && roundingRoom(row) > 0)
+      .sort((a, b) => roundingRoom(b) - roundingRoom(a));
     let left = Math.abs(balance);
-    let candidates = rows.filter((row) => row.delta && capacity(row) > 0);
-    while (left && candidates.length) {
-      candidates.sort((a, b) => roundingRoom(b) - roundingRoom(a));
-      const first = candidates[0];
-      const last = candidates[candidates.length - 1];
-      // Within one unit, a full pass preserves the largest-remainder order.
-      const rounds = roundingRoom(first) - roundingRoom(last) < microsPerUnit
-        ? Math.min(Math.floor(left / candidates.length), ...candidates.map(capacity))
-        : 0;
-      if (rounds) {
-        candidates.forEach((row) => { row.amount += direction * rounds; });
-        left -= rounds * candidates.length;
-      } else {
-        first.amount += direction;
-        left -= 1;
-      }
-      candidates = candidates.filter((row) => capacity(row) > 0);
+    for (const row of ordered) {
+      if (!left) break;
+      if (!canAdjust(row, left)) continue;
+      row.amount += direction * row.step;
+      left -= row.step;
     }
     return direction * left;
   }
@@ -246,13 +256,14 @@
     const currentTotal = formatCurrency(comparison.current?.cost_cached_usd);
     const previousTotal = formatCurrency(comparison.previous?.cost_cached_usd);
     const target = displayedCostUnits(currentTotal) - displayedCostUnits(previousTotal);
-    const top = rows.slice(0, DRIVER_LIMIT).filter((row) => Math.abs(row.delta) >= DRIVER_MIN_CHANGE);
+    const top = rows.slice(0, DRIVER_LIMIT)
+      .filter((row) => Math.abs(row.delta) >= DRIVER_MIN_CHANGE && roundedDriverUnits(row.delta).amount !== 0);
     if (!top.length && !target) {
       content.innerHTML = '<p class="comparison__empty">Spend by model didn\'t change.</p>';
       return;
     }
 
-    const rest = rows.slice(top.length);
+    const rest = rows.slice(top.length).filter((row) => row.delta !== 0);
     const remainder = rest.reduce((sum, row) => {
       sum.now += row.now;
       sum.before += row.before;
@@ -260,14 +271,17 @@
       return sum;
     }, { now: 0, before: 0, delta: 0 });
     remainder.delta = roundCost(remainder.delta, 6);
-    const leftover = reconcileDriverAmounts(rest.length ? [...top, remainder] : top, target);
+    const showRemainder = rest.length > 0 && roundedDriverUnits(remainder.delta).amount !== 0;
+    const leftover = reconcileDriverAmounts(showRemainder ? [...top, remainder] : top, target);
+    const precisionForUnits = (units) => (
+      units % DISPLAY_UNITS_PER_CENT ? 4 : currencyPrecision(units / DISPLAY_UNITS_PER_DOLLAR)
+    );
     const net = target / DISPLAY_UNITS_PER_DOLLAR;
-    const netPrecision = target % DISPLAY_UNITS_PER_CENT ? 4 : currencyPrecision(net);
+    const netPrecision = precisionForUnits(target);
     const max = Math.abs(top[0]?.delta ?? 0);
-    const amount = (row) => {
-      const precision = row.amount % DISPLAY_UNITS_PER_CENT ? 4 : row.precision;
-      return `<span class="drivers__amount">${signedCost(row.amount / DISPLAY_UNITS_PER_DOLLAR, precision)}</span>`;
-    };
+    const amount = (row) => (
+      `<span class="drivers__amount">${signedCost(row.amount / DISPLAY_UNITS_PER_DOLLAR, precisionForUnits(row.amount))}</span>`
+    );
     const prices = (current, previous) => `<td class="cell-num">${current}</td>
       <td class="cell-num cell-muted drivers__before">${previous}</td>`;
     content.innerHTML = `
@@ -297,7 +311,7 @@
                 ${prices(row.now === 0 ? '–' : formatCurrency(row.now), row.before === 0 ? '–' : formatCurrency(row.before))}
               </tr>`;
             }).join('')}
-            ${rest.length ? `<tr class="drivers__remainder">
+            ${showRemainder ? `<tr class="drivers__remainder">
               <th scope="row">${rest.length} other ${rest.length === 1 ? 'model' : 'models'}</th>
               <td class="cell-num">${amount(remainder)}</td>
               ${prices(formatCurrency(remainder.now), formatCurrency(remainder.before))}
