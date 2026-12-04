@@ -154,6 +154,18 @@
           <dd class="readout__spark"><div id="sparkline-tokens" class="spark" aria-hidden="true"></div></dd>
         </div>
         <div class="readout__row is-empty">
+          <dt class="readout__label">Haiku share</dt>
+          <dd class="readout__sub readout__sub--with-control">
+            <span id="card-haiku-subtext">No data yet</span>
+            <span id="haiku-basis" class="seg seg--mini" role="radiogroup" aria-label="Cache reads in Haiku share">
+              <button type="button" class="seg__item" role="radio" data-basis="include" aria-checked="true" tabindex="0" title="Count cache reads">All</button>
+              <button type="button" class="seg__item" role="radio" data-basis="exclude" aria-checked="false" tabindex="-1" title="Leave out cache reads">No cache</button>
+            </span>
+          </dd>
+          <dd class="readout__value"><span id="readout-haiku" class="readout__num" aria-describedby="card-haiku-subtext">–</span><span id="haiku-breakdown" class="visually-hidden"></span></dd>
+          <dd class="readout__spark"><div id="sparkline-haiku" class="spark" aria-hidden="true"></div></dd>
+        </div>
+        <div class="readout__row is-empty">
           <dt class="readout__label">Blended rate</dt>
           <dd class="readout__sub" id="card-rate-subtext">No data yet</dd>
           <dd class="readout__value"><span id="readout-rate" class="readout__num">–</span><span class="readout__unit">per 1M</span></dd>
@@ -230,16 +242,24 @@
 
       <div class="stack">
         <section class="tray" aria-labelledby="donut-title">
-          <header class="tray__head">
+          <header class="tray__head tray__head--wrap">
             <div class="tray__titles">
               <h3 id="donut-title" class="tray__title">Cost by tool</h3>
+              <p id="donut-subtitle" class="tray__sub" hidden></p>
+            </div>
+            <div class="tray__actions">
+              <div id="split-mode" class="seg" role="radiogroup" aria-label="Split by">
+                <button type="button" class="seg__item" role="radio" data-mode="cost-tool" aria-checked="true" tabindex="0">Cost</button>
+                <button type="button" class="seg__item" role="radio" data-mode="tokens-tool" aria-checked="false" tabindex="-1">Tokens</button>
+                <button type="button" class="seg__item" role="radio" data-mode="tokens-model" aria-checked="false" tabindex="-1">Models</button>
+              </div>
             </div>
           </header>
           <div class="chart-frame chart-frame--donut">
             <canvas id="chart-cost-by-tool" role="img" aria-label="Estimated cost split by tool"></canvas>
             <div id="tool-donut-center" class="donut-center"></div>
           </div>
-          <ul id="tool-donut-legend" class="donut-legend"></ul>
+          <ul id="tool-donut-legend" class="donut-legend" aria-labelledby="donut-title"></ul>
         </section>
 
         <section class="tray tray--fill" aria-labelledby="cache-title">
@@ -436,6 +456,15 @@
             </div>
             <div id="comparison-content" class="comparison">
               <p class="comparison__empty">Loading comparison</p>
+            </div>
+          </div>
+          <div class="insight">
+            <div class="insight__head">
+              <h3 class="insight__title">What moved spend</h3>
+              <p id="drivers-subtitle" class="insight__sub"></p>
+            </div>
+            <div id="drivers-content" class="comparison">
+              <p class="comparison__empty">Loading changes</p>
             </div>
           </div>
         </div>

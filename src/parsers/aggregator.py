@@ -12,7 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 from statistics import median
 from threading import RLock
-from typing import Any, Mapping, Iterator, NamedTuple
+from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple
 
 from ..pricing import (
     MODEL_PRICING,
@@ -1038,38 +1038,58 @@ def _usage_model_key(
     return f"{provider or tool_value or 'unknown'}|{canonical_model}"
 
 
-def _blank_model_day() -> dict[str, Any]:
+def _blank_tool_day() -> dict[str, Any]:
     return {"total_tokens": 0, "call_count": 0, "cost_cached_usd": 0.0}
 
 
-def _add_model_day(
-    model_days: dict[str, dict[str, dict[str, Any]]],
-    model_key: str,
+def _blank_model_day() -> dict[str, Any]:
+    return {**_blank_tool_day(), "cached_input": 0}
+
+
+def _add_series_day(
+    series: dict[str, dict[str, dict[str, Any]]],
+    key: str,
     date_key: str,
     total_tokens: int,
     call_count: int,
     cost: Mapping[str, float],
+    *,
+    cached_input: int | None = None,
 ) -> None:
-    """Attribute an accepted daily point without rounding each model's cost."""
-    days = model_days.setdefault(model_key, {})
+    """Attribute an accepted daily point before rounding the aggregate cost."""
+    days = series.setdefault(key, {})
     row = days.get(date_key)
     if row is None:
-        row = days[date_key] = _blank_model_day()
+        row = days[date_key] = _blank_tool_day() if cached_input is None else _blank_model_day()
     row["total_tokens"] += total_tokens
     row["call_count"] += call_count
     row["cost_cached_usd"] += float(cost.get("cost_cached_usd") or 0.0)
+    if cached_input is not None:
+        row["cached_input"] += cached_input
 
 
-def _aligned_model_days(
+def _aligned_series_days(
     daily: list[dict[str, Any]],
-    model_days: dict[str, dict[str, dict[str, Any]]],
-    keys: list[str],
+    series: dict[str, dict[str, dict[str, Any]]],
+    keys: Iterable[str],
+    blank_day: Callable[[], dict[str, Any]],
 ) -> dict[str, list[dict[str, Any]]]:
-    # Daily totals are rounded once to six decimals. Keeping model costs at
-    # full precision avoids accumulating one rounding error per model.
+    # Keep series costs at full precision so the daily total rounds only once.
     return {
-        key: [model_days.get(key, {}).get(row["date"]) or _blank_model_day() for row in daily]
+        key: [series.get(key, {}).get(row["date"]) or blank_day() for row in daily]
         for key in keys
+    }
+
+
+def _heatmap_series_from_timeline(
+    daily: list[dict[str, Any]],
+    timeline_dates: dict[str, int],
+    series: dict[str, list[dict[str, Any]]],
+    blank_day: Callable[[], dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    return {
+        key: [cells[timeline_dates[row["date"]]] if row["date"] in timeline_dates else blank_day() for row in daily]
+        for key, cells in series.items()
     }
 
 
@@ -1245,6 +1265,7 @@ class _UsageHistory(NamedTuple):
     data: dict[str, Any]
     days: dict[str, dict[str, Any]]
     model_days: dict[str, dict[str, dict[str, Any]]]
+    tool_days: dict[str, dict[str, dict[str, Any]]]
 
 
 class _RollingUsage(NamedTuple):
@@ -1257,6 +1278,7 @@ class _HeatmapUsage(NamedTuple):
     daily: list[dict[str, Any]]
     model_days: dict[str, dict[str, dict[str, Any]]]
     model_index: dict[str, dict[str, str]]
+    tool_days: dict[str, dict[str, dict[str, Any]]]
 
 
 @dataclass
@@ -1296,24 +1318,16 @@ def _build_usage_data(
     return _render_usage_history(history, window_start, window_end, local_tz)
 
 
-def _aggregate_usage_history(
-    sessions: list[dict[str, Any]],
-    tool: str,
-    reference_now: datetime,
-    time_bounds: _UsageTimeBounds | None = None,
-) -> _UsageHistory:
-    """Accumulate session, model, and sparse calendar data from usage events."""
-    local_tz = reference_now.tzinfo
-    sessions_combined = [s for s in sessions if isinstance(s, dict)]
-    sessions_combined.sort(key=_session_response_sort_key, reverse=True)
-
+def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[str, Any]]:
+    """Build canonical model rows using the model contributions from each session."""
     models_map: dict[tuple[str, str], dict[str, Any]] = {}
+    model_tools: dict[tuple[str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
     model_statuses: dict[tuple[str, str], set[str]] = defaultdict(set)
     model_token_sources: dict[tuple[str, str], set[str]] = defaultdict(set)
     model_cost_sources: dict[tuple[str, str], set[str]] = defaultdict(set)
     model_tps_samples: dict[tuple[str, str], list[float]] = defaultdict(list)
     model_ttft_samples: dict[tuple[str, str], list[float]] = defaultdict(list)
-    for session_index, session in enumerate(sessions_combined):
+    for session_index, session in enumerate(sessions):
         session_key = f"{session.get('tool', '')}:{session.get('id', session_index)}"
         session_token_source = str(
             session.get("token_source")
@@ -1374,7 +1388,16 @@ def _aggregate_usage_history(
             })
             if model["tool"] != tool_value:
                 model["tool"] = "all"
-            model["call_count"] += int(contribution["call_count"])
+            calls = int(contribution["call_count"])
+            tokens = int(contribution["total_tokens"])
+            cached_cost = float(cost["cost_cached_usd"])
+            share = model_tools[model_key].setdefault(tool_value, {
+                "tool": tool_value, "total_tokens": 0, "cost_cached_usd": 0.0, "call_count": 0,
+            })
+            share["total_tokens"] += tokens
+            share["cost_cached_usd"] += cached_cost
+            share["call_count"] += calls
+            model["call_count"] += calls
             model["session_ids"].add(session_key)
             model["uncached_input"] += uncached_input
             model["cached_input"] += cached_input
@@ -1382,8 +1405,8 @@ def _aggregate_usage_history(
             model["total_input"] += total_input
             model["output"] += int(contribution["output"])
             model["reasoning_output"] += int(contribution["reasoning_output"])
-            model["total_tokens"] += int(contribution["total_tokens"])
-            model["est_cost_cached_usd"] += float(cost["cost_cached_usd"])
+            model["total_tokens"] += tokens
+            model["est_cost_cached_usd"] += cached_cost
             model["est_cost_uncached_usd"] += float(cost["cost_uncached_usd"])
             model["est_savings_usd"] += float(cost["savings_usd"])
             model_cost_sources[model_key].add(contribution_cost_source)
@@ -1441,6 +1464,21 @@ def _aggregate_usage_history(
             model["est_cost_cached_usd"] = 0.0
             model["est_cost_uncached_usd"] = 0.0
             model["est_savings_usd"] = 0.0
+        tools = sorted(model_tools[model_key].values(), key=lambda share: -share["total_tokens"])
+        # Round cumulative cost so tool shares reconcile to the six-decimal model total.
+        cumulative_cost = 0.0
+        rounded_cost = 0.0
+        for index, share in enumerate(tools):
+            cumulative_cost += share["cost_cached_usd"]
+            if unpriced and not (has_reported or has_estimated):
+                next_cost = 0.0
+            elif index == len(tools) - 1:
+                next_cost = model["est_cost_cached_usd"]
+            else:
+                next_cost = round(cumulative_cost, 6)
+            share["cost_cached_usd"] = round(next_cost - rounded_cost, 6)
+            rounded_cost = next_cost
+        model["tools"] = tools
         if has_reported and (has_estimated or has_unavailable):
             pricing_status = "mixed"
         elif has_reported:
@@ -1474,9 +1512,24 @@ def _aggregate_usage_history(
         model["estimated"] = model["token_source"] == "estimated"
         models_list.append(model)
     models_list.sort(key=lambda model: int(model.get("total_tokens") or 0), reverse=True)
+    return models_list
+
+
+def _aggregate_usage_history(
+    sessions: list[dict[str, Any]],
+    tool: str,
+    reference_now: datetime,
+    time_bounds: _UsageTimeBounds | None = None,
+) -> _UsageHistory:
+    """Accumulate session, model, and sparse calendar data from usage events."""
+    local_tz = reference_now.tzinfo
+    sessions_combined = [s for s in sessions if isinstance(s, dict)]
+    sessions_combined.sort(key=_session_response_sort_key, reverse=True)
+    models_list = _aggregate_models(sessions_combined, tool)
 
     timeline_map: dict[str, dict[str, Any]] = defaultdict(_blank_day_row)
     model_days: dict[str, dict[str, dict[str, Any]]] = {}
+    tool_days: dict[str, dict[str, dict[str, Any]]] = {}
     timeline_session_ids: dict[str, set[str]] = defaultdict(set)
     hourly_map = {hour: _blank_hour_row(hour) for hour in range(24)}
     hourly_session_ids: dict[int, set[str]] = defaultdict(set)
@@ -1505,6 +1558,7 @@ def _aggregate_usage_history(
         call_count: int,
         cost: Mapping[str, float],
         model_key: str,
+        session_tool: str,
     ) -> None:
         if not is_plausible(when):
             return
@@ -1523,7 +1577,8 @@ def _aggregate_usage_history(
             cost,
         )
         timeline_session_ids[date_key].add(session_key)
-        _add_model_day(model_days, model_key, date_key, total_tokens, call_count, cost)
+        _add_series_day(model_days, model_key, date_key, total_tokens, call_count, cost, cached_input=cached_input)
+        _add_series_day(tool_days, session_tool, date_key, total_tokens, call_count, cost)
 
         hour = when.hour
         weekday = when.weekday()
@@ -1555,6 +1610,7 @@ def _aggregate_usage_history(
 
     for session_index, session in enumerate(sessions_combined):
         session_key = f"{session.get('tool', '')}:{session.get('id', f'session-{session_index}')}"
+        session_tool = str(session.get("tool") or (tool if tool != "all" else "")).strip()
         event_rows: list[tuple[dict[str, Any], datetime]] = []
         fallback_event_time = _session_timestamp(session, local_tz)
         raw_events = session.get("usage_events")
@@ -1593,6 +1649,7 @@ def _aggregate_usage_history(
                     _event_call_count(event),
                     event_cost,
                     _usage_model_key(session, event, tool),
+                    session_tool,
                 )
             continue
 
@@ -1615,6 +1672,7 @@ def _aggregate_usage_history(
                 _as_int(session.get("call_count")),
                 session_cost,
                 _usage_model_key(session, {}, tool),
+                session_tool,
             )
             continue
 
@@ -1642,10 +1700,13 @@ def _aggregate_usage_history(
             session_cost,
         )
         timeline_session_ids[date_key].add(session_key)
-        _add_model_day(
-            model_days, _usage_model_key(session, {}, tool), date_key,
-            _as_int(session.get("total_tokens")), _as_int(session.get("call_count")), session_cost,
+        tokens = _as_int(session.get("total_tokens"))
+        calls = _as_int(session.get("call_count"))
+        _add_series_day(
+            model_days, _usage_model_key(session, {}, tool), date_key, tokens, calls, session_cost,
+            cached_input=_as_int(session.get("cached_input")),
         )
+        _add_series_day(tool_days, session_tool, date_key, tokens, calls, session_cost)
 
     for date_key, day in timeline_map.items():
         day["date"] = date_key
@@ -1721,12 +1782,13 @@ def _aggregate_usage_history(
         "models": models_list,
         "timeline": [],
         "timeline_by_model": {},
+        "timeline_by_tool": {},
         "hourly_timeline": hourly_timeline,
         "weekday_hour": weekday_hour,
         "sessions": [_strip_usage_events(session) for session in sessions_combined],
         "unpriced_models": unpriced_models,
     }
-    return _UsageHistory(data, timeline_map, model_days)
+    return _UsageHistory(data, timeline_map, model_days, tool_days)
 
 
 def _render_usage_history(
@@ -1735,7 +1797,7 @@ def _render_usage_history(
     window_end: datetime | None,
     local_tz,
 ) -> dict[str, Any]:
-    """Fill calendar gaps and align models through the current window end."""
+    """Fill calendar gaps and align usage series through the current window end."""
     result = history.data.copy()
     timeline = []
     span = _timeline_span(history.days, window_start, window_end, local_tz)
@@ -1746,8 +1808,11 @@ def _render_usage_history(
             timeline.append(_round_cost_fields(row.copy()) if row is not None else _blank_day_row(date_key))
 
     result["timeline"] = timeline
-    result["timeline_by_model"] = _aligned_model_days(
-        timeline, history.model_days, [model["key"] for model in result["models"]],
+    result["timeline_by_model"] = _aligned_series_days(
+        timeline, history.model_days, [model["key"] for model in result["models"]], _blank_model_day,
+    )
+    result["timeline_by_tool"] = _aligned_series_days(
+        timeline, history.tool_days, history.tool_days.keys(), _blank_tool_day,
     )
     return result
 
@@ -1819,7 +1884,7 @@ def _previous_time_bounds(
 
 
 def _sum_comparison_metrics(sessions: list[dict[str, Any]]) -> dict[str, int | float]:
-    """The comparison needs only session totals, independent of chart aggregates."""
+    """Sum the period totals directly from sessions."""
     return {
         "total_tokens": sum(int(session.get("total_tokens") or 0) for session in sessions),
         "cost_cached_usd": round(sum(float(session.get("cost_cached_usd") or 0.0) for session in sessions), 6),
@@ -1831,11 +1896,28 @@ def _previous_summary(
     sessions: list[dict[str, Any]],
     start: datetime,
     end: datetime,
+    tool: str,
     membership: _WindowMembership | None = None,
 ) -> dict[str, Any]:
     selected = _filter_sessions_between(sessions, start, end, include_end=False, membership=membership)
     selected.sort(key=_session_response_sort_key, reverse=True)
-    return _sum_comparison_metrics(selected)
+    models = _aggregate_models(selected, tool)
+    return {
+        **_sum_comparison_metrics(selected),
+        "models": [
+            {
+                "key": model["key"],
+                "model": model["model"],
+                "tool": model["tool"],
+                "cost_cached_usd": model["est_cost_cached_usd"],
+                "total_tokens": model["total_tokens"],
+                "call_count": model["call_count"],
+                "tools": model["tools"],
+            }
+            for model in sorted(models, key=lambda model: -model["est_cost_cached_usd"])
+            if model["est_cost_cached_usd"] or model["total_tokens"] or model["call_count"]
+        ],
+    }
 
 
 def _get_rolling_comparison(
@@ -1851,7 +1933,7 @@ def _get_rolling_comparison(
         cached = snapshot.comparison_ranges.get(key)
         if cached is None or not cached[0].matches(previous_start, previous_end):
             membership = _WindowMembership(previous_start, previous_end, include_end=False)
-            summary = _previous_summary(snapshot.sessions, previous_start, previous_end, membership)
+            summary = _previous_summary(snapshot.sessions, previous_start, previous_end, tool, membership)
             cached = snapshot.comparison_ranges[key] = (membership, summary)
         snapshot.comparison_ranges.move_to_end(key)
         if len(snapshot.comparison_ranges) > _ROLLING_RANGE_CACHE_LIMIT:
@@ -1881,6 +1963,7 @@ def _build_comparison(
         "total_tokens": _as_int(previous_summary.get("total_tokens")),
         "cost_cached_usd": round(float(previous_summary.get("cost_cached_usd") or 0.0), 6),
         "call_count": _as_int(previous_summary.get("call_count")),
+        "models": previous_summary["models"],
     }
     return {
         "label": label,
@@ -2039,10 +2122,11 @@ def _build_analytics(
     comparison = None
     previous_start, previous_end = _previous_time_bounds(normalized, now, start, end)
     if previous_start is not None and previous_end is not None:
+        tool = str(data.get("tool") or "all")
         previous_summary = (
-            _previous_summary(source_sessions, previous_start, previous_end)
+            _previous_summary(source_sessions, previous_start, previous_end, tool)
             if snapshot is None else _get_rolling_comparison(
-                snapshot, str(data.get("tool") or "all"), normalized, start, previous_start, previous_end,
+                snapshot, tool, normalized, start, previous_start, previous_end,
             )
         )
         labels = {
@@ -2113,6 +2197,7 @@ def _build_heatmap_daily(
     *,
     model_days: dict[str, dict[str, dict[str, Any]]] | None = None,
     model_index: dict[str, dict[str, str]] | None = None,
+    tool_days: dict[str, dict[str, dict[str, Any]]] | None = None,
     tool: str = "all",
 ) -> list[dict[str, Any]]:
     """Aggregate only daily heatmap metrics for source sessions in the date window."""
@@ -2134,7 +2219,7 @@ def _build_heatmap_daily(
         call_count: int,
         cost: Mapping[str, float],
         model_key: str,
-        model_tool: str,
+        session_tool: str,
     ) -> None:
         if not _is_plausible_usage_time(when, reference_now):
             return
@@ -2155,16 +2240,18 @@ def _build_heatmap_daily(
         )
         session_ids[date_key].add(session_key)
         if model_days is not None:
-            _add_model_day(model_days, model_key, date_key, total_tokens, call_count, cost)
+            _add_series_day(model_days, model_key, date_key, total_tokens, call_count, cost, cached_input=cached_input)
+        if tool_days is not None:
+            _add_series_day(tool_days, session_tool, date_key, total_tokens, call_count, cost)
         if model_index is not None:
-            _add_model_metadata(model_index, model_key, model_tool)
+            _add_model_metadata(model_index, model_key, session_tool)
 
     for session_index, session in enumerate(sessions):
         bounds = session.get("_usage_bounds")
         if bounds is not None and (bounds[1].astimezone(local_tz).date() < start_day or bounds[0].astimezone(local_tz).date() > end_day):
             continue
         session_key = f"{session.get('tool', '')}:{session.get('id', f'session-{session_index}')}"
-        model_tool = str(session.get("tool") or (tool if tool != "all" else "")).strip()
+        session_tool = str(session.get("tool") or (tool if tool != "all" else "")).strip()
         event_rows: list[tuple[dict[str, Any], datetime]] = []
         fallback_event_time = _session_timestamp(session, local_tz)
         raw_events = session.get("usage_events")
@@ -2209,7 +2296,7 @@ def _build_heatmap_daily(
                     _event_call_count(event),
                     event_cost,
                     _usage_model_key(session, event, tool),
-                    model_tool,
+                    session_tool,
                 )
             continue
 
@@ -2232,7 +2319,7 @@ def _build_heatmap_daily(
                 _as_int(session.get("call_count")),
                 session_cost,
                 _usage_model_key(session, {}, tool),
-                model_tool,
+                session_tool,
             )
             continue
 
@@ -2244,13 +2331,10 @@ def _build_heatmap_daily(
             dated = datetime(parsed_day.year, parsed_day.month, parsed_day.day, tzinfo=local_tz)
         except ValueError:
             continue
-        if (
-            start_day <= parsed_day <= end_day
-            and _is_plausible_usage_time(dated, reference_now)
-        ):
-            row = rows[date_key]
-            _add_token_metrics(
-                row,
+        if start_day <= parsed_day <= end_day:
+            record_point(
+                dated,
+                session_key,
                 _as_int(session.get("uncached_input")),
                 _as_int(session.get("cached_input")),
                 _as_int(session.get("cache_write")),
@@ -2259,15 +2343,9 @@ def _build_heatmap_daily(
                 _as_int(session.get("total_tokens")),
                 _as_int(session.get("call_count")),
                 session_cost,
+                _usage_model_key(session, {}, tool),
+                session_tool,
             )
-            session_ids[date_key].add(session_key)
-            if model_days is not None:
-                _add_model_day(
-                    model_days, _usage_model_key(session, {}, tool), date_key,
-                    _as_int(session.get("total_tokens")), _as_int(session.get("call_count")), session_cost,
-                )
-            if model_index is not None:
-                _add_model_metadata(model_index, _usage_model_key(session, {}, tool), model_tool)
 
     for date_key, row in rows.items():
         row["session_count"] = len(session_ids.get(date_key, set()))
@@ -2308,11 +2386,12 @@ def _get_heatmap_usage(
     def build() -> _HeatmapUsage:
         model_days: dict[str, dict[str, dict[str, Any]]] = {}
         model_index: dict[str, dict[str, str]] = {}
+        tool_days: dict[str, dict[str, dict[str, Any]]] = {}
         daily = _build_heatmap_daily(
             sessions, start, end, current.tzinfo, current,
-            model_days=model_days, model_index=model_index, tool=tool,
+            model_days=model_days, model_index=model_index, tool_days=tool_days, tool=tool,
         )
-        return _HeatmapUsage(daily, model_days, model_index)
+        return _HeatmapUsage(daily, model_days, model_index, tool_days)
 
     if snapshot is None:
         return build()
@@ -2324,7 +2403,7 @@ def _get_heatmap_usage(
 
 
 def _project_tool_costs(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    totals: dict[tuple[str, str], float] = {}
+    totals: dict[tuple[str, str], tuple[float, int]] = {}
     for session in sessions:
         key = (str(session.get("tool") or ""), str(session.get("provider") or ""))
         raw_cost = session.get("cost_cached_usd")
@@ -2332,10 +2411,14 @@ def _project_tool_costs(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
             raw_cost = session.get("est_cost_cached_usd")
         cost = float(raw_cost or 0.0)
         # The donut uses the last tool it encounters for each displayed group.
-        totals[key] = totals.pop(key, 0.0) + (cost if math.isfinite(cost) else 0.0)
+        prior_cost, prior_tokens = totals.pop(key, (0.0, 0))
+        totals[key] = (
+            prior_cost + (cost if math.isfinite(cost) else 0.0),
+            prior_tokens + _as_int(session.get("total_tokens")),
+        )
     return [
-        {"tool": tool, "provider": provider, "cost_cached_usd": cost}
-        for (tool, provider), cost in totals.items()
+        {"tool": tool, "provider": provider, "cost_cached_usd": cost, "total_tokens": tokens}
+        for (tool, provider), (cost, tokens) in totals.items()
     ]
 
 
@@ -2404,13 +2487,12 @@ def _filter_usage_data(
             heatmap_end_day,
         )
         timeline_dates = {row["date"]: index for index, row in enumerate(result["timeline"])}
-        result["heatmap_by_model"] = {
-            key: [
-                series[timeline_dates[row["date"]]] if row["date"] in timeline_dates else _blank_model_day()
-                for row in result["heatmap_daily"]
-            ]
-            for key, series in result["timeline_by_model"].items()
-        }
+        result["heatmap_by_model"] = _heatmap_series_from_timeline(
+            result["heatmap_daily"], timeline_dates, result["timeline_by_model"], _blank_model_day,
+        )
+        result["heatmap_by_tool"] = _heatmap_series_from_timeline(
+            result["heatmap_daily"], timeline_dates, result["timeline_by_tool"], _blank_tool_day,
+        )
     else:
         heatmap = _get_heatmap_usage(
             source_sessions, tool, heatmap_start_day, heatmap_end_day, heatmap_now, snapshot,
@@ -2418,8 +2500,11 @@ def _filter_usage_data(
         result["heatmap_daily"] = heatmap.daily
         heatmap_model_index = heatmap.model_index
         keys = list(dict.fromkeys([model["key"] for model in result["models"]] + list(heatmap.model_days)))
-        result["heatmap_by_model"] = _aligned_model_days(
-            result["heatmap_daily"], heatmap.model_days, keys,
+        result["heatmap_by_model"] = _aligned_series_days(
+            result["heatmap_daily"], heatmap.model_days, keys, _blank_model_day,
+        )
+        result["heatmap_by_tool"] = _aligned_series_days(
+            result["heatmap_daily"], heatmap.tool_days, heatmap.tool_days.keys(), _blank_tool_day,
         )
     # Selected model rows take precedence over metadata from the wider
     # heatmap window, which can contain additional tools for the same key.

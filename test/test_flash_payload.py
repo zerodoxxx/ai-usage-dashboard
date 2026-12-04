@@ -16,8 +16,7 @@ from src.parsers.source_registry import SourceRegistry
 
 NOW = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
 LOCAL_TZ = ZoneInfo("Asia/Kolkata")
-SERIES_FIELDS = {"total_tokens", "call_count", "cost_cached_usd"}
-ZERO = {"total_tokens": 0, "call_count": 0, "cost_cached_usd": 0.0}
+ZERO = {"total_tokens": 0, "call_count": 0, "cost_cached_usd": 0.0, "cached_input": 0}
 
 
 @pytest.fixture(autouse=True)
@@ -75,12 +74,14 @@ def _check_series(payload, daily_name, series_name):
     for values in series.values():
         assert len(values) == len(daily)
         for value in values:
-            assert set(value) == SERIES_FIELDS
+            assert set(value) == ZERO.keys()
             assert type(value["total_tokens"]) is int
+            assert type(value["cached_input"]) is int
             assert type(value["call_count"]) is int
             assert type(value["cost_cached_usd"]) is float
     for index, row in enumerate(daily):
         assert sum(values[index]["total_tokens"] for values in series.values()) == row["total_tokens"]
+        assert sum(values[index]["cached_input"] for values in series.values()) == row["cached_input"]
         assert sum(values[index]["call_count"] for values in series.values()) == row["call_count"]
         assert sum(values[index]["cost_cached_usd"] for values in series.values()) == pytest.approx(
             row["cost_cached_usd"], abs=1e-6, rel=0,
@@ -159,10 +160,15 @@ def test_model_index_covers_all_public_keys_and_matches_display_metadata(time_ra
     ("custom", {"start": "2026-09-14", "end": "2026-09-16"}),
 ])
 def test_model_series_alignment_sums_and_zero_fill(time_range, kwargs):
-    payload = _build(_series_sessions(), time_range, **kwargs)
+    sessions = _series_sessions() + [_session("another-day", "codex", "gpt-6-luna", [
+        _event("2026-09-30T13:00:00+00:00"),
+    ])]
+    payload = _build(sessions, time_range, **kwargs)
     assert set(payload["timeline_by_model"]) == {row["key"] for row in payload["models"]}
     _check_series(payload, "timeline", "timeline_by_model")
     _check_series(payload, "heatmap_daily", "heatmap_by_model")
+    for model in payload["models"]:
+        assert sum(day["cached_input"] for day in payload["timeline_by_model"][model["key"]]) == model["cached_input"]
     assert len(payload["heatmap_daily"]) == 30
     assert payload["heatmap_daily"][0]["date"] == "2026-09-02"
     assert payload["heatmap_daily"][-1]["date"] == "2026-10-01"
@@ -170,9 +176,10 @@ def test_model_series_alignment_sums_and_zero_fill(time_range, kwargs):
     model_key = next(key for key in heatmap if key.startswith("codex|"))
     index = next(i for i, row in enumerate(payload["heatmap_daily"]) if row["date"] == "2026-09-28")
     assert heatmap[model_key][index] == {
-        "total_tokens": 130, "call_count": 1, "cost_cached_usd": 0.1234564,
+        "total_tokens": 130, "call_count": 1, "cost_cached_usd": 0.1234564, "cached_input": 25,
     }
     assert heatmap[model_key][index + 1] == ZERO
+    assert heatmap[model_key][index + 2]["cached_input"] == 25
     if time_range == "all":
         timeline_index = next(i for i, row in enumerate(payload["timeline"]) if row["date"] == "2026-09-28")
         assert payload["timeline_by_model"][model_key][timeline_index] == heatmap[model_key][index]

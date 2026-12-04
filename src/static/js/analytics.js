@@ -13,9 +13,22 @@
     '7d_run_rate': '7-day daily average × 30',
     '24h_run_rate': '24-hour daily average × 30',
   };
+  const DRIVER_LIMIT = 6;
+  const DRIVER_MIN_CHANGE = 0.005;
+  const DISPLAY_UNITS_PER_DOLLAR = 10000;
+  const DISPLAY_UNITS_PER_CENT = 100;
 
   function projectionBasisLabel(basis) {
     return PROJECTION_LABELS[basis] || 'Filter daily average × 30';
+  }
+
+  function currencyPrecision(amount) {
+    return Math.abs(amount) >= 1 ? 2 : 4;
+  }
+
+  function formatCurrency(value) {
+    const amount = Number(value || 0);
+    return window.DashboardUtils.formatUsd(amount, currencyPrecision(amount));
   }
 
   /**
@@ -28,11 +41,6 @@
     const { formatCompactNumber } = window.DashboardUtils;
     const details = analytics && typeof analytics === 'object' ? analytics : {};
     const totals = summary && typeof summary === 'object' ? summary : {};
-    // Two decimals from $1 up, four below so small per-session costs stay readable.
-    const formatCurrency = (value) => {
-      const amount = Number(value || 0);
-      return window.DashboardUtils.formatUsd(amount, Math.abs(amount) >= 1 ? 2 : 4);
-    };
     const formatDay = (value) => {
       const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ''));
       if (!match) return String(value || '');
@@ -94,6 +102,7 @@
     );
 
     const comparison = details.comparison;
+    renderSpendDrivers(comparison, ctx);
     if (ctx.comparisonSubtitle) {
       ctx.comparisonSubtitle.textContent = comparison
         ? `Compared with the ${comparison.label}`
@@ -151,6 +160,175 @@
         </table>
       </div>
     `;
+  }
+
+  function roundCost(amount, precision) {
+    // Costs come from the API rounded to millionths of a dollar.
+    const micros = Math.round(Math.abs(amount) * 1e6);
+    return Math.sign(amount) * Math.round(micros / (10 ** (6 - precision))) / (10 ** precision);
+  }
+
+  function displayedCostUnits(formatted) {
+    return Math.round(Number(formatted.replace(/[$,]/g, '')) * DISPLAY_UNITS_PER_DOLLAR);
+  }
+
+  function roundedDriverUnits(delta) {
+    const micros = Math.round(Math.abs(delta) * 1e6);
+    const precision = currencyPrecision(delta);
+    const step = precision === 2 ? DISPLAY_UNITS_PER_CENT : 1;
+    const steps = Math.round(micros / (step * 100));
+    return {
+      amount: Math.sign(delta) * steps * step,
+      step,
+    };
+  }
+
+  function reconcileDriverAmounts(rows, target) {
+    const total = rows.reduce((sum, row) => {
+      const { amount, step } = roundedDriverUnits(row.delta);
+      row.amount = amount;
+      row.step = step;
+      row.precision = currencyPrecision(amount / DISPLAY_UNITS_PER_DOLLAR);
+      return sum + amount;
+    }, 0);
+    const balance = target - total;
+    const direction = Math.sign(balance);
+    if (!direction) return 0;
+    const microsPerUnit = 1e6 / DISPLAY_UNITS_PER_DOLLAR;
+    const roundingRoom = (row) => direction * (Math.round(row.delta * 1e6) - row.amount * microsPerUnit);
+    const canAdjust = (row, remaining) => {
+      if (row.step > remaining) return false;
+      const next = row.amount + direction * row.step;
+      if (next === 0 || Math.sign(next) !== Math.sign(row.delta)) return false;
+      if (currencyPrecision(next / DISPLAY_UNITS_PER_DOLLAR) !== row.precision) return false;
+      return next % (row.precision === 2 ? DISPLAY_UNITS_PER_CENT : 1) === 0;
+    };
+    const ordered = rows
+      .filter((row) => row.delta && roundingRoom(row) > 0)
+      .sort((a, b) => roundingRoom(b) - roundingRoom(a));
+    let left = Math.abs(balance);
+    for (const row of ordered) {
+      if (!left) break;
+      if (!canAdjust(row, left)) continue;
+      row.amount += direction * row.step;
+      left -= row.step;
+    }
+    return direction * left;
+  }
+
+  function signedCost(amount, precision = currencyPrecision(amount)) {
+    const sign = amount < 0 ? '−' : amount > 0 ? '+' : '';
+    return `${sign}${window.DashboardUtils.formatUsd(Math.abs(amount), precision)}`;
+  }
+
+  function hasModelUsage(row) {
+    return Number(row?.total_tokens) > 0 || Number(row?.call_count) > 0;
+  }
+
+  function renderSpendDrivers(comparison, ctx) {
+    const { driversSubtitle: subtitle, driversContent: content } = ctx;
+    if (!content) return;
+    if (subtitle) subtitle.textContent = comparison
+      ? `Change in estimated cost by model, compared with the ${comparison.label}`
+      : 'Select a preset range to compare spend by model';
+    if (!comparison) {
+      content.innerHTML = '<p class="comparison__empty">All time has no previous period. Choose a preset or custom range to see what moved spend.</p>';
+      return;
+    }
+
+    const { escapeHtml, isSharedModel, modelDisplayName, toolDotHtml, toolLabel } = window.DashboardUtils;
+    const before = new Map((comparison.previous?.models || []).map((row) => [row.key, row]));
+    const now = new Map((ctx.models || []).map((row) => [row.key, row]));
+    const keys = new Set([...now.keys(), ...before.keys()]);
+    const rows = [...keys].map((key) => {
+      const current = now.get(key);
+      const previous = before.get(key);
+      const currentCost = Number(current?.est_cost_cached_usd || 0);
+      const previousCost = Number(previous?.cost_cached_usd || 0);
+      return {
+        model: current || previous, attribution: isSharedModel(previous) ? previous : current || previous,
+        now: currentCost, before: previousCost,
+        usedNow: hasModelUsage(current),
+        usedBefore: hasModelUsage(previous),
+        delta: roundCost(currentCost - previousCost, 6),
+      };
+    }).sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+    const currentTotal = formatCurrency(comparison.current?.cost_cached_usd);
+    const previousTotal = formatCurrency(comparison.previous?.cost_cached_usd);
+    const target = displayedCostUnits(currentTotal) - displayedCostUnits(previousTotal);
+    const top = rows.slice(0, DRIVER_LIMIT)
+      .filter((row) => Math.abs(row.delta) >= DRIVER_MIN_CHANGE && roundedDriverUnits(row.delta).amount !== 0);
+    if (!top.length && !target) {
+      content.innerHTML = '<p class="comparison__empty">Spend by model didn\'t change.</p>';
+      return;
+    }
+
+    const rest = rows.slice(top.length).filter((row) => row.delta !== 0);
+    const remainder = rest.reduce((sum, row) => {
+      sum.now += row.now;
+      sum.before += row.before;
+      sum.delta += row.delta;
+      return sum;
+    }, { now: 0, before: 0, delta: 0 });
+    remainder.delta = roundCost(remainder.delta, 6);
+    const showRemainder = rest.length > 0 && roundedDriverUnits(remainder.delta).amount !== 0;
+    const leftover = reconcileDriverAmounts(showRemainder ? [...top, remainder] : top, target);
+    const precisionForUnits = (units) => (
+      units % DISPLAY_UNITS_PER_CENT ? 4 : currencyPrecision(units / DISPLAY_UNITS_PER_DOLLAR)
+    );
+    const net = target / DISPLAY_UNITS_PER_DOLLAR;
+    const netPrecision = precisionForUnits(target);
+    const max = Math.abs(top[0]?.delta ?? 0);
+    const amount = (row) => (
+      `<span class="drivers__amount">${signedCost(row.amount / DISPLAY_UNITS_PER_DOLLAR, precisionForUnits(row.amount))}</span>`
+    );
+    const prices = (current, previous) => `<td class="cell-num">${current}</td>
+      <td class="cell-num cell-muted drivers__before">${previous}</td>`;
+    content.innerHTML = `
+      <div class="table-scroll" role="region" aria-label="Spend change by model table" tabindex="0">
+        <table class="data-table drivers">
+          <caption class="visually-hidden">Change in estimated cost by model compared with the previous period</caption>
+          <thead><tr>
+            <th scope="col">Model</th>
+            <th scope="col" class="cell-right">Change</th>
+            <th scope="col" class="cell-right">Now</th>
+            <th scope="col" class="cell-right drivers__before">Before</th>
+          </tr></thead>
+          <tbody>
+            ${top.map((row) => {
+              const model = modelDisplayName(row.model.model);
+              const status = row.usedNow === row.usedBefore ? '' : row.usedNow ? ', new this period' : ', not used this period';
+              const direction = row.delta > 0 ? 'increase' : 'decrease';
+              return `<tr>
+                <th scope="row" class="drivers__model">
+                  ${toolDotHtml(row.attribution)} <span class="drivers__name">${escapeHtml(model)}</span>
+                  <span class="drivers__tool">${escapeHtml(toolLabel(row.attribution) + status)}</span>
+                </th>
+                <td class="cell-num"><div class="drivers__change">
+                  <span class="drivers__track" aria-hidden="true"><span class="drivers__bar drivers__bar--${direction}" style="width:${Math.abs(row.delta) / max * 50}%"></span></span>
+                  ${amount(row)}
+                </div></td>
+                ${prices(row.now === 0 ? '–' : formatCurrency(row.now), row.before === 0 ? '–' : formatCurrency(row.before))}
+              </tr>`;
+            }).join('')}
+            ${showRemainder ? `<tr class="drivers__remainder">
+              <th scope="row">${rest.length} other ${rest.length === 1 ? 'model' : 'models'}</th>
+              <td class="cell-num">${amount(remainder)}</td>
+              ${prices(formatCurrency(remainder.now), formatCurrency(remainder.before))}
+            </tr>` : ''}
+            ${leftover ? `<tr class="drivers__remainder">
+              <th scope="row">${rows.length ? 'Rounding' : 'Unattributed'}</th>
+              <td class="cell-num">${amount({ amount: leftover })}</td>
+              ${prices('–', '–')}
+            </tr>` : ''}
+          </tbody>
+          <tfoot><tr>
+            <th scope="row">Net change</th>
+            <td class="cell-num"><span class="drivers__amount">${signedCost(net, netPrecision)}</span></td>
+            ${prices(currentTotal, previousTotal)}
+          </tr></tfoot>
+        </table>
+      </div>`;
   }
 
   /**

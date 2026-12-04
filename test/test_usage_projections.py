@@ -25,8 +25,11 @@ def _session(
     *,
     title: str | None = None,
     model: str = "gpt-6-luna",
+    with_tokens: bool = True,
 ) -> UsageSession:
     def usage(count: int) -> TokenUsage:
+        if not with_tokens:
+            return TokenUsage()
         return TokenUsage(input_tokens=100 * count, output_tokens=10 * count, total_tokens=110 * count)
 
     events = [
@@ -118,10 +121,16 @@ def test_summary_matches_full_except_session_projection(monkeypatch, seeded_stor
     assert [(row["tool"], row["provider"]) for row in summary["tool_costs"]] == group_order
     for row in summary["tool_costs"]:
         assert type(row["cost_cached_usd"]) is float
+        assert type(row["total_tokens"]) is int
+        assert row["total_tokens"] == sum(
+            session["total_tokens"] for session in full["sessions"]
+            if (session["tool"], session.get("provider", "")) == (row["tool"], row["provider"])
+        )
         assert row["cost_cached_usd"] == sum(
             session["cost_cached_usd"] for session in full["sessions"]
             if (session["tool"], session.get("provider", "")) == (row["tool"], row["provider"])
         )
+    assert sum(row["total_tokens"] for row in summary["tool_costs"]) == summary["summary"]["total_tokens"]
 
     assert json.dumps(aggregator.get_tool_usage(time_range=time_range, include_sessions=True, **dates)) == json.dumps(full)
     full_key = aggregator.usage_cache_key(time_range=time_range, **dates)
@@ -137,6 +146,98 @@ def test_summary_matches_full_except_session_projection(monkeypatch, seeded_stor
     aggregate.assert_called_once()
     if time_range != "custom":
         assert after["analytics"]["window_end"] != summary["analytics"]["window_end"]
+
+
+def test_comparison_projects_previous_model_contributions(monkeypatch):
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "Asia/Kolkata")
+    start = datetime(2026, 9, 12, 12, tzinfo=timezone.utc)
+    write_usage_sessions("codex", [
+        _session("codex", "previous-a", [(start, 1.25)], model="gpt-5.6-sol"),
+        _session("codex", "previous-c", [(start, 2.50)], model="gpt-5.6-terra"),
+        _session("codex", "current-a", [(TIE, 3.75)], model="gpt-5.6-sol"),
+        _session("codex", "current-b", [(TIE, 5.00)], model="gpt-6-luna"),
+    ])
+    result = aggregator.get_tool_usage("codex", time_range="custom", **CUSTOM_DATES)
+    previous = result["analytics"]["comparison"]["previous"]
+    expected = aggregator.get_tool_usage("codex", time_range="custom", start="2026-09-11", end="2026-09-13")
+    assert previous["models"] == [
+        {"key": row["key"], "model": row["model"], "tool": row["tool"],
+         "cost_cached_usd": row["est_cost_cached_usd"], "total_tokens": row["total_tokens"],
+         "call_count": row["call_count"], "tools": row["tools"]}
+        for row in sorted(expected["models"], key=lambda row: -row["est_cost_cached_usd"])
+    ]
+    models = {row["model"]: row for row in previous["models"]}
+    assert set(models) == {"gpt-5.6-sol", "gpt-5.6-terra"}
+    assert models["gpt-5.6-sol"]["cost_cached_usd"] == 1.25
+    assert models["gpt-5.6-terra"]["cost_cached_usd"] == 2.50
+    assert round(sum(row["cost_cached_usd"] for row in models.values()), 2) == round(previous["cost_cached_usd"], 2)
+    assert sum(row["total_tokens"] for row in models.values()) == previous["total_tokens"]
+    assert aggregator.get_tool_usage("codex", time_range="all")["analytics"]["comparison"] is None
+
+
+@pytest.mark.parametrize("period", ["current", "previous"])
+def test_model_rows_break_down_shared_usage_by_tool(monkeypatch, period):
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
+    prior = TIE - timedelta(days=3)
+    model = "claude-sonnet-5-5"
+    for tool, cost in [("claude-code", 0.1250004), ("antigravity", 0.2500004)]:
+        calls = 2 if tool == "antigravity" else 1
+        write_usage_sessions(tool, [
+            _session(tool, tool + "-current", [(TIE, cost)] * calls, model=model),
+            _session(tool, tool + "-previous", [(prior, cost)] * calls, model=model),
+        ])
+
+    result = aggregator.get_tool_usage(time_range="custom", include_sessions=False, **CUSTOM_DATES)
+    if period == "current":
+        (row,) = result["models"]
+        row_cost = row["est_cost_cached_usd"]
+    else:
+        (row,) = result["analytics"]["comparison"]["previous"]["models"]
+        row_cost = row["cost_cached_usd"]
+
+    assert row["tool"] == "all"
+    assert row["tools"] == [
+        {"tool": "antigravity", "total_tokens": 220, "cost_cached_usd": 0.500001, "call_count": 2},
+        {"tool": "claude-code", "total_tokens": 110, "cost_cached_usd": 0.125, "call_count": 1},
+    ]
+    assert sum(share["total_tokens"] for share in row["tools"]) == row["total_tokens"]
+    assert sum(share["call_count"] for share in row["tools"]) == row["call_count"]
+    assert sum(share["cost_cached_usd"] for share in row["tools"]) == pytest.approx(row_cost, abs=1e-12)
+
+
+@pytest.mark.parametrize(("time_range", "dates"), [("all", {}), ("7d", {}), ("custom", CUSTOM_DATES)])
+def test_daily_tool_series_align_and_sum_to_period_totals(seeded_store, time_range, dates):
+    payload = aggregator.get_tool_usage(time_range=time_range, include_sessions=False, **dates)
+    for daily_name, series_name in [("timeline", "timeline_by_tool"), ("heatmap_daily", "heatmap_by_tool")]:
+        daily, series = payload[daily_name], payload[series_name]
+        assert series
+        for cells in series.values():
+            assert len(cells) == len(daily)
+            assert all(set(cell) == {"total_tokens", "call_count", "cost_cached_usd"} for cell in cells)
+        for index, day in enumerate(daily):
+            assert sum(cells[index]["total_tokens"] for cells in series.values()) == day["total_tokens"]
+            assert sum(cells[index]["call_count"] for cells in series.values()) == day["call_count"]
+            assert sum(cells[index]["cost_cached_usd"] for cells in series.values()) == pytest.approx(
+                day["cost_cached_usd"], abs=1e-6, rel=0,
+            )
+
+
+def test_comparison_keeps_previous_models_with_calls_only(monkeypatch):
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "Asia/Kolkata")
+    start = datetime(2026, 9, 12, 12, tzinfo=timezone.utc)
+    write_usage_sessions("codex", [
+        _session("codex", "call-only", [(start, 0.0)], with_tokens=False),
+        _session("codex", "paid-call", [(TIE, 2.0)]),
+    ])
+
+    result = aggregator.get_tool_usage("codex", time_range="custom", include_sessions=False, **CUSTOM_DATES)
+    previous = result["analytics"]["comparison"]["previous"]
+    assert previous["call_count"] == 1
+    assert previous["models"] == [{
+        "key": result["models"][0]["key"], "model": "gpt-6-luna", "tool": "codex",
+        "cost_cached_usd": 0.0, "total_tokens": 0, "call_count": 1,
+        "tools": [{"tool": "codex", "cost_cached_usd": 0.0, "total_tokens": 0, "call_count": 1}],
+    }]
 
 
 def test_rolling_projection_caches_each_window_until_membership_changes(monkeypatch):
@@ -170,12 +271,14 @@ def test_rolling_projection_caches_each_window_until_membership_changes(monkeypa
     assert first["analytics"]["comparison"]["previous"]["call_count"] == 1
     first["heatmap_daily"][-1]["call_count"] = 999
     first["analytics"]["comparison"]["previous"]["call_count"] = 999
+    first["analytics"]["comparison"]["previous"]["models"][0]["total_tokens"] = 999
     first["models"][0]["call_count"] = 999
 
     stable = usage(timedelta(seconds=10))
     assert stable["analytics"]["window_end"] != first["analytics"]["window_end"]
     assert stable["heatmap_daily"][-1]["call_count"] == 1  # future call on the same day
     assert stable["analytics"]["comparison"]["previous"]["call_count"] == 1
+    assert stable["analytics"]["comparison"]["previous"]["models"][0]["total_tokens"] == 110
     assert stable["models"][0]["call_count"] == 2
     aggregate.assert_called_once()
     comparison.assert_called_once()

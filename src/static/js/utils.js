@@ -64,29 +64,74 @@
     gemini: 'agy',
     google: 'agy',
   };
+  const HAIKU_TARGET = { min: 0.60, max: 0.70 };
 
   function toolKey(value) {
+    if (value && typeof value === 'object') {
+      const tool = String(value.tool || '').toLowerCase();
+      value = tool && tool !== 'all' ? tool : value.provider;
+    }
     return TOOL_ALIASES[String(value || '').toLowerCase().trim()] || 'other';
   }
 
+  function isSharedModel(model) {
+    return model?.tool === 'all' || model?.tools?.length > 1;
+  }
+
+  function modelToolShares(model) {
+    if (!isSharedModel(model)) return [model];
+    if (model.tools?.length) return model.tools;
+    return [{
+      tool: 'other',
+      total_tokens: model.total_tokens ?? 0,
+      cost_cached_usd: model.cost_cached_usd ?? model.est_cost_cached_usd ?? 0,
+      call_count: model.call_count ?? 0,
+    }];
+  }
+
   function toolLabel(value) {
-    return TOOL_LABELS[toolKey(value)];
+    return isSharedModel(value) ? 'Multiple tools' : TOOL_LABELS[toolKey(value)];
+  }
+
+  function splitToolLabel(tool) {
+    const key = String(tool || '').trim().toLowerCase();
+    if (!key || Object.hasOwn(TOOL_ALIASES, key)) return toolLabel(key);
+    return key.split(/[-_\s]+/).filter(Boolean)
+      .map((part) => part[0].toUpperCase() + part.slice(1)).join(' ') || toolLabel(key);
+  }
+
+  function formatToolTokenSplit(entries, formatTokens = formatInt) {
+    return [...entries].filter(([, tokens]) => Number.isFinite(tokens) && tokens > 0)
+      .sort((a, b) => b[1] - a[1])
+      .map(([tool, tokens]) => `${splitToolLabel(tool)} ${formatTokens(tokens)}`).join(' · ');
   }
 
   function toolDotHtml(value) {
-    return `<span class="dot dot--${toolKey(value)}" aria-hidden="true"></span>`;
+    const key = isSharedModel(value) ? 'other' : toolKey(value);
+    return `<span class="dot dot--${key}" aria-hidden="true"></span>`;
+  }
+
+  function modelDisplayName(name) {
+    return String(name || 'unknown');
+  }
+
+  function modelTier(name) {
+    const normalized = String(name || '').trim().toLowerCase();
+    return ['haiku', 'sonnet', 'opus'].find((tier) => normalized.includes(tier))
+      || (normalized.startsWith('claude') ? 'claude' : null);
   }
 
   /**
    * Provider identity as [tool dot][tool name]; the name always accompanies the dot.
    */
   function providerBadge(tool) {
-    const key = toolKey(tool);
+    const key = isSharedModel(tool) ? 'other' : toolKey(tool);
+    const label = toolLabel(tool);
     return {
       key,
-      label: TOOL_LABELS[key],
+      label,
       className: 'provider',
-      text: `${toolDotHtml(key)}<span>${TOOL_LABELS[key]}</span>`,
+      text: `${toolDotHtml(key)}<span>${label}</span>`,
     };
   }
 
@@ -218,6 +263,12 @@
     toolKey,
     toolLabel,
     toolDotHtml,
+    isSharedModel,
+    modelToolShares,
+    formatToolTokenSplit,
+    modelDisplayName,
+    modelTier,
+    HAIKU_TARGET,
     formatCompactSig,
     formatUsd,
     formatRate,

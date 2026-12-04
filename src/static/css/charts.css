@@ -151,6 +151,16 @@
 .chart-dot--claude { background: var(--tool-claude); }
 .chart-dot--agy { background: var(--tool-agy); }
 .chart-dot--other { background: var(--tool-other); }
+.chart-dot--claude-1, .chart-swatch--claude-1 { background: var(--model-claude-1); }
+.chart-dot--claude-2, .chart-swatch--claude-2 { background: var(--model-claude-2); }
+.chart-dot--claude-3, .chart-swatch--claude-3 { background: var(--model-claude-3); }
+.chart-dot--codex-1, .chart-swatch--codex-1 { background: var(--model-codex-1); }
+.chart-dot--codex-2, .chart-swatch--codex-2 { background: var(--model-codex-2); }
+.chart-dot--codex-3, .chart-swatch--codex-3 { background: var(--model-codex-3); }
+.chart-dot--agy-1, .chart-swatch--agy-1 { background: var(--model-agy-1); }
+.chart-dot--agy-2, .chart-swatch--agy-2 { background: var(--model-agy-2); }
+.chart-dot--agy-3, .chart-swatch--agy-3 { background: var(--model-agy-3); }
+.chart-dot--model-other, .chart-swatch--model-other { background: var(--model-other); }
 
 /* ------------------------------------------------------------ daily readout */
 
@@ -524,6 +534,7 @@
 .spark-svg--money { color: var(--money); }
 .spark-svg--tokens { color: var(--tokens); }
 .spark-svg--count { color: var(--count); }
+.spark-band { fill: var(--ink-3); fill-opacity: .14; }
 
 @media (prefers-reduced-motion: reduce) {
   .heatmap-detail-close {
