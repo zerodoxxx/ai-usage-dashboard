@@ -1301,6 +1301,7 @@ def _build_usage_data(
 def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[str, Any]]:
     """Build canonical model rows using the model contributions from each session."""
     models_map: dict[tuple[str, str], dict[str, Any]] = {}
+    model_tools: dict[tuple[str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
     model_statuses: dict[tuple[str, str], set[str]] = defaultdict(set)
     model_token_sources: dict[tuple[str, str], set[str]] = defaultdict(set)
     model_cost_sources: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -1367,7 +1368,16 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[st
             })
             if model["tool"] != tool_value:
                 model["tool"] = "all"
-            model["call_count"] += int(contribution["call_count"])
+            calls = int(contribution["call_count"])
+            tokens = int(contribution["total_tokens"])
+            cached_cost = float(cost["cost_cached_usd"])
+            share = model_tools[model_key].setdefault(tool_value, {
+                "tool": tool_value, "total_tokens": 0, "cost_cached_usd": 0.0, "call_count": 0,
+            })
+            share["total_tokens"] += tokens
+            share["cost_cached_usd"] += cached_cost
+            share["call_count"] += calls
+            model["call_count"] += calls
             model["session_ids"].add(session_key)
             model["uncached_input"] += uncached_input
             model["cached_input"] += cached_input
@@ -1375,8 +1385,8 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[st
             model["total_input"] += total_input
             model["output"] += int(contribution["output"])
             model["reasoning_output"] += int(contribution["reasoning_output"])
-            model["total_tokens"] += int(contribution["total_tokens"])
-            model["est_cost_cached_usd"] += float(cost["cost_cached_usd"])
+            model["total_tokens"] += tokens
+            model["est_cost_cached_usd"] += cached_cost
             model["est_cost_uncached_usd"] += float(cost["cost_uncached_usd"])
             model["est_savings_usd"] += float(cost["savings_usd"])
             model_cost_sources[model_key].add(contribution_cost_source)
@@ -1434,6 +1444,21 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[st
             model["est_cost_cached_usd"] = 0.0
             model["est_cost_uncached_usd"] = 0.0
             model["est_savings_usd"] = 0.0
+        tools = sorted(model_tools[model_key].values(), key=lambda share: -share["total_tokens"])
+        # Round cumulative cost so tool shares reconcile to the six-decimal model total.
+        cumulative_cost = 0.0
+        rounded_cost = 0.0
+        for index, share in enumerate(tools):
+            cumulative_cost += share["cost_cached_usd"]
+            if unpriced and not (has_reported or has_estimated):
+                next_cost = 0.0
+            elif index == len(tools) - 1:
+                next_cost = model["est_cost_cached_usd"]
+            else:
+                next_cost = round(cumulative_cost, 6)
+            share["cost_cached_usd"] = round(next_cost - rounded_cost, 6)
+            rounded_cost = next_cost
+        model["tools"] = tools
         if has_reported and (has_estimated or has_unavailable):
             pricing_status = "mixed"
         elif has_reported:
@@ -1855,6 +1880,7 @@ def _previous_summary(
                 "cost_cached_usd": model["est_cost_cached_usd"],
                 "total_tokens": model["total_tokens"],
                 "call_count": model["call_count"],
+                "tools": model["tools"],
             }
             for model in sorted(models, key=lambda model: -model["est_cost_cached_usd"])
             if model["est_cost_cached_usd"] or model["total_tokens"] or model["call_count"]

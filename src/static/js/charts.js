@@ -1362,7 +1362,9 @@
     const sessions = Array.isArray(data.sessions) ? data.sessions : [];
     const models = !sessions.length && Array.isArray(data.models) ? data.models : [];
     // Summary payloads pre-group rows by (tool, provider); an empty list must not fall back to models.
-    const items = Array.isArray(data.tool_costs) ? data.tool_costs : (sessions.length ? sessions : models);
+    const items = Array.isArray(data.tool_costs) ? data.tool_costs
+      : sessions.length ? sessions
+        : models.filter(Boolean).flatMap((model) => utils().modelToolShares(model));
     const totals = { codex: 0, claude: 0, agy: 0, other: 0 };
     const tools = { codex: 'codex', claude: 'claude-code', agy: 'antigravity', other: 'other' };
     items.forEach((item) => {
@@ -1394,32 +1396,53 @@
     return `${family}-${Math.min(rank + 1, 3)}`;
   }
 
+  function sumToolTokens(shares) {
+    const totals = new Map();
+    for (const share of shares) {
+      const tool = share.tool || toolKey(share);
+      totals.set(tool, (totals.get(tool) || 0) + num(share.total_tokens));
+    }
+    return totals;
+  }
+
   function splitModels(data) {
     const models = (data.models || []).filter((row) => num(row.total_tokens) > 0)
       .sort((a, b) => num(b.total_tokens) - num(a.total_tokens));
-    const families = new Map();
+    const { isSharedModel, modelDisplayName, modelToolShares, toolLabel } = utils();
+    const shares = models.map(modelToolShares);
     const familyTotals = new Map();
-    for (const model of models) {
-      const family = toolKey(model);
-      familyTotals.set(family, (familyTotals.get(family) || 0) + num(model.total_tokens));
+    for (const share of shares.flat()) {
+      const family = toolKey(share);
+      familyTotals.set(family, (familyTotals.get(family) || 0) + num(share.total_tokens));
     }
+    const groups = new Map();
+    const shadeRanks = new Map();
     const hasOther = models.length > 6;
-    for (const model of models.slice(0, hasOther ? 5 : 6)) {
+    models.slice(0, hasOther ? 5 : 6).forEach((model, index) => {
       const family = toolKey(model);
-      if (!families.has(family)) families.set(family, { rows: [], total: 0 });
-      const group = families.get(family);
-      const name = utils().modelDisplayName(model.model);
+      const multipleTools = isSharedModel(model);
+      const groupKey = multipleTools ? 'all' : family;
+      if (!groups.has(groupKey)) groups.set(groupKey, { rows: [], total: 0 });
+      const group = groups.get(groupKey);
+      const name = modelDisplayName(model.model);
       const tokens = num(model.total_tokens);
-      group.rows.push({ family, modelKey: model.key, name, tokens, shade: modelShade(family, name, group.rows.length) });
+      const rank = shadeRanks.get(family) || 0;
+      shadeRanks.set(family, rank + 1);
+      group.rows.push({
+        modelKey: model.key, name, tokens, shade: modelShade(family, name, rank),
+        toolName: toolLabel(model), multipleTools, toolTokens: sumToolTokens(shares[index]),
+      });
       group.total += tokens;
-    }
-    const rows = [...families.values()].sort((a, b) => b.total - a.total).flatMap((group) => group.rows);
+    });
+    const rows = [...groups.values()].sort((a, b) => b.total - a.total).flatMap((group) => group.rows);
     if (hasOther) {
       const other = models.slice(5);
+      const toolTokens = sumToolTokens(shares.slice(5).flat());
       rows.push({
         members: new Set(other.map((model) => model.key)),
-        name: `Other models (${other.length})`, shade: 'model-other',
+        name: `Other models (${other.length})`, shade: 'model-other', toolTokens,
         tokens: other.reduce((sum, model) => sum + num(model.total_tokens), 0),
+        multipleTools: toolTokens.size > 1 || other.some(isSharedModel),
       });
     }
     return { rows, familyTotals, count: models.length };
@@ -1444,10 +1467,20 @@
 
   function matchesDonutFocus(row, mode) {
     if (!donutFocus || !row) return false;
-    if (mode === 'tokens-model' && donutFocus.type === 'model') {
-      return row.modelKey === donutFocus.key || row.members?.has(donutFocus.key);
+    if (mode === 'tokens-model') {
+      if (donutFocus.type === 'model') {
+        return row.modelKey === donutFocus.key || row.members?.has(donutFocus.key);
+      }
+      const family = donutFocus.family || toolKey(donutFocus);
+      return [...row.toolTokens].some(([tool, tokens]) => tokens > 0 && toolKey(tool) === family);
     }
-    return (row.family || row.key) === (donutFocus.family || toolKey(donutFocus));
+    if (donutFocus.type === 'model' && donutFocus.toolShares) {
+      const metric = SPLIT_MODES[mode].metric;
+      return donutFocus.toolShares.some((share) => (
+        toolKey(share) === row.key && num(metric === 'cost' ? share.cost_cached_usd : share.total_tokens) > 0
+      ));
+    }
+    return row.key === (donutFocus.family || toolKey(donutFocus));
   }
 
   function fmtShare(value) {
@@ -1486,7 +1519,10 @@
         const focusClass = donutFocus && !match ? ' is-dimmed' : match && mode === 'tokens-model' ? ' is-focused' : '';
         const identity = row.modelKey ? ` data-model-key="${escapeHtml(row.modelKey)}" tabindex="0"`
           : row.tool ? ` data-tool="${escapeHtml(row.tool)}" tabindex="0"` : '';
-        const toolName = row.family ? `<span class="visually-hidden">, ${escapeHtml(TOOL_NAMES[row.family])}</span>` : '';
+        const toolName = row.toolName
+          ? row.multipleTools ? ` · ${escapeHtml(row.toolName)}`
+            : `<span class="visually-hidden">, ${escapeHtml(row.toolName)}</span>`
+          : '';
         return `<li class="donut-legend__row${focusClass}"${identity}><span class="chart-dot chart-dot--${row.shade || row.key}" aria-hidden="true"></span><span class="donut-legend__name">${escapeHtml(row.name)}${toolName}</span><span class="donut-legend__cost">${escapeHtml(splitValue(row[metric], metric))}</span><span class="donut-legend__share">${escapeHtml(fmtShare(share))}</span></li>`;
       }).join('');
     }
@@ -1559,13 +1595,17 @@
                 if (!row) return null;
                 const { metric, total } = inst.split;
                 const share = (row[metric] / total) * 100;
+                const breakdown = row.multipleTools && [...row.toolTokens]
+                  .sort((a, b) => b[1] - a[1])
+                  .map(([tool, tokens]) => `${utils().toolLabel(tool)} ${splitValue(tokens, metric)}`).join(' · ');
                 return {
                   title: row.members ? `${row.members.size} other models` : row.name,
                   rows: [
                     { swatch: row.shade || row.key, shape: 'dot', label: metric === 'cost' ? 'Spent' : 'Tokens',
                       value: splitValue(row[metric], metric) },
                     { swatch: null, label: 'Share', value: fmtShare(share) },
-                    ...(row.family ? [{ label: 'Tool', value: TOOL_NAMES[row.family] }] : []),
+                    ...(row.toolName ? [{ label: 'Tool', value: row.toolName }] : []),
+                    ...(breakdown ? [{ label: 'By tool', value: breakdown }] : []),
                   ],
                 };
               }, false),

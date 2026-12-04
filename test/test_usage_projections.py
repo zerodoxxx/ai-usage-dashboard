@@ -163,7 +163,7 @@ def test_comparison_projects_previous_model_contributions(monkeypatch):
     assert previous["models"] == [
         {"key": row["key"], "model": row["model"], "tool": row["tool"],
          "cost_cached_usd": row["est_cost_cached_usd"], "total_tokens": row["total_tokens"],
-         "call_count": row["call_count"]}
+         "call_count": row["call_count"], "tools": row["tools"]}
         for row in sorted(expected["models"], key=lambda row: -row["est_cost_cached_usd"])
     ]
     models = {row["model"]: row for row in previous["models"]}
@@ -173,6 +173,36 @@ def test_comparison_projects_previous_model_contributions(monkeypatch):
     assert round(sum(row["cost_cached_usd"] for row in models.values()), 2) == round(previous["cost_cached_usd"], 2)
     assert sum(row["total_tokens"] for row in models.values()) == previous["total_tokens"]
     assert aggregator.get_tool_usage("codex", time_range="all")["analytics"]["comparison"] is None
+
+
+@pytest.mark.parametrize("period", ["current", "previous"])
+def test_model_rows_break_down_shared_usage_by_tool(monkeypatch, period):
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
+    prior = TIE - timedelta(days=3)
+    model = "claude-sonnet-5-5"
+    for tool, cost in [("claude-code", 0.1250004), ("antigravity", 0.2500004)]:
+        calls = 2 if tool == "antigravity" else 1
+        write_usage_sessions(tool, [
+            _session(tool, tool + "-current", [(TIE, cost)] * calls, model=model),
+            _session(tool, tool + "-previous", [(prior, cost)] * calls, model=model),
+        ])
+
+    result = aggregator.get_tool_usage(time_range="custom", include_sessions=False, **CUSTOM_DATES)
+    if period == "current":
+        (row,) = result["models"]
+        row_cost = row["est_cost_cached_usd"]
+    else:
+        (row,) = result["analytics"]["comparison"]["previous"]["models"]
+        row_cost = row["cost_cached_usd"]
+
+    assert row["tool"] == "all"
+    assert row["tools"] == [
+        {"tool": "antigravity", "total_tokens": 220, "cost_cached_usd": 0.500001, "call_count": 2},
+        {"tool": "claude-code", "total_tokens": 110, "cost_cached_usd": 0.125, "call_count": 1},
+    ]
+    assert sum(share["total_tokens"] for share in row["tools"]) == row["total_tokens"]
+    assert sum(share["call_count"] for share in row["tools"]) == row["call_count"]
+    assert sum(share["cost_cached_usd"] for share in row["tools"]) == pytest.approx(row_cost, abs=1e-12)
 
 
 def test_comparison_keeps_previous_models_with_calls_only(monkeypatch):
@@ -189,6 +219,7 @@ def test_comparison_keeps_previous_models_with_calls_only(monkeypatch):
     assert previous["models"] == [{
         "key": result["models"][0]["key"], "model": "gpt-6-luna", "tool": "codex",
         "cost_cached_usd": 0.0, "total_tokens": 0, "call_count": 1,
+        "tools": [{"tool": "codex", "cost_cached_usd": 0.0, "total_tokens": 0, "call_count": 1}],
     }]
 
 

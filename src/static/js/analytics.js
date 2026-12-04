@@ -224,7 +224,7 @@
       return;
     }
 
-    const { escapeHtml, modelDisplayName, toolDotHtml, toolLabel } = window.DashboardUtils;
+    const { escapeHtml, isSharedModel, modelDisplayName, toolDotHtml, toolLabel } = window.DashboardUtils;
     const before = new Map((comparison.previous?.models || []).map((row) => [row.key, row]));
     const now = new Map((ctx.models || []).map((row) => [row.key, row]));
     const keys = new Set([...now.keys(), ...before.keys()]);
@@ -234,7 +234,8 @@
       const currentCost = Number(current?.est_cost_cached_usd || 0);
       const previousCost = Number(previous?.cost_cached_usd || 0);
       return {
-        model: current || previous, now: currentCost, before: previousCost,
+        model: current || previous, attribution: isSharedModel(previous) ? previous : current || previous,
+        now: currentCost, before: previousCost,
         usedNow: hasModelUsage(current),
         usedBefore: hasModelUsage(previous),
         delta: roundCost(currentCost - previousCost, 6),
@@ -280,8 +281,8 @@
               const direction = row.delta > 0 ? 'increase' : 'decrease';
               return `<tr>
                 <th scope="row" class="drivers__model">
-                  ${toolDotHtml(row.model)} <span class="drivers__name">${escapeHtml(model)}</span>
-                  <span class="drivers__tool">${escapeHtml(toolLabel(row.model) + status)}</span>
+                  ${toolDotHtml(row.attribution)} <span class="drivers__name">${escapeHtml(model)}</span>
+                  <span class="drivers__tool">${escapeHtml(toolLabel(row.attribution) + status)}</span>
                 </th>
                 <td class="cell-num"><div class="drivers__change">
                   <span class="drivers__track" aria-hidden="true"><span class="drivers__bar drivers__bar--${direction}" style="width:${Math.abs(row.delta) / max * 50}%"></span></span>

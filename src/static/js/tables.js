@@ -75,8 +75,10 @@
 
   function modelTableBadge(m) {
     const modelName = String(m.model || 'unknown');
-    return window.DashboardUtils.providerBadge(
-      (m.tool && m.tool !== 'all' ? m.tool : '')
+    const { isSharedModel, providerBadge } = window.DashboardUtils;
+    if (isSharedModel(m)) return providerBadge(m);
+    return providerBadge(
+      m.tool
       || m.provider
       || (/claude|sonnet|opus|haiku/i.test(modelName) ? 'claude' : (/gpt|o1|o3/i.test(modelName) ? 'codex' : 'antigravity'))
     );
@@ -264,7 +266,7 @@
 
     const rowsHtml = rows.map(({ m, tokens, cost, unpriced, rate }) => {
       const modelName = modelDisplayName(m.model);
-      const badge = providerBadge((m.tool && m.tool !== 'all' ? m.tool : '') || m.provider || '');
+      const badge = providerBadge(m);
       const provenance = tokenProvenance(m);
       const estChip = provenance !== 'reported'
         ? `<span class="chip" title="${escapeHtml(EST_TOOLTIP)}">${escapeHtml(provenanceLabel(m))}</span>`

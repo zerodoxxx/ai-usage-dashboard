@@ -74,12 +74,21 @@
     return TOOL_ALIASES[String(value || '').toLowerCase().trim()] || 'other';
   }
 
+  function isSharedModel(model) {
+    return model?.tool === 'all' || model?.tools?.length > 1;
+  }
+
+  function modelToolShares(model) {
+    return isSharedModel(model) ? model.tools || [] : [model];
+  }
+
   function toolLabel(value) {
-    return TOOL_LABELS[toolKey(value)];
+    return isSharedModel(value) ? 'Multiple tools' : TOOL_LABELS[toolKey(value)];
   }
 
   function toolDotHtml(value) {
-    return `<span class="dot dot--${toolKey(value)}" aria-hidden="true"></span>`;
+    const key = isSharedModel(value) ? 'other' : toolKey(value);
+    return `<span class="dot dot--${key}" aria-hidden="true"></span>`;
   }
 
   function modelDisplayName(name) {
@@ -96,12 +105,13 @@
    * Provider identity as [tool dot][tool name]; the name always accompanies the dot.
    */
   function providerBadge(tool) {
-    const key = toolKey(tool);
+    const key = isSharedModel(tool) ? 'other' : toolKey(tool);
+    const label = toolLabel(tool);
     return {
       key,
-      label: TOOL_LABELS[key],
+      label,
       className: 'provider',
-      text: `${toolDotHtml(key)}<span>${TOOL_LABELS[key]}</span>`,
+      text: `${toolDotHtml(key)}<span>${label}</span>`,
     };
   }
 
@@ -233,6 +243,8 @@
     toolKey,
     toolLabel,
     toolDotHtml,
+    isSharedModel,
+    modelToolShares,
     modelDisplayName,
     modelTier,
     HAIKU_TARGET,

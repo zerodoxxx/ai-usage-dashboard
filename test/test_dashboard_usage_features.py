@@ -19,6 +19,10 @@ function chartHarness(initialMode, { spark = false, basis } = {}) {
   const mounts = {};
   const tasks = [];
   const drawn = [];
+  const instances = new Map();
+  const focusCalls = [];
+  const body = { appendChild(child) { this.lastChild = child; } };
+  const handlers = {};
   const stored = new Map([['aiud.splitMode', initialMode], ['aiud.haikuShareCache', basis]]);
   function element(fields = {}) {
     const handlers = {};
@@ -58,7 +62,8 @@ function chartHarness(initialMode, { spark = false, basis } = {}) {
   }));
   for (const id of ['donut-title', 'donut-subtitle', 'tool-donut-center', 'tool-donut-legend']) mounts[id] = element();
   mounts['split-mode'] = element({ querySelectorAll: () => buttons, contains: (node) => buttons.includes(node) });
-  mounts['chart-cost-by-tool'] = element({ parentElement: frame, closest: () => frame });
+  mounts['chart-cost-by-tool'] = element({ parentElement: frame, closest: () => frame,
+    getBoundingClientRect: () => frame.getBoundingClientRect() });
   if (spark) {
     mounts['sparkline-burn'] = element({ parentElement: frame, closest: () => frame });
     for (const id of ['haiku-row', 'card-haiku-subtext', 'haiku-breakdown', 'sparkline-haiku']) mounts[id] = element();
@@ -71,7 +76,10 @@ function chartHarness(initialMode, { spark = false, basis } = {}) {
       transitions: { active: { animation: {} } }, animation: {},
     };
     static getChart() {}
-    constructor(canvas, config) { Object.assign(this, { canvas, config, data: config.data }); }
+    constructor(canvas, config) {
+      Object.assign(this, { canvas, config, data: config.data });
+      instances.set(canvas, this);
+    }
     stop() {}
     update(mode) { drawn.push({ labels: [...this.data.labels], values: [...this.data.datasets[0].data], mode }); }
   }
@@ -80,19 +88,44 @@ function chartHarness(initialMode, { spark = false, basis } = {}) {
     localStorage: { getItem: (key) => stored.get(key), setItem: (key, value) => stored.set(key, value) },
     matchMedia() { return { matches: true }; }, addEventListener() {},
     requestIdleCallback(callback) { tasks.push(callback); },
+    clearTimeout() {},
   };
   const document = {
-    readyState: 'complete', documentElement: {}, addEventListener() {},
-    getElementById: (id) => mounts[id] || null, createElement: () => element(),
+    readyState: 'complete', documentElement: {}, body,
+    addEventListener(type, fn) { (handlers[type] ||= []).push(fn); },
+    querySelectorAll(selector) { return selector.includes('#model-ledger') ? ledgers : []; },
+    getElementById: (id) => mounts[id] || null, createElement: () => element({ style: {} }),
   };
+  const ledgers = [];
   const context = vm.createContext({
     window, document, Chart,
     console: { error(...args) { throw new Error(args.join(' ')); } },
     getComputedStyle() { return { getPropertyValue() { return '#fff'; } }; },
   });
-  for (const name of ['utils', 'charts']) vm.runInContext(fs.readFileSync(`${jsDir}/${name}.js`, 'utf8'), context);
+  for (const name of ['utils', 'charts', 'linked', 'tables']) vm.runInContext(fs.readFileSync(`${jsDir}/${name}.js`, 'utf8'), context);
+  const { setFocus } = window.DashboardCharts;
+  window.DashboardCharts.setFocus = (focus, options) => {
+    focusCalls.push(focus);
+    setFocus(focus, options);
+  };
   return {
-    ...window, mounts, frame, buttons, basisButtons, stored, drawn,
+    ...window, mounts, frame, buttons, basisButtons, stored, drawn, focusCalls,
+    ledger(key) {
+      const row = element({ dataset: { modelKey: key }, closest: () => null });
+      ledgers.push(row);
+      return row;
+    },
+    enterTool(tool) {
+      handlers['dashboard:tool-focus'].forEach((fn) => fn({ detail: { tool, interaction: 'enter' } }));
+    },
+    donut() { return instances.get(mounts['chart-cost-by-tool']); },
+    tooltip(index) {
+      const chart = this.donut();
+      chart.config.options.plugins.tooltip.external({
+        chart, tooltip: { dataPoints: [{ dataIndex: index }], getActiveElements: () => [index], caretX: 0, caretY: 0 },
+      });
+      return body.lastChild.innerHTML;
+    },
     click(index) { mounts['split-mode'].fire('click', { target: buttons[index] }); },
     flush() { while (tasks.length) tasks.shift()(); },
   };
@@ -155,6 +188,87 @@ function splitModes() {
   h.flush();
   assert.equal(h.frame.children[0].textContent, 'No usage in this period');
   assert.equal(h.mounts['tool-donut-center'].innerHTML, '');
+}
+
+const sharedSonnet = {
+  key: 'claude|Sonnet', model: 'Sonnet', tool: 'all', provider: 'claude', total_tokens: 120,
+  est_cost_cached_usd: 3, call_count: 2, tools: [
+    { tool: 'antigravity', total_tokens: 100, cost_cached_usd: 2, call_count: 1 },
+    { tool: 'claude-code', total_tokens: 20, cost_cached_usd: 1, call_count: 1 },
+  ],
+};
+
+function sharedModelLabels() {
+  const h = chartHarness('tokens-model');
+  h.DashboardCharts.updateCharts({ models: [sharedSonnet] }, { tool: 'all' });
+  h.flush();
+  assert.deepEqual(h.drawn.at(-1).values, [120]);
+  assert.match(h.mounts['tool-donut-legend'].innerHTML, /chart-dot--claude-2.*Sonnet.*Multiple tools/);
+  const tooltip = h.tooltip(0);
+  assert.match(tooltip, />Tool<.*>Multiple tools</);
+  assert.match(tooltip, />Antigravity 100 · Claude Code 20</);
+  const ledger = { setAttribute() {} };
+  h.DashboardTables.renderModelLedger([sharedSonnet], ledger);
+  assert.match(ledger.innerHTML, /class="ledger__tool">Multiple tools</);
+}
+
+function sharedModelToolFocus() {
+  const h = chartHarness('tokens-model');
+  const ledger = h.ledger(sharedSonnet.key);
+  const payload = { models: [sharedSonnet], tool_costs: sharedSonnet.tools };
+  h.DashboardLinked.update(payload, { tool: 'all' });
+  h.DashboardCharts.updateCharts(payload, { tool: 'all' });
+  h.flush();
+
+  for (const [tool, tokens, label] of [['claude-code', 20, 'Claude Code'], ['antigravity', 100, 'Antigravity']]) {
+    h.enterTool(tool);
+    h.flush();
+    assert.match(h.mounts['tool-donut-center'].innerHTML, new RegExp('>' + tokens + '<.*>' + label + '<'));
+    assert.ok(ledger.classList.contains('is-focused'));
+    assert.equal(h.donut().data.datasets[0].offset({ dataIndex: 0 }), 10);
+  }
+  h.DashboardCharts.updateCharts({ models: [sharedSonnet] }, { tool: 'all' });
+  h.flush();
+  h.click(1);
+  assert.deepEqual(h.drawn.at(-1).values, [100, 20]);
+  h.click(0);
+  assert.deepEqual(h.drawn.at(-1).values, [2, 1]);
+}
+
+function sharedModelLinkedFocus() {
+  const h = chartHarness('tokens-model');
+  const day = { date: '2026-09-01', total_tokens: 120, cost_cached_usd: 3, call_count: 2 };
+  const payload = { models: [sharedSonnet], model_index: { [sharedSonnet.key]: { tool: 'all', model: 'Sonnet' } },
+    timeline: [day], heatmap_daily: [day], timeline_by_model: { [sharedSonnet.key]: [day] },
+    heatmap_by_model: { [sharedSonnet.key]: [day] } };
+  h.DashboardLinked.update(payload, { tool: 'all' });
+  h.DashboardCharts.updateCharts(payload, { tool: 'all' });
+  h.flush();
+  h.enterTool('claude-code');
+  h.flush();
+  const focus = h.focusCalls.at(-1);
+  assert.equal(focus?.tool, 'claude-code');
+  assert.equal(focus.timeline, null);
+  assert.equal(focus.heatmap, null);
+  assert.match(h.mounts['tool-donut-center'].innerHTML, />20<.*>Claude Code</);
+}
+
+function sharedOtherModels() {
+  const h = chartHarness('tokens-model');
+  const models = Array.from({ length: 5 }, (_, index) => ({
+    key: 'codex|' + index, model: 'gpt-' + index, tool: 'codex', total_tokens: 200 - index,
+  }));
+  models.push(sharedSonnet, { key: 'codex|small', model: 'gpt-small', tool: 'codex', total_tokens: 1 });
+  const payload = { models, tool_costs: sharedSonnet.tools };
+  h.DashboardLinked.update(payload, { tool: 'all' });
+  h.DashboardCharts.updateCharts(payload, { tool: 'all' });
+  h.flush();
+  assert.equal(h.drawn.at(-1).values.at(-1), 121);
+  h.enterTool('claude-code');
+  h.flush();
+  assert.match(h.mounts['tool-donut-center'].innerHTML, />20<.*>Claude Code</);
+  assert.equal(h.donut().data.datasets[0].offset({ dataIndex: 5 }), 10);
+  assert.match(h.tooltip(5), />Antigravity 100 · Claude Code 20 · Codex 1</);
 }
 
 function haikuShare() {
@@ -259,8 +373,8 @@ function spendHarness() {
     ctx.models = [];
     for (const row of rows) {
       const [model, now, before, nowTokens = now ? 100 : undefined, beforeTokens = before ? 100 : undefined,
-        nowCalls, beforeCalls] = row;
-      const identity = { key: `codex|${model}`, model, tool: 'codex' };
+        nowCalls, beforeCalls, tool = 'codex'] = row;
+      const identity = { key: `codex|${model}`, model, tool };
       if (nowTokens !== undefined) ctx.models.push({ ...identity, est_cost_cached_usd: now, total_tokens: nowTokens, call_count: nowCalls });
       if (beforeTokens !== undefined) previousModels.push({ ...identity, cost_cached_usd: before, total_tokens: beforeTokens, call_count: beforeCalls });
     }
@@ -357,7 +471,14 @@ function spendDriverCallsWithoutTokens() {
   assert.deepEqual(driverStatuses(render([['A', 0, 2, 0, 100, 1, 1]])), ['Codex']);
 }
 
-({ splitModes, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding, spendDriverSubcentRemainder,
+function sharedSpendDrivers() {
+  const { render } = spendHarness();
+  const html = render([['Vanished', 0, 3, undefined, 120, 0, 2, 'all'],
+    ['New', 2, 0, 80, undefined, 2, 0, 'all']]);
+  assert.deepEqual(driverStatuses(html), ['Multiple tools, not used this period', 'Multiple tools, new this period']);
+}
+
+({ splitModes, sharedModelLabels, sharedModelToolFocus, sharedModelLinkedFocus, sharedOtherModels, sharedSpendDrivers, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding, spendDriverSubcentRemainder,
   spendDriverUsageStatus, spendDriverCallsWithoutTokens })[scenario]();
 """
 
@@ -403,3 +524,23 @@ def test_spend_drivers_base_new_and_vanished_labels_on_usage() -> None:
 
 def test_spend_drivers_count_calls_without_tokens_as_usage() -> None:
     _run_dashboard_harness("spendDriverCallsWithoutTokens")
+
+
+def test_shared_model_legend_and_tooltip_label_the_breakdown() -> None:
+    _run_dashboard_harness("sharedModelLabels")
+
+
+def test_shared_model_tool_focus_and_tool_splits_use_each_tools_share() -> None:
+    _run_dashboard_harness("sharedModelToolFocus")
+
+
+def test_shared_models_in_the_other_bucket_keep_their_tool_shares() -> None:
+    _run_dashboard_harness("sharedOtherModels")
+
+
+def test_spend_drivers_label_vanished_and_current_shared_models() -> None:
+    _run_dashboard_harness("sharedSpendDrivers")
+
+
+def test_linked_tool_focus_resolves_shared_models_without_guessing_daily_totals() -> None:
+    _run_dashboard_harness("sharedModelLinkedFocus")

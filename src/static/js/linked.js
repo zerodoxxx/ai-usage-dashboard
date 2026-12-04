@@ -30,15 +30,27 @@
   function exists(value) {
     if (!value) return false;
     if (value.type === 'model') return Boolean(model(value.key) || (data.model_index || {})[value.key]);
-    return Object.values(data.model_index || {}).concat(data.models || [], data.sessions || [], data.tool_costs || [])
-      .some((row) => row.tool === value.tool);
+    return Object.values(data.model_index || {}).concat(data.sessions || [], data.tool_costs || [])
+      .some((row) => row.tool === value.tool) || (data.models || []).some((row) => (
+        window.DashboardUtils.modelToolShares(row).some((share) => share.tool === value.tool)
+      ));
   }
 
   function series(map, base, value) {
     if (!map || !Array.isArray(base)) return null;
-    // Each map has its own keys: the calendar can include models outside the selected window.
-    const keys = value.type === 'model' ? [value.key]
-      : Object.keys(map).filter((key) => (data.model_index[key] || {}).tool === value.tool);
+    const keys = value.type === 'model' ? [value.key] : [];
+    if (value.type === 'tool') {
+      // Each map has its own keys: the calendar can include models outside the selected window.
+      for (const key of Object.keys(map)) {
+        const entry = model(key) || identity(key);
+        if (entry.tool === value.tool) keys.push(key);
+        if (window.DashboardUtils.isSharedModel(entry)
+            && (!entry.tools?.length || entry.tools.some((share) => share.tool === value.tool))) {
+          // Period totals cannot establish a tool's share on individual days.
+          return null;
+        }
+      }
+    }
     return base.map((day, index) => {
       const cell = { date: day.date, total_tokens: 0, call_count: 0, cost_cached_usd: 0 };
       keys.forEach((key) => {
@@ -57,12 +69,14 @@
     const entry = value.type === 'model' ? identity(value.key) : null;
     const row = entry ? model(value.key) : null;
     const tool = entry ? entry.tool : value.tool;
+    const utils = window.DashboardUtils;
     const canResolve = Boolean(data.timeline_by_model && data.model_index);
     return {
       ...value,
       tool,
-      family: window.DashboardUtils.toolKey?.(row || entry || tool),
-      label: entry ? entry.model || 'Unknown model' : window.DashboardUtils.toolLabel(tool),
+      family: utils.toolKey?.(row || entry || tool),
+      toolShares: entry && utils.isSharedModel(row || entry) ? utils.modelToolShares(row || entry) : null,
+      label: entry ? entry.model || 'Unknown model' : utils.toolLabel(tool),
       cost: entry ? Number(row?.est_cost_cached_usd) || 0 : null,
       tokens: entry ? Number(row?.total_tokens) || 0 : null,
       timeline: canResolve ? series(data.timeline_by_model, data.timeline, value) : null,
@@ -73,10 +87,13 @@
   function paintRows(resolved) {
     document.querySelectorAll(MODEL_ROWS).forEach((row) => {
       const key = row.dataset.modelKey;
-      const entry = identity(key);
+      const entry = model(key) || identity(key);
+      const utils = window.DashboardUtils;
+      const inLegend = row.closest('#tool-donut-legend');
       const matches = resolved && (resolved.type === 'model' ? key === resolved.key
-        : entry.tool === resolved.tool || (resolved.family && row.closest('#tool-donut-legend')
-          && window.DashboardUtils.toolKey(entry.tool === 'all' ? model(key) : entry) === resolved.family));
+        : utils.modelToolShares(entry).some((share) => (
+          share.tool === resolved.tool || (resolved.family && inLegend && utils.toolKey(share) === resolved.family)
+        )));
       row.classList.toggle('is-focused', Boolean(matches));
       row.classList.toggle('is-dimmed', Boolean(resolved && !matches));
     });

@@ -59,11 +59,11 @@
         const cost = knownCost ?? 0;
         const unpriced = m.unpriced === true || m.priced === false || m.cost_available === false;
         const rate = !unpriced && tokens > 0 && knownCost !== null ? (cost / tokens) * 1e6 : null;
-        const tool = (m.tool && m.tool !== 'all' ? m.tool : '') || m.provider || '';
         return {
           key: String(m.key ?? JSON.stringify([m.provider, m.model, m.tool])),
           name: String(m.model || 'unknown'),
-          tool,
+          tool: utils.isSharedModel(m) ? 'other' : utils.toolKey(m),
+          toolLabel: utils.toolLabel(m),
           tokens,
           cost,
           unpriced,
@@ -99,7 +99,7 @@
 
   function itemTitle(row) {
     const cost = row.unpriced ? 'Cost unavailable' : `${row.estimated ? '~' : ''}$${row.cost}`;
-    return `${row.name}, ${window.DashboardUtils.toolLabel(row.tool)}. ${row.tokens.toLocaleString('en-US', { maximumFractionDigits: 20 })} tokens. ${cost}.`;
+    return `${row.name}, ${row.toolLabel}. ${row.tokens.toLocaleString('en-US', { maximumFractionDigits: 20 })} tokens. ${cost}.`;
   }
 
   function makeLine(row) {
