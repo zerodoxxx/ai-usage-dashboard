@@ -15,6 +15,8 @@
   };
   const DRIVER_LIMIT = 6;
   const DRIVER_MIN_CHANGE = 0.005;
+  const DISPLAY_UNITS_PER_DOLLAR = 10000;
+  const DISPLAY_UNITS_PER_CENT = 100;
 
   function projectionBasisLabel(basis) {
     return PROJECTION_LABELS[basis] || 'Filter daily average × 30';
@@ -166,31 +168,40 @@
     return Math.sign(amount) * Math.round(micros / (10 ** (6 - precision))) / (10 ** precision);
   }
 
-  function reconcileDriverAmounts(rows, net) {
+  function displayedCostUnits(formatted) {
+    return Math.round(Number(formatted.replace(/[$,]/g, '')) * DISPLAY_UNITS_PER_DOLLAR);
+  }
+
+  function reconcileDriverAmounts(rows, target) {
     const total = rows.reduce((sum, row) => {
       row.precision = currencyPrecision(row.delta);
-      row.amount = roundCost(row.delta, row.precision);
+      row.amount = Math.round(roundCost(row.delta, row.precision) * DISPLAY_UNITS_PER_DOLLAR);
       return sum + row.amount;
     }, 0);
-    const target = roundCost(net, 2);
-    const pennies = Math.round((target - roundCost(total, 2)) * 100);
-    if (!pennies) return;
-    const direction = Math.sign(pennies);
+    const balance = target - total;
+    if (!balance) return;
+    const direction = Math.sign(balance);
     // Put rounding pennies on the lines with the most rounding room in that direction.
-    const candidates = [...rows].sort((a, b) => direction * ((b.delta - b.amount) - (a.delta - a.amount)));
-    let left = Math.abs(pennies);
+    const roundingRoom = (row) => row.delta * DISPLAY_UNITS_PER_DOLLAR - row.amount;
+    const candidates = [...rows].sort((a, b) => direction * (roundingRoom(b) - roundingRoom(a)));
+    const step = direction * DISPLAY_UNITS_PER_CENT;
+    let left = Math.floor(Math.abs(balance) / DISPLAY_UNITS_PER_CENT);
     for (const row of candidates) {
-      const adjusted = roundCost(row.amount + direction / 100, row.precision);
+      if (!left) break;
+      const adjusted = row.amount + step;
       if (row.amount && Math.sign(adjusted) !== Math.sign(row.amount)) continue;
       row.amount = adjusted;
       left -= 1;
-      if (!left) break;
     }
-    if (left) candidates[0].amount += direction * left / 100;
-    const settled = roundCost(rows.reduce((sum, row) => sum + row.amount, 0), 2);
-    // A half-cent tie can round away from zero on both sides of zero.
-    const fine = candidates.find((row) => row.precision === 4);
-    if (fine && settled !== target) fine.amount += Math.sign(target - settled) / 10000;
+    if (left) candidates[0].amount += step * left;
+
+    const fraction = balance % DISPLAY_UNITS_PER_CENT;
+    if (fraction) {
+      // A sub-dollar period total can leave a fraction of a cent in the target.
+      const fine = candidates.find((row) => row.precision === 4) || candidates[0];
+      fine.amount += fraction;
+      fine.precision = 4;
+    }
   }
 
   function signedCost(amount, precision = currencyPrecision(amount)) {
@@ -236,10 +247,14 @@
       sum.delta += row.delta;
       return sum;
     }, { now: 0, before: 0, delta: 0 });
-    const net = Number(comparison.delta?.cost_cached_usd || 0);
-    reconcileDriverAmounts(rest.length ? [...top, remainder] : top, net);
+    const currentTotal = formatCurrency(comparison.current?.cost_cached_usd);
+    const previousTotal = formatCurrency(comparison.previous?.cost_cached_usd);
+    const target = displayedCostUnits(currentTotal) - displayedCostUnits(previousTotal);
+    reconcileDriverAmounts(rest.length ? [...top, remainder] : top, target);
+    const net = target / DISPLAY_UNITS_PER_DOLLAR;
+    const netPrecision = target % DISPLAY_UNITS_PER_CENT ? 4 : currencyPrecision(net);
     const max = Math.abs(top[0].delta);
-    const amount = (row) => `<span class="drivers__amount">${signedCost(row.amount, row.precision)}</span>`;
+    const amount = (row) => `<span class="drivers__amount">${signedCost(row.amount / DISPLAY_UNITS_PER_DOLLAR, row.precision)}</span>`;
     const prices = (current, previous) => `<td class="cell-num">${current}</td>
       <td class="cell-num cell-muted drivers__before">${previous}</td>`;
     content.innerHTML = `
@@ -277,8 +292,8 @@
           </tbody>
           <tfoot><tr>
             <th scope="row">Net change</th>
-            <td class="cell-num"><span class="drivers__amount">${signedCost(net)}</span></td>
-            ${prices(formatCurrency(comparison.current?.cost_cached_usd), formatCurrency(comparison.previous?.cost_cached_usd))}
+            <td class="cell-num"><span class="drivers__amount">${signedCost(net, netPrecision)}</span></td>
+            ${prices(currentTotal, previousTotal)}
           </tr></tfoot>
         </table>
       </div>`;

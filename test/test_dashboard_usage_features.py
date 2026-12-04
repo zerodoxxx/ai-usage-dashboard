@@ -247,16 +247,11 @@ function haikuCacheBasis() {
   assert.equal(restored.mounts['card-haiku-subtext'].textContent, 'No Claude tokens without cache reads in this view');
 }
 
-function spendDrivers() {
+function spendHarness() {
   const window = {};
   const context = vm.createContext({ window });
   for (const name of ['utils', 'analytics']) vm.runInContext(fs.readFileSync(`${jsDir}/${name}.js`, 'utf8'), context);
   const ctx = { driversSubtitle: {}, driversContent: {}, comparisonContent: {} };
-  const fixture = [
-    ['A', 15.0049, 3], ['B', 8.0049, 0], ['C', 0, 6.001],
-    ['D', 5.0049, 1], ['E', 4.0049, 1], ['F', 3.0049, 1],
-    ['G', 1.25, 1], ['H', 1.004, 1], ['I', 1.002, 1],
-  ];
   const render = (rows) => {
     const current = rows.reduce((sum, row) => sum + row[1], 0);
     const previous = rows.reduce((sum, row) => sum + row[2], 0);
@@ -268,10 +263,20 @@ function spendDrivers() {
       previous: { cost_cached_usd: previous, models: rows.filter(([, , before]) => before).map(([model, , cost]) => ({
         key: `codex|${model}`, model, tool: 'codex', cost_cached_usd: cost,
       })) },
-      delta: { cost_cached_usd: current - previous },
+      delta: { cost_cached_usd: Number((current - previous).toFixed(6)) },
     } }, {}, ctx);
     return ctx.driversContent.innerHTML || '';
   };
+  return { ctx, render, analytics: window.DashboardAnalytics };
+}
+
+function spendDrivers() {
+  const { ctx, render, analytics } = spendHarness();
+  const fixture = [
+    ['A', 15.0049, 3], ['B', 8.0049, 0], ['C', 0, 6.001],
+    ['D', 5.0049, 1], ['E', 4.0049, 1], ['F', 3.0049, 1],
+    ['G', 1.25, 1], ['H', 1.004, 1], ['I', 1.002, 1],
+  ];
   const markup = render(fixture);
   assert.equal(ctx.driversSubtitle.textContent, 'Change in estimated cost by model, compared with the previous 30 days');
   assert.deepEqual([...markup.matchAll(/class="drivers__name">([A-Z])</g)].map((match) => match[1]), ['A', 'B', 'C', 'D', 'E', 'F']);
@@ -282,12 +287,11 @@ function spendDrivers() {
   assert.match(markup, /drivers__bar--decrease/);
   assert.doesNotMatch(markup, /data-model-key/);
   function checkTotal(html) {
-    const displayed = (amount) => Number(amount.replace(/[\$,]/g, '').replace('−', '-'));
-    const cents = (value) => Math.sign(value) * Math.round((Math.abs(value) + Number.EPSILON) * 100) || 0;
-    const deltas = [...html.matchAll(/class="drivers__amount">([^<]+)</g)].map((match) => displayed(match[1]));
+    const deltas = driverChanges(html).map(displayedCostUnits);
     const delta = deltas.pop();
-    assert.equal(cents(deltas.reduce((sum, number) => sum + number, 0)), cents(delta));
+    assert.equal(deltas.reduce((sum, number) => sum + number, 0), delta);
     const [current, before] = [...ctx.comparisonContent.innerHTML.matchAll(/class="cell-num[^\"]*">(\$[^<]+)</g)];
+    assert.equal(delta, displayedCostUnits(current[1]) - displayedCostUnits(before[1]));
     const footer = html.split('<tfoot>')[1];
     assert.ok(footer.includes(current[1]) && footer.includes(before[1]));
   }
@@ -295,12 +299,33 @@ function spendDrivers() {
   checkTotal(render(fixture.slice(0, 6)));
   checkTotal(render([['A', 2.001, 0], ['B', 0.005, 0], ['C', 0, 2.004]]));
   assert.match(render([['A', 1.004, 1]]), /Spend by model didn't change\./);
-  window.DashboardAnalytics.updateAnalytics({ comparison: null }, {}, ctx);
+  analytics.updateAnalytics({ comparison: null }, {}, ctx);
   assert.match(ctx.driversContent.innerHTML, /All time has no previous period/);
   assert.doesNotMatch(ctx.driversContent.innerHTML, /<table/);
 }
 
-({ splitModes, haikuShare, haikuCacheBasis, spendDrivers })[scenario]();
+function driverChanges(html) {
+  return [...html.matchAll(/class="drivers__amount">([^<]+)</g)].map((match) => match[1]);
+}
+
+function displayedCostUnits(text) {
+  return Math.round(Number(text.replace(/[$,]/g, '').replace('−', '-')) * 10000);
+}
+
+function spendDriverRounding() {
+  const { ctx, render } = spendHarness();
+  const html = render([['A', 1.005, 0], ['B', 0, 1.00005]]);
+  const costRow = ctx.comparisonContent.innerHTML.match(/Est\. cost<\/th>\s*<td[^>]*>([^<]+)<\/td>\s*<td[^>]*>([^<]+)/);
+  assert.deepEqual(costRow.slice(1), ['$1.01', '$1.00']);
+  const changes = driverChanges(html);
+  assert.equal(changes.pop(), '+$0.0100');
+  assert.equal(changes.reduce((sum, amount) => sum + displayedCostUnits(amount), 0), 100);
+
+  // The displayed difference can cross $1 and still need four decimal places.
+  assert.deepEqual(driverChanges(render([['A', 2.5, 0.1234]])), ['+$2.3766', '+$2.3766']);
+}
+
+({ splitModes, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding })[scenario]();
 """
 
 
@@ -329,3 +354,7 @@ def test_haiku_cache_toggle_updates_daily_and_total_share_and_persists() -> None
 
 def test_spend_drivers_render_statuses_and_reconcile_visible_amounts() -> None:
     _run_dashboard_harness("spendDrivers")
+
+
+def test_spend_drivers_reconcile_to_displayed_period_costs() -> None:
+    _run_dashboard_harness("spendDriverRounding")
