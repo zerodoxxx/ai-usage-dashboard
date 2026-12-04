@@ -255,14 +255,16 @@ function spendHarness() {
   const render = (rows) => {
     const current = rows.reduce((sum, row) => sum + row[1], 0);
     const previous = rows.reduce((sum, row) => sum + row[2], 0);
-    ctx.models = rows.filter(([, now]) => now).map(([model, cost]) => ({
-      key: `codex|${model}`, model, tool: 'codex', est_cost_cached_usd: cost,
-    }));
+    const previousModels = [];
+    ctx.models = [];
+    for (const [model, now, before, nowTokens = now ? 100 : undefined, beforeTokens = before ? 100 : undefined] of rows) {
+      const identity = { key: `codex|${model}`, model, tool: 'codex' };
+      if (nowTokens !== undefined) ctx.models.push({ ...identity, est_cost_cached_usd: now, total_tokens: nowTokens });
+      if (beforeTokens !== undefined) previousModels.push({ ...identity, cost_cached_usd: before, total_tokens: beforeTokens });
+    }
     window.DashboardAnalytics.updateAnalytics({ comparison: {
       label: 'previous 30 days', current: { cost_cached_usd: current },
-      previous: { cost_cached_usd: previous, models: rows.filter(([, , before]) => before).map(([model, , cost]) => ({
-        key: `codex|${model}`, model, tool: 'codex', cost_cached_usd: cost,
-      })) },
+      previous: { cost_cached_usd: previous, models: previousModels },
       delta: { cost_cached_usd: Number((current - previous).toFixed(6)) },
     } }, {}, ctx);
     return ctx.driversContent.innerHTML || '';
@@ -336,7 +338,16 @@ function spendDriverSubcentRemainder() {
   assert.match(render([['A', 0.004, 0], ['B', 0, 0.004]]), /Spend by model didn't change\./);
 }
 
-({ splitModes, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding, spendDriverSubcentRemainder })[scenario]();
+function spendDriverUsageStatus() {
+  const { render } = spendHarness();
+  const statuses = (html) => [...html.matchAll(/class="drivers__tool">([^<]+)</g)].map((match) => match[1]);
+  assert.deepEqual(statuses(render([['A', 0, 2, 100, 100], ['B', 2, 0, 100, 100]])), ['Codex', 'Codex']);
+  assert.deepEqual(statuses(render([['A', 2, 0, 100, 0], ['B', 0, 2, 0, 100]])),
+    ['Codex, new this period', 'Codex, not used this period']);
+}
+
+({ splitModes, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding, spendDriverSubcentRemainder,
+  spendDriverUsageStatus })[scenario]();
 """
 
 
@@ -373,3 +384,7 @@ def test_spend_drivers_reconcile_to_displayed_period_costs() -> None:
 
 def test_spend_drivers_show_combined_subcent_changes_in_remainder() -> None:
     _run_dashboard_harness("spendDriverSubcentRemainder")
+
+
+def test_spend_drivers_base_new_and_vanished_labels_on_usage() -> None:
+    _run_dashboard_harness("spendDriverUsageStatus")

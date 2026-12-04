@@ -231,6 +231,8 @@
       const previousCost = Number(previous?.cost_cached_usd || 0);
       return {
         model: current || previous, now: currentCost, before: previousCost,
+        usedNow: Number(current?.total_tokens || 0) > 0,
+        usedBefore: Number(previous?.total_tokens || 0) > 0,
         delta: roundCost(currentCost - previousCost, 6),
       };
     }).sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
@@ -270,7 +272,7 @@
           <tbody>
             ${top.map((row) => {
               const model = modelDisplayName(row.model.model);
-              const status = row.before === 0 ? ', new this period' : row.now === 0 ? ', not used this period' : '';
+              const status = row.usedNow === row.usedBefore ? '' : row.usedNow ? ', new this period' : ', not used this period';
               const direction = row.delta > 0 ? 'increase' : 'decrease';
               return `<tr>
                 <th scope="row" class="drivers__model">
