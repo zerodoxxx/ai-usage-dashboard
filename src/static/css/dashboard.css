@@ -1735,9 +1735,9 @@ th[aria-sort="ascending"] .model-sort__chevron {
 }
 
 .drivers__change {
-  display: flex;
+  display: grid;
+  grid-template-columns: 160px minmax(max-content, 1fr);
   align-items: center;
-  justify-content: flex-end;
   gap: 8px;
 }
 
@@ -1745,7 +1745,6 @@ th[aria-sort="ascending"] .model-sort__chevron {
 
 .drivers__track {
   position: relative;
-  flex: 0 0 160px;
   height: 16px;
 }
 
@@ -1790,7 +1789,7 @@ th[aria-sort="ascending"] .model-sort__chevron {
 
 @media (max-width: 767px) {
   .drivers .drivers__before { display: none; }
-  .drivers__track { flex-basis: 64px; }
+  .drivers__change { grid-template-columns: 64px minmax(max-content, 1fr); }
 }
 
 /* ---------------------------------------------------------------- toasts */
