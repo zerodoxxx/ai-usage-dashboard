@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+
+from src.parsers import aggregator
+from src.parsers.contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession
+from src.usage_store import write_usage_sessions
 
 
 NODE_HARNESS = r"""
@@ -15,12 +21,11 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const [jsDir, scenario] = process.argv.slice(1);
 
-function chartHarness(initialMode, { spark = false, basis } = {}) {
+function chartHarness(initialMode, { spark = false, basis, daily = false } = {}) {
   const mounts = {};
   const tasks = [];
   const drawn = [];
   const instances = new Map();
-  const focusCalls = [];
   const body = { appendChild(child) { this.lastChild = child; } };
   const handlers = {};
   const stored = new Map([['aiud.splitMode', initialMode], ['aiud.haikuShareCache', basis]]);
@@ -30,6 +35,8 @@ function chartHarness(initialMode, { spark = false, basis } = {}) {
     const classes = new Set();
     return {
       dataset: {}, children: [], isConnected: true, innerHTML: '', textContent: '',
+      querySelector() { return null; },
+      contains() { return false; },
       hasAttribute(name) { return name in attributes; },
       getAttribute(name) { return attributes[name]; },
       setAttribute(name, value) { attributes[name] = value; },
@@ -64,6 +71,11 @@ function chartHarness(initialMode, { spark = false, basis } = {}) {
   mounts['split-mode'] = element({ querySelectorAll: () => buttons, contains: (node) => buttons.includes(node) });
   mounts['chart-cost-by-tool'] = element({ parentElement: frame, closest: () => frame,
     getBoundingClientRect: () => frame.getBoundingClientRect() });
+  if (daily) {
+    mounts['chart-daily'] = element({ parentElement: frame, closest: () => frame });
+    mounts['daily-usage-heatmap'] = element({ closest: () => null,
+      querySelectorAll: () => [], getBoundingClientRect: () => frame.getBoundingClientRect() });
+  }
   if (spark) {
     mounts['sparkline-burn'] = element({ parentElement: frame, closest: () => frame });
     for (const id of ['haiku-row', 'card-haiku-subtext', 'haiku-breakdown', 'sparkline-haiku']) mounts[id] = element();
@@ -77,7 +89,7 @@ function chartHarness(initialMode, { spark = false, basis } = {}) {
     };
     static getChart() {}
     constructor(canvas, config) {
-      Object.assign(this, { canvas, config, data: config.data });
+      Object.assign(this, { canvas, config, data: config.data, options: config.options });
       instances.set(canvas, this);
     }
     stop() {}
@@ -91,7 +103,7 @@ function chartHarness(initialMode, { spark = false, basis } = {}) {
     clearTimeout() {},
   };
   const document = {
-    readyState: 'complete', documentElement: {}, body,
+    readyState: 'complete', documentElement: {}, activeElement: body, body,
     addEventListener(type, fn) { (handlers[type] ||= []).push(fn); },
     querySelectorAll(selector) { return selector.includes('#model-ledger') ? ledgers : []; },
     getElementById: (id) => mounts[id] || null, createElement: () => element({ style: {} }),
@@ -103,13 +115,8 @@ function chartHarness(initialMode, { spark = false, basis } = {}) {
     getComputedStyle() { return { getPropertyValue() { return '#fff'; } }; },
   });
   for (const name of ['utils', 'charts', 'linked', 'tables']) vm.runInContext(fs.readFileSync(`${jsDir}/${name}.js`, 'utf8'), context);
-  const { setFocus } = window.DashboardCharts;
-  window.DashboardCharts.setFocus = (focus, options) => {
-    focusCalls.push(focus);
-    setFocus(focus, options);
-  };
   return {
-    ...window, mounts, frame, buttons, basisButtons, stored, drawn, focusCalls,
+    ...window, mounts, frame, buttons, basisButtons, stored, drawn,
     ledger(key) {
       const row = element({ dataset: { modelKey: key }, closest: () => null });
       ledgers.push(row);
@@ -118,7 +125,11 @@ function chartHarness(initialMode, { spark = false, basis } = {}) {
     enterTool(tool) {
       handlers['dashboard:tool-focus'].forEach((fn) => fn({ detail: { tool, interaction: 'enter' } }));
     },
+    enterModel(model) {
+      handlers['dashboard:tool-focus'].forEach((fn) => fn({ detail: { model, interaction: 'enter' } }));
+    },
     donut() { return instances.get(mounts['chart-cost-by-tool']); },
+    dailyChart() { return instances.get(mounts['chart-daily']); },
     tooltip(index) {
       const chart = this.donut();
       chart.config.options.plugins.tooltip.external({
@@ -235,22 +246,36 @@ function sharedModelToolFocus() {
   assert.deepEqual(h.drawn.at(-1).values, [2, 1]);
 }
 
-function sharedModelLinkedFocus() {
-  const h = chartHarness('tokens-model');
-  const day = { date: '2026-09-01', total_tokens: 120, cost_cached_usd: 3, call_count: 2 };
-  const payload = { models: [sharedSonnet], model_index: { [sharedSonnet.key]: { tool: 'all', model: 'Sonnet' } },
-    timeline: [day], heatmap_daily: [day], timeline_by_model: { [sharedSonnet.key]: [day] },
-    heatmap_by_model: { [sharedSonnet.key]: [day] } };
+function toolDailyFocus() {
+  const { payload, dailyDate, expectedDaily, heatmapDate, expectedHeatmap, checkModel } = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const h = chartHarness('tokens-model', { daily: true });
   h.DashboardLinked.update(payload, { tool: 'all' });
   h.DashboardCharts.updateCharts(payload, { tool: 'all' });
   h.flush();
   h.enterTool('claude-code');
   h.flush();
-  const focus = h.focusCalls.at(-1);
-  assert.equal(focus?.tool, 'claude-code');
-  assert.equal(focus.timeline, null);
-  assert.equal(focus.heatmap, null);
-  assert.match(h.mounts['tool-donut-center'].innerHTML, />20<.*>Claude Code</);
+
+  function dailyMetrics() {
+    const { labels, datasets } = h.dailyChart().data;
+    return ['Focused tokens', 'Focused API calls', 'Focused spent'].map((label) => (
+      datasets.find((dataset) => dataset.label === label)?.data[labels.indexOf(dailyDate)] ?? null
+    ));
+  }
+  function heatmapMetrics() {
+    const heatmap = h.mounts['daily-usage-heatmap'].innerHTML;
+    const cell = [...heatmap.matchAll(/aria-label="([^"]+)" data-date="([^"]+)"/g)]
+      .find((match) => match[2] === heatmapDate);
+    const [, cost, calls, tokens] = cell?.[1].match(/\$(\d+\.\d+) spent, (\d+) calls, (\d+) tokens/) || [];
+    return [Number(tokens), Number(calls), Number(cost)];
+  }
+  assert.deepEqual({ daily: dailyMetrics(), heatmap: heatmapMetrics() }, { daily: expectedDaily, heatmap: expectedHeatmap });
+  if (checkModel) {
+    const sonnet = payload.models.find((model) => model.tool === 'all');
+    h.enterModel(sonnet.key);
+    h.flush();
+    assert.deepEqual(dailyMetrics(), [120, 2, 1.2]);
+    assert.deepEqual(heatmapMetrics(), [120, 2, 1.2]);
+  }
 }
 
 function sharedOtherModels() {
@@ -478,18 +503,20 @@ function sharedSpendDrivers() {
   assert.deepEqual(driverStatuses(html), ['Multiple tools, not used this period', 'Multiple tools, new this period']);
 }
 
-({ splitModes, sharedModelLabels, sharedModelToolFocus, sharedModelLinkedFocus, sharedOtherModels, sharedSpendDrivers, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding, spendDriverSubcentRemainder,
+({ splitModes, sharedModelLabels, sharedModelToolFocus, toolDailyFocus, sharedOtherModels, sharedSpendDrivers, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding, spendDriverSubcentRemainder,
   spendDriverUsageStatus, spendDriverCallsWithoutTokens })[scenario]();
 """
 
 
-def _run_dashboard_harness(scenario: str) -> None:
+def _run_dashboard_harness(scenario: str, fixture: dict | None = None) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required for the dashboard renderer harness")
     js_dir = Path(__file__).resolve().parents[1] / "src" / "static" / "js"
     result = subprocess.run(
-        [node, "-e", NODE_HARNESS, str(js_dir), scenario], capture_output=True, text=True, timeout=10,
+        [node, "-e", NODE_HARNESS, str(js_dir), scenario],
+        input=json.dumps(fixture) if fixture is not None else None,
+        capture_output=True, text=True, timeout=10,
     )
     assert result.returncode == 0, result.stderr
 
@@ -542,5 +569,60 @@ def test_spend_drivers_label_vanished_and_current_shared_models() -> None:
     _run_dashboard_harness("sharedSpendDrivers")
 
 
-def test_linked_tool_focus_resolves_shared_models_without_guessing_daily_totals() -> None:
-    _run_dashboard_harness("sharedModelLinkedFocus")
+def _write_daily_usage(tool: str, model: str, day: str, tokens: int) -> None:
+    timestamp = datetime.fromisoformat(f"{day}T12:00:00+00:00")
+    usage = TokenUsage(input_tokens=tokens, total_tokens=tokens)
+    session_id = f"{day}-{tool}-{model}"
+    write_usage_sessions(tool, [UsageSession(
+        id=session_id,
+        tool=tool,
+        model=model,
+        created_at=timestamp,
+        activity_at=timestamp,
+        usage=usage,
+        call_count=1,
+        events=[UsageEvent(
+            timestamp=timestamp, model=model, usage=usage, event_id=session_id,
+            cost=CostEstimate(reported_usd=tokens / 100, source="reported"),
+        )],
+    )])
+
+
+@pytest.fixture
+def fixed_usage_clock(monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            current = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
+            return current.astimezone(tz) if tz is not None else current.replace(tzinfo=None)
+
+    monkeypatch.setattr(aggregator, "datetime", Clock)
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
+
+
+def test_linked_tool_focus_shows_shared_and_single_tool_usage(fixed_usage_clock) -> None:
+    day = "2026-09-30"
+    _write_daily_usage("claude-code", "claude-sonnet-5-5", day, 20)
+    _write_daily_usage("antigravity", "claude-sonnet-5-5", day, 100)
+    _write_daily_usage("claude-code", "claude-haiku-4-5", day, 30)
+    _write_daily_usage("codex", "gpt-6-luna", day, 200)
+
+    payload = aggregator.get_tool_usage(include_sessions=False)
+    _run_dashboard_harness("toolDailyFocus", {
+        "payload": payload, "dailyDate": day, "expectedDaily": [50, 2, 0.5],
+        "heatmapDate": day, "expectedHeatmap": [50, 2, 0.5], "checkModel": True,
+    })
+
+
+def test_linked_tool_heatmap_uses_history_outside_selected_range(fixed_usage_clock) -> None:
+    historical, recent = "2026-09-20", "2026-09-30"
+    _write_daily_usage("claude-code", "claude-sonnet-5-5", historical, 20)
+    _write_daily_usage("antigravity", "claude-sonnet-5-5", historical, 100)
+    _write_daily_usage("claude-code", "claude-sonnet-5-5", recent, 10)
+
+    payload = aggregator.get_tool_usage(time_range="7d", include_sessions=False)
+    assert [model["tool"] for model in payload["models"]] == ["claude-code"]
+    _run_dashboard_harness("toolDailyFocus", {
+        "payload": payload, "dailyDate": recent, "expectedDaily": [10, 1, 0.1],
+        "heatmapDate": historical, "expectedHeatmap": [20, 1, 0.2],
+    })

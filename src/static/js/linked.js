@@ -4,7 +4,6 @@
   const MODEL_ROWS = '#model-ledger [data-model-key], #tool-donut-legend [data-model-key]';
   const TOOL_ROWS = '#tool-donut-legend [data-tool]';
   const ROWS = `${MODEL_ROWS}, ${TOOL_ROWS}`;
-  const METRICS = ['total_tokens', 'call_count', 'cost_cached_usd'];
   let data = {};
   let focus = null;
   let pinned = false;
@@ -30,37 +29,21 @@
   function exists(value) {
     if (!value) return false;
     if (value.type === 'model') return Boolean(model(value.key) || (data.model_index || {})[value.key]);
+    if (Object.hasOwn(data.timeline_by_tool || {}, value.tool) || Object.hasOwn(data.heatmap_by_tool || {}, value.tool)) {
+      return true;
+    }
     return Object.values(data.model_index || {}).concat(data.sessions || [], data.tool_costs || [])
       .some((row) => row.tool === value.tool) || (data.models || []).some((row) => (
         window.DashboardUtils.modelToolShares(row).some((share) => share.tool === value.tool)
       ));
   }
 
-  function series(map, base, value) {
+  function series(map, base, key) {
     if (!map || !Array.isArray(base)) return null;
-    const keys = value.type === 'model' ? [value.key] : [];
-    if (value.type === 'tool') {
-      // Each map has its own keys: the calendar can include models outside the selected window.
-      for (const key of Object.keys(map)) {
-        const entry = model(key) || identity(key);
-        if (entry.tool === value.tool) keys.push(key);
-        if (window.DashboardUtils.isSharedModel(entry)
-            && (!entry.tools?.length || entry.tools.some((share) => share.tool === value.tool))) {
-          // Period totals cannot establish a tool's share on individual days.
-          return null;
-        }
-      }
-    }
+    const cells = Object.hasOwn(map, key) ? map[key] : [];
     return base.map((day, index) => {
-      const cell = { date: day.date, total_tokens: 0, call_count: 0, cost_cached_usd: 0 };
-      keys.forEach((key) => {
-        const source = map[key] && map[key][index];
-        METRICS.forEach((metric) => {
-          const number = Number(source && source[metric]);
-          if (Number.isFinite(number)) cell[metric] += number;
-        });
-      });
-      return cell;
+      const { total_tokens = 0, call_count = 0, cost_cached_usd = 0 } = cells[index] || {};
+      return { date: day.date, total_tokens, call_count, cost_cached_usd };
     });
   }
 
@@ -70,7 +53,8 @@
     const row = entry ? model(value.key) : null;
     const tool = entry ? entry.tool : value.tool;
     const utils = window.DashboardUtils;
-    const canResolve = Boolean(data.timeline_by_model && data.model_index);
+    const byModel = value.type === 'model';
+    const key = byModel ? value.key : tool;
     return {
       ...value,
       tool,
@@ -79,8 +63,8 @@
       label: entry ? entry.model || 'Unknown model' : utils.toolLabel(tool),
       cost: entry ? Number(row?.est_cost_cached_usd) || 0 : null,
       tokens: entry ? Number(row?.total_tokens) || 0 : null,
-      timeline: canResolve ? series(data.timeline_by_model, data.timeline, value) : null,
-      heatmap: canResolve ? series(data.heatmap_by_model, data.heatmap_daily, value) : null,
+      timeline: series(byModel ? data.timeline_by_model : data.timeline_by_tool, data.timeline, key),
+      heatmap: series(byModel ? data.heatmap_by_model : data.heatmap_by_tool, data.heatmap_daily, key),
     };
   }
 

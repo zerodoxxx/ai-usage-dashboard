@@ -205,6 +205,23 @@ def test_model_rows_break_down_shared_usage_by_tool(monkeypatch, period):
     assert sum(share["cost_cached_usd"] for share in row["tools"]) == pytest.approx(row_cost, abs=1e-12)
 
 
+@pytest.mark.parametrize(("time_range", "dates"), [("all", {}), ("7d", {}), ("custom", CUSTOM_DATES)])
+def test_daily_tool_series_align_and_sum_to_period_totals(seeded_store, time_range, dates):
+    payload = aggregator.get_tool_usage(time_range=time_range, include_sessions=False, **dates)
+    for daily_name, series_name in [("timeline", "timeline_by_tool"), ("heatmap_daily", "heatmap_by_tool")]:
+        daily, series = payload[daily_name], payload[series_name]
+        assert series
+        for cells in series.values():
+            assert len(cells) == len(daily)
+            assert all(set(cell) == {"total_tokens", "call_count", "cost_cached_usd"} for cell in cells)
+        for index, day in enumerate(daily):
+            assert sum(cells[index]["total_tokens"] for cells in series.values()) == day["total_tokens"]
+            assert sum(cells[index]["call_count"] for cells in series.values()) == day["call_count"]
+            assert sum(cells[index]["cost_cached_usd"] for cells in series.values()) == pytest.approx(
+                day["cost_cached_usd"], abs=1e-6, rel=0,
+            )
+
+
 def test_comparison_keeps_previous_models_with_calls_only(monkeypatch):
     monkeypatch.setenv("AI_USAGE_TIMEZONE", "Asia/Kolkata")
     start = datetime(2026, 9, 12, 12, tzinfo=timezone.utc)
