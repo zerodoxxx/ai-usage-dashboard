@@ -1296,24 +1296,15 @@ def _build_usage_data(
     return _render_usage_history(history, window_start, window_end, local_tz)
 
 
-def _aggregate_usage_history(
-    sessions: list[dict[str, Any]],
-    tool: str,
-    reference_now: datetime,
-    time_bounds: _UsageTimeBounds | None = None,
-) -> _UsageHistory:
-    """Accumulate session, model, and sparse calendar data from usage events."""
-    local_tz = reference_now.tzinfo
-    sessions_combined = [s for s in sessions if isinstance(s, dict)]
-    sessions_combined.sort(key=_session_response_sort_key, reverse=True)
-
+def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[str, Any]]:
+    """Build canonical model rows using the model contributions from each session."""
     models_map: dict[tuple[str, str], dict[str, Any]] = {}
     model_statuses: dict[tuple[str, str], set[str]] = defaultdict(set)
     model_token_sources: dict[tuple[str, str], set[str]] = defaultdict(set)
     model_cost_sources: dict[tuple[str, str], set[str]] = defaultdict(set)
     model_tps_samples: dict[tuple[str, str], list[float]] = defaultdict(list)
     model_ttft_samples: dict[tuple[str, str], list[float]] = defaultdict(list)
-    for session_index, session in enumerate(sessions_combined):
+    for session_index, session in enumerate(sessions):
         session_key = f"{session.get('tool', '')}:{session.get('id', session_index)}"
         session_token_source = str(
             session.get("token_source")
@@ -1474,6 +1465,20 @@ def _aggregate_usage_history(
         model["estimated"] = model["token_source"] == "estimated"
         models_list.append(model)
     models_list.sort(key=lambda model: int(model.get("total_tokens") or 0), reverse=True)
+    return models_list
+
+
+def _aggregate_usage_history(
+    sessions: list[dict[str, Any]],
+    tool: str,
+    reference_now: datetime,
+    time_bounds: _UsageTimeBounds | None = None,
+) -> _UsageHistory:
+    """Accumulate session, model, and sparse calendar data from usage events."""
+    local_tz = reference_now.tzinfo
+    sessions_combined = [s for s in sessions if isinstance(s, dict)]
+    sessions_combined.sort(key=_session_response_sort_key, reverse=True)
+    models_list = _aggregate_models(sessions_combined, tool)
 
     timeline_map: dict[str, dict[str, Any]] = defaultdict(_blank_day_row)
     model_days: dict[str, dict[str, dict[str, Any]]] = {}
@@ -1819,7 +1824,7 @@ def _previous_time_bounds(
 
 
 def _sum_comparison_metrics(sessions: list[dict[str, Any]]) -> dict[str, int | float]:
-    """The comparison needs only session totals, independent of chart aggregates."""
+    """Sum the period totals directly from sessions."""
     return {
         "total_tokens": sum(int(session.get("total_tokens") or 0) for session in sessions),
         "cost_cached_usd": round(sum(float(session.get("cost_cached_usd") or 0.0) for session in sessions), 6),
@@ -1831,11 +1836,26 @@ def _previous_summary(
     sessions: list[dict[str, Any]],
     start: datetime,
     end: datetime,
+    tool: str,
     membership: _WindowMembership | None = None,
 ) -> dict[str, Any]:
     selected = _filter_sessions_between(sessions, start, end, include_end=False, membership=membership)
     selected.sort(key=_session_response_sort_key, reverse=True)
-    return _sum_comparison_metrics(selected)
+    models = _aggregate_models(selected, tool)
+    return {
+        **_sum_comparison_metrics(selected),
+        "models": [
+            {
+                "key": model["key"],
+                "model": model["model"],
+                "tool": model["tool"],
+                "cost_cached_usd": model["est_cost_cached_usd"],
+                "total_tokens": model["total_tokens"],
+            }
+            for model in sorted(models, key=lambda model: -model["est_cost_cached_usd"])
+            if model["est_cost_cached_usd"] or model["total_tokens"]
+        ],
+    }
 
 
 def _get_rolling_comparison(
@@ -1851,7 +1871,7 @@ def _get_rolling_comparison(
         cached = snapshot.comparison_ranges.get(key)
         if cached is None or not cached[0].matches(previous_start, previous_end):
             membership = _WindowMembership(previous_start, previous_end, include_end=False)
-            summary = _previous_summary(snapshot.sessions, previous_start, previous_end, membership)
+            summary = _previous_summary(snapshot.sessions, previous_start, previous_end, tool, membership)
             cached = snapshot.comparison_ranges[key] = (membership, summary)
         snapshot.comparison_ranges.move_to_end(key)
         if len(snapshot.comparison_ranges) > _ROLLING_RANGE_CACHE_LIMIT:
@@ -1881,6 +1901,7 @@ def _build_comparison(
         "total_tokens": _as_int(previous_summary.get("total_tokens")),
         "cost_cached_usd": round(float(previous_summary.get("cost_cached_usd") or 0.0), 6),
         "call_count": _as_int(previous_summary.get("call_count")),
+        "models": previous_summary["models"],
     }
     return {
         "label": label,
@@ -2039,10 +2060,11 @@ def _build_analytics(
     comparison = None
     previous_start, previous_end = _previous_time_bounds(normalized, now, start, end)
     if previous_start is not None and previous_end is not None:
+        tool = str(data.get("tool") or "all")
         previous_summary = (
-            _previous_summary(source_sessions, previous_start, previous_end)
+            _previous_summary(source_sessions, previous_start, previous_end, tool)
             if snapshot is None else _get_rolling_comparison(
-                snapshot, str(data.get("tool") or "all"), normalized, start, previous_start, previous_end,
+                snapshot, tool, normalized, start, previous_start, previous_end,
             )
         )
         labels = {
@@ -2324,7 +2346,7 @@ def _get_heatmap_usage(
 
 
 def _project_tool_costs(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    totals: dict[tuple[str, str], float] = {}
+    totals: dict[tuple[str, str], tuple[float, int]] = {}
     for session in sessions:
         key = (str(session.get("tool") or ""), str(session.get("provider") or ""))
         raw_cost = session.get("cost_cached_usd")
@@ -2332,10 +2354,14 @@ def _project_tool_costs(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
             raw_cost = session.get("est_cost_cached_usd")
         cost = float(raw_cost or 0.0)
         # The donut uses the last tool it encounters for each displayed group.
-        totals[key] = totals.pop(key, 0.0) + (cost if math.isfinite(cost) else 0.0)
+        prior_cost, prior_tokens = totals.pop(key, (0.0, 0))
+        totals[key] = (
+            prior_cost + (cost if math.isfinite(cost) else 0.0),
+            prior_tokens + _as_int(session.get("total_tokens")),
+        )
     return [
-        {"tool": tool, "provider": provider, "cost_cached_usd": cost}
-        for (tool, provider), cost in totals.items()
+        {"tool": tool, "provider": provider, "cost_cached_usd": cost, "total_tokens": tokens}
+        for (tool, provider), (cost, tokens) in totals.items()
     ]
 
 
