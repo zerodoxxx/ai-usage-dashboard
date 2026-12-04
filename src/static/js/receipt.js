@@ -64,6 +64,13 @@
           name: String(m.model || 'unknown'),
           tool: utils.isSharedModel(m) ? 'other' : utils.toolKey(m),
           toolLabel: utils.toolLabel(m),
+          toolSplit: utils.isSharedModel(m)
+            ? utils.modelToolShares(m)
+              .map((share) => [utils.toolLabel(share.tool), Math.max(0, finiteNumber(share.total_tokens) ?? 0)])
+              .sort((a, b) => b[1] - a[1])
+              .map(([label, count]) => `${label} ${count.toLocaleString('en-US')}`)
+              .join(' · ')
+            : '',
           tokens,
           cost,
           unpriced,
@@ -99,7 +106,8 @@
 
   function itemTitle(row) {
     const cost = row.unpriced ? 'Cost unavailable' : `${row.estimated ? '~' : ''}$${row.cost}`;
-    return `${row.name}, ${row.toolLabel}. ${row.tokens.toLocaleString('en-US', { maximumFractionDigits: 20 })} tokens. ${cost}.`;
+    const tool = row.toolSplit ? `${row.toolLabel} (${row.toolSplit})` : row.toolLabel;
+    return `${row.name}, ${tool}. ${row.tokens.toLocaleString('en-US', { maximumFractionDigits: 20 })} tokens. ${cost}.`;
   }
 
   function makeLine(row) {
