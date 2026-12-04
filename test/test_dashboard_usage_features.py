@@ -246,6 +246,73 @@ function sharedModelToolFocus() {
   assert.deepEqual(h.drawn.at(-1).values, [2, 1]);
 }
 
+function legacyModelShares() {
+  function probe(tools) {
+    const h = chartHarness('tokens-tool');
+    const codex = { key: 'codex|gpt', model: 'gpt', tool: 'codex', total_tokens: 50, est_cost_cached_usd: 1 };
+    const sonnet = { ...sharedSonnet, tools };
+    const payload = { models: [sonnet, codex] };
+    h.DashboardLinked.update(payload, { tool: 'all' });
+    h.DashboardCharts.updateCharts(payload, { tool: 'all' });
+    h.flush();
+    const tokens = h.drawn.at(-1).values;
+    h.click(0);
+    const cost = h.drawn.at(-1).values;
+    h.click(2);
+    h.enterTool('other');
+    h.flush();
+    return { tokens, cost, focused: />120<.*>Other</.test(h.mounts['tool-donut-center'].innerHTML) };
+  }
+  const expected = { tokens: [120, 50], cost: [3, 1], focused: true };
+  assert.deepEqual([probe(undefined), probe([])], [expected, expected]);
+}
+
+const emptyToolShare = { tool: 'codex', total_tokens: 0, cost_cached_usd: 0, call_count: 0 };
+const unknownToolShares = [
+  { tool: 'vendor-a', total_tokens: 100, cost_cached_usd: 1.5, call_count: 1 },
+  { tool: 'vendor_b', total_tokens: 20, cost_cached_usd: 0.5, call_count: 1 },
+];
+
+function modelSplitOmitsZeroShares() {
+  const h = chartHarness('tokens-model');
+  h.DashboardCharts.updateCharts({ models: [{ ...sharedSonnet, tools: [...sharedSonnet.tools, emptyToolShare] }] }, { tool: 'all' });
+  h.flush();
+  assert.match(h.tooltip(0), />Antigravity 100 · Claude Code 20</);
+}
+
+function modelSplitNamesUnknownTools() {
+  const h = chartHarness('tokens-model');
+  h.DashboardCharts.updateCharts({ models: [{ ...sharedSonnet, tools: unknownToolShares }] }, { tool: 'all' });
+  h.flush();
+  assert.match(h.tooltip(0), />Vendor A 100 · Vendor B 20</);
+}
+
+function receiptToolSplit() {
+  function render(tools) {
+    function element() {
+      return {
+        dataset: {}, children: [], firstElementChild: { classList: { add() {} } },
+        classList: { toggle() {} }, setAttribute() {},
+        append(...children) { this.children.push(...children); },
+        replaceChildren(...children) { this.children = children; },
+      };
+    }
+    const children = new Map(['paper', 'lines', 'summary', 'empty'].map((part) => ['.receipt__' + part, element()]));
+    const receipt = { ...element(), tagName: 'SECTION', querySelector: (key) => children.get(key) };
+    const window = { matchMedia: () => ({ matches: true }) };
+    const document = { getElementById: () => receipt, createElement: element };
+    const context = vm.createContext({ window, document });
+    for (const name of ['utils', 'receipt']) vm.runInContext(fs.readFileSync(`${jsDir}/${name}.js`, 'utf8'), context);
+    const model = { ...sharedSonnet, model: 'claude-sonnet-5-5', est_cost_cached_usd: 2, tools };
+    window.DashboardReceipt.update({ models: [model], summary: { cost_cached_usd: 2 } });
+    return children.get('.receipt__lines').children[0].title;
+  }
+  const expected = 'claude-sonnet-5-5, Multiple tools (Antigravity 100 · Claude Code 20). 120 tokens. $2.';
+  assert.equal(render(sharedSonnet.tools), expected);
+  assert.equal(render([...sharedSonnet.tools, emptyToolShare]), expected);
+  assert.equal(render(unknownToolShares), 'claude-sonnet-5-5, Multiple tools (Vendor A 100 · Vendor B 20). 120 tokens. $2.');
+}
+
 function toolDailyFocus() {
   const { payload, dailyDate, expectedDaily, heatmapDate, expectedHeatmap, checkModel } = JSON.parse(fs.readFileSync(0, 'utf8'));
   const h = chartHarness('tokens-model', { daily: true });
@@ -391,9 +458,10 @@ function spendHarness() {
   const context = vm.createContext({ window });
   for (const name of ['utils', 'analytics']) vm.runInContext(fs.readFileSync(`${jsDir}/${name}.js`, 'utf8'), context);
   const ctx = { driversSubtitle: {}, driversContent: {}, comparisonContent: {} };
-  const render = (rows) => {
-    const current = rows.reduce((sum, row) => sum + row[1], 0);
-    const previous = rows.reduce((sum, row) => sum + row[2], 0);
+  const render = (rows, periodTotals) => {
+    const [current, previous] = periodTotals || [1, 2].map((index) => (
+      Number(rows.reduce((sum, row) => sum + row[index], 0).toFixed(6))
+    ));
     const previousModels = [];
     ctx.models = [];
     for (const row of rows) {
@@ -479,6 +547,84 @@ function spendDriverSubcentRemainder() {
   assert.match(render([['A', 0.004, 0], ['B', 0, 0.004]]), /Spend by model didn't change\./);
 }
 
+function driverBodyRows(html) {
+  const body = html.match(/<tbody>([\s\S]*?)<\/tbody>/)?.[1] || '';
+  return [...body.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)].map((match) => {
+    const markup = match[1];
+    const name = markup.match(/class="drivers__name">([^<]+)/)?.[1] || markup.match(/<th scope="row">([^<]+)/)?.[1];
+    return { name, markup, amount: driverChanges(markup)[0] };
+  });
+}
+
+function driverSignRegression() {
+  const { render } = spendHarness();
+  const html = render([['A', 0.006716, 0.004219], ['B', 0.331066, 0.005958],
+    ['C', 0.008122, 0.002569], ['D', 7.799037, 0.103146]]);
+  const row = driverBodyRows(html).find((row) => row.name === 'C');
+  assert.match(row.markup, /drivers__bar--increase/);
+  assert.ok(displayedCostUnits(row.amount) > 0, `C increased but rendered ${row.amount}`);
+}
+
+function driverRemainderSignRegression() {
+  const { render } = spendHarness();
+  const html = render([['A', 3, 2], ['B', 0.0050, 0.0069]]);
+  const row = driverBodyRows(html).find((row) => row.name === '1 other model');
+  assert.match(row.markup, />\$0\.0050<[\s\S]*>\$0\.0069</);
+  assert.ok(displayedCostUnits(row.amount) < 0, `Remainder decreased but rendered ${row.amount}`);
+}
+
+function driverRoundingRow() {
+  const { render } = spendHarness();
+  const html = render([['A', 10.002, 9.996]]);
+  const rows = driverBodyRows(html);
+  assert.deepEqual(rows.map((row) => row.name), ['A', 'Rounding']);
+  assert.ok(displayedCostUnits(rows[0].amount) > 0);
+  assert.equal(displayedCostUnits(rows[0].amount) + displayedCostUnits(rows[1].amount), 0);
+  assert.doesNotMatch(rows[1].markup, /drivers__bar/);
+}
+
+function driverUnattributedRow() {
+  const { render } = spendHarness();
+  const html = render([], [2.50, 0.1234]);
+  const rows = driverBodyRows(html);
+  assert.deepEqual(rows.map((row) => [row.name, row.amount]), [['Unattributed', '+$2.3766']]);
+  assert.deepEqual(driverChanges(html), ['+$2.3766', '+$2.3766']);
+  assert.doesNotMatch(rows[0].markup, /drivers__bar/);
+}
+
+function driverRoundingInvariants() {
+  const { ctx, render } = spendHarness();
+  let seed = 0xa27f043d;
+  const random = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 2 ** 32;
+  };
+  const cost = () => Math.floor(random() * [9000, 80000, 1200000, 8000000][Math.floor(random() * 4)]) / 1e6;
+  for (let trial = 0; trial < 2000; trial += 1) {
+    const fixture = Array.from({ length: 1 + Math.floor(random() * 9) }, (_, index) => [`Model ${index}`, cost(), cost()]);
+    const html = render(fixture);
+    const rows = driverBodyRows(html);
+    const expected = [...ctx.comparisonContent.innerHTML.matchAll(/class="cell-num[^"]*">(\$[^<]+)</g)]
+      .slice(0, 2).map((match) => displayedCostUnits(match[1]));
+    const difference = expected[0] - expected[1];
+    const footer = driverChanges(html.split('<tfoot>')[1] || '').map(displayedCostUnits);
+    const context = `trial ${trial}: ${JSON.stringify(fixture)}`;
+    assert.equal(footer[0] ?? 0, difference, context);
+    assert.equal(rows.reduce((sum, row) => sum + displayedCostUnits(row.amount), 0), difference, context);
+    const visible = new Set(rows.map((row) => row.name));
+    const deltaMicros = ([, current, previous]) => Math.round((current - previous) * 1e6);
+    for (const row of rows) {
+      const raw = fixture.find(([name]) => name === row.name);
+      const delta = raw ? deltaMicros(raw) : / other models?$/.test(row.name)
+        ? fixture.filter(([name]) => !visible.has(name)).reduce((sum, model) => sum + deltaMicros(model), 0)
+        : null;
+      if (delta === null) continue;
+      const sign = Math.sign(displayedCostUnits(row.amount));
+      assert.equal(sign, Math.sign(delta), `${context}: ${row.name} rendered ${row.amount}`);
+    }
+  }
+}
+
 function driverStatuses(html) {
   return [...html.matchAll(/class="drivers__tool">([^<]+)</g)].map((match) => match[1]);
 }
@@ -504,7 +650,9 @@ function sharedSpendDrivers() {
 }
 
 ({ splitModes, sharedModelLabels, sharedModelToolFocus, toolDailyFocus, sharedOtherModels, sharedSpendDrivers, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding, spendDriverSubcentRemainder,
-  spendDriverUsageStatus, spendDriverCallsWithoutTokens })[scenario]();
+  spendDriverUsageStatus, spendDriverCallsWithoutTokens, legacyModelShares, modelSplitOmitsZeroShares, modelSplitNamesUnknownTools,
+  receiptToolSplit, driverSignRegression, driverRemainderSignRegression, driverRoundingRow, driverUnattributedRow,
+  driverRoundingInvariants })[scenario]();
 """
 
 
@@ -626,3 +774,18 @@ def test_linked_tool_heatmap_uses_history_outside_selected_range(fixed_usage_clo
         "payload": payload, "dailyDate": recent, "expectedDaily": [10, 1, 0.1],
         "heatmapDate": historical, "expectedHeatmap": [20, 1, 0.2],
     })
+
+
+@pytest.mark.parametrize("scenario", [
+    "driverSignRegression",
+    "driverRemainderSignRegression",
+    "driverRoundingRow",
+    "driverUnattributedRow",
+    "driverRoundingInvariants",
+    "legacyModelShares",
+    "modelSplitOmitsZeroShares",
+    "modelSplitNamesUnknownTools",
+    "receiptToolSplit",
+])
+def test_shared_usage_followup_regressions(scenario: str) -> None:
+    _run_dashboard_harness(scenario)

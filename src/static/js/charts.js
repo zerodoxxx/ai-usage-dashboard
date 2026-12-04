@@ -1595,9 +1595,8 @@
                 if (!row) return null;
                 const { metric, total } = inst.split;
                 const share = (row[metric] / total) * 100;
-                const breakdown = row.multipleTools && [...row.toolTokens]
-                  .sort((a, b) => b[1] - a[1])
-                  .map(([tool, tokens]) => `${utils().toolLabel(tool)} ${splitValue(tokens, metric)}`).join(' · ');
+                const breakdown = row.multipleTools
+                  && utils().formatToolTokenSplit(row.toolTokens, (tokens) => splitValue(tokens, metric));
                 return {
                   title: row.members ? `${row.members.size} other models` : row.name,
                   rows: [

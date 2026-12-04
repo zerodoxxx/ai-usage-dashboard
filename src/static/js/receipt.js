@@ -65,11 +65,8 @@
           tool: utils.isSharedModel(m) ? 'other' : utils.toolKey(m),
           toolLabel: utils.toolLabel(m),
           toolSplit: utils.isSharedModel(m)
-            ? utils.modelToolShares(m)
-              .map((share) => [utils.toolLabel(share.tool), Math.max(0, finiteNumber(share.total_tokens) ?? 0)])
-              .sort((a, b) => b[1] - a[1])
-              .map(([label, count]) => `${label} ${count.toLocaleString('en-US')}`)
-              .join(' · ')
+            ? utils.formatToolTokenSplit(utils.modelToolShares(m)
+              .map((share) => [share.tool, Number(share.total_tokens)]))
             : '',
           tokens,
           cost,

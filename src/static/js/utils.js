@@ -79,11 +79,31 @@
   }
 
   function modelToolShares(model) {
-    return isSharedModel(model) ? model.tools || [] : [model];
+    if (!isSharedModel(model)) return [model];
+    if (model.tools?.length) return model.tools;
+    return [{
+      tool: 'other',
+      total_tokens: model.total_tokens ?? 0,
+      cost_cached_usd: model.cost_cached_usd ?? model.est_cost_cached_usd ?? 0,
+      call_count: model.call_count ?? 0,
+    }];
   }
 
   function toolLabel(value) {
     return isSharedModel(value) ? 'Multiple tools' : TOOL_LABELS[toolKey(value)];
+  }
+
+  function splitToolLabel(tool) {
+    const key = String(tool || '').trim().toLowerCase();
+    if (!key || Object.hasOwn(TOOL_ALIASES, key)) return toolLabel(key);
+    return key.split(/[-_\s]+/).filter(Boolean)
+      .map((part) => part[0].toUpperCase() + part.slice(1)).join(' ') || toolLabel(key);
+  }
+
+  function formatToolTokenSplit(entries, formatTokens = formatInt) {
+    return [...entries].filter(([, tokens]) => Number.isFinite(tokens) && tokens > 0)
+      .sort((a, b) => b[1] - a[1])
+      .map(([tool, tokens]) => `${splitToolLabel(tool)} ${formatTokens(tokens)}`).join(' · ');
   }
 
   function toolDotHtml(value) {
@@ -245,6 +265,7 @@
     toolDotHtml,
     isSharedModel,
     modelToolShares,
+    formatToolTokenSplit,
     modelDisplayName,
     modelTier,
     HAIKU_TARGET,

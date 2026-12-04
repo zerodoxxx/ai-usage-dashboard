@@ -175,33 +175,35 @@
   function reconcileDriverAmounts(rows, target) {
     const total = rows.reduce((sum, row) => {
       row.precision = currencyPrecision(row.delta);
-      row.amount = Math.round(roundCost(row.delta, row.precision) * DISPLAY_UNITS_PER_DOLLAR);
+      const units = Math.round(Math.abs(roundCost(row.delta, row.precision)) * DISPLAY_UNITS_PER_DOLLAR);
+      row.amount = Math.sign(row.delta) * Math.max(1, units);
       return sum + row.amount;
     }, 0);
     const balance = target - total;
-    if (!balance) return;
     const direction = Math.sign(balance);
-    // Put rounding pennies on the lines with the most rounding room in that direction.
-    const roundingRoom = (row) => row.delta * DISPLAY_UNITS_PER_DOLLAR - row.amount;
-    const candidates = [...rows].sort((a, b) => direction * (roundingRoom(b) - roundingRoom(a)));
-    const step = direction * DISPLAY_UNITS_PER_CENT;
-    let left = Math.floor(Math.abs(balance) / DISPLAY_UNITS_PER_CENT);
-    for (const row of candidates) {
-      if (!left) break;
-      const adjusted = row.amount + step;
-      if (row.amount && Math.sign(adjusted) !== Math.sign(row.amount)) continue;
-      row.amount = adjusted;
-      left -= 1;
+    const microsPerUnit = 1e6 / DISPLAY_UNITS_PER_DOLLAR;
+    const roundingRoom = (row) => direction * (Math.round(row.delta * 1e6) - row.amount * microsPerUnit);
+    const capacity = (row) => Math.sign(row.delta) === direction ? Infinity : Math.abs(row.amount) - 1;
+    let left = Math.abs(balance);
+    let candidates = rows.filter((row) => row.delta && capacity(row) > 0);
+    while (left && candidates.length) {
+      candidates.sort((a, b) => roundingRoom(b) - roundingRoom(a));
+      const first = candidates[0];
+      const last = candidates[candidates.length - 1];
+      // Within one unit, a full pass preserves the largest-remainder order.
+      const rounds = roundingRoom(first) - roundingRoom(last) < microsPerUnit
+        ? Math.min(Math.floor(left / candidates.length), ...candidates.map(capacity))
+        : 0;
+      if (rounds) {
+        candidates.forEach((row) => { row.amount += direction * rounds; });
+        left -= rounds * candidates.length;
+      } else {
+        first.amount += direction;
+        left -= 1;
+      }
+      candidates = candidates.filter((row) => capacity(row) > 0);
     }
-    if (left) candidates[0].amount += step * left;
-
-    const fraction = balance % DISPLAY_UNITS_PER_CENT;
-    if (fraction) {
-      // A sub-dollar period total can leave a fraction of a cent in the target.
-      const fine = candidates.find((row) => row.precision === 4) || candidates[0];
-      fine.amount += fraction;
-      fine.precision = 4;
-    }
+    return direction * left;
   }
 
   function signedCost(amount, precision = currencyPrecision(amount)) {
@@ -257,11 +259,15 @@
       sum.delta += row.delta;
       return sum;
     }, { now: 0, before: 0, delta: 0 });
-    if (rows.length) reconcileDriverAmounts(rest.length ? [...top, remainder] : top, target);
+    remainder.delta = roundCost(remainder.delta, 6);
+    const leftover = reconcileDriverAmounts(rest.length ? [...top, remainder] : top, target);
     const net = target / DISPLAY_UNITS_PER_DOLLAR;
     const netPrecision = target % DISPLAY_UNITS_PER_CENT ? 4 : currencyPrecision(net);
     const max = Math.abs(top[0]?.delta ?? 0);
-    const amount = (row) => `<span class="drivers__amount">${signedCost(row.amount / DISPLAY_UNITS_PER_DOLLAR, row.precision)}</span>`;
+    const amount = (row) => {
+      const precision = row.amount % DISPLAY_UNITS_PER_CENT ? 4 : row.precision;
+      return `<span class="drivers__amount">${signedCost(row.amount / DISPLAY_UNITS_PER_DOLLAR, precision)}</span>`;
+    };
     const prices = (current, previous) => `<td class="cell-num">${current}</td>
       <td class="cell-num cell-muted drivers__before">${previous}</td>`;
     content.innerHTML = `
@@ -295,6 +301,11 @@
               <th scope="row">${rest.length} other ${rest.length === 1 ? 'model' : 'models'}</th>
               <td class="cell-num">${amount(remainder)}</td>
               ${prices(formatCurrency(remainder.now), formatCurrency(remainder.before))}
+            </tr>` : ''}
+            ${leftover ? `<tr class="drivers__remainder">
+              <th scope="row">${rows.length ? 'Rounding' : 'Unattributed'}</th>
+              <td class="cell-num">${amount({ amount: leftover })}</td>
+              ${prices('–', '–')}
             </tr>` : ''}
           </tbody>
           <tfoot><tr>
