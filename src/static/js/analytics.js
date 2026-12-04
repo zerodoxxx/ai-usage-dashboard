@@ -270,7 +270,7 @@
               </tr>`;
             }).join('')}
             ${rest.length ? `<tr class="drivers__remainder">
-              <th scope="row">${rest.length} other models</th>
+              <th scope="row">${rest.length} other ${rest.length === 1 ? 'model' : 'models'}</th>
               <td class="cell-num">${amount(remainder)}</td>
               ${prices(formatCurrency(remainder.now), formatCurrency(remainder.before))}
             </tr>` : ''}
