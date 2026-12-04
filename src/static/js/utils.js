@@ -66,6 +66,10 @@
   };
 
   function toolKey(value) {
+    if (value && typeof value === 'object') {
+      const tool = String(value.tool || '').toLowerCase();
+      value = tool && tool !== 'all' ? tool : value.provider;
+    }
     return TOOL_ALIASES[String(value || '').toLowerCase().trim()] || 'other';
   }
 
@@ -75,6 +79,16 @@
 
   function toolDotHtml(value) {
     return `<span class="dot dot--${toolKey(value)}" aria-hidden="true"></span>`;
+  }
+
+  function modelDisplayName(name) {
+    return String(name || 'unknown');
+  }
+
+  function modelTier(name) {
+    const normalized = String(name || '').trim().toLowerCase();
+    return ['haiku', 'sonnet', 'opus'].find((tier) => normalized.includes(tier))
+      || (normalized.startsWith('claude') ? 'claude' : null);
   }
 
   /**
@@ -218,6 +232,8 @@
     toolKey,
     toolLabel,
     toolDotHtml,
+    modelDisplayName,
+    modelTier,
     formatCompactSig,
     formatUsd,
     formatRate,

@@ -227,6 +227,7 @@
       formatUsd,
       formatRate,
       toolDotHtml,
+      modelDisplayName,
       EST_TOOLTIP,
     } = window.DashboardUtils;
 
@@ -262,7 +263,7 @@
     const maxRate = Math.max(0, ...rows.map((r) => r.rate || 0));
 
     const rowsHtml = rows.map(({ m, tokens, cost, unpriced, rate }) => {
-      const modelName = String(m.model || 'unknown');
+      const modelName = modelDisplayName(m.model);
       const badge = providerBadge((m.tool && m.tool !== 'all' ? m.tool : '') || m.provider || '');
       const provenance = tokenProvenance(m);
       const estChip = provenance !== 'reported'

@@ -1,7 +1,9 @@
 (function () {
   'use strict';
 
-  const ROWS = '#model-ledger [data-model-key], #tool-donut-legend [data-tool]';
+  const MODEL_ROWS = '#model-ledger [data-model-key], #tool-donut-legend [data-model-key]';
+  const TOOL_ROWS = '#tool-donut-legend [data-tool]';
+  const ROWS = `${MODEL_ROWS}, ${TOOL_ROWS}`;
   const METRICS = ['total_tokens', 'call_count', 'cost_cached_usd'];
   let data = {};
   let focus = null;
@@ -53,26 +55,32 @@
   function resolve(value) {
     if (!value) return null;
     const entry = value.type === 'model' ? identity(value.key) : null;
+    const row = entry ? model(value.key) : null;
     const tool = entry ? entry.tool : value.tool;
     const canResolve = Boolean(data.timeline_by_model && data.model_index);
     return {
       ...value,
       tool,
+      family: window.DashboardUtils.toolKey?.(row || entry || tool),
       label: entry ? entry.model || 'Unknown model' : window.DashboardUtils.toolLabel(tool),
-      cost: entry ? Number((model(value.key) || {}).est_cost_cached_usd) || 0 : null,
+      cost: entry ? Number(row?.est_cost_cached_usd) || 0 : null,
+      tokens: entry ? Number(row?.total_tokens) || 0 : null,
       timeline: canResolve ? series(data.timeline_by_model, data.timeline, value) : null,
       heatmap: canResolve ? series(data.heatmap_by_model, data.heatmap_daily, value) : null,
     };
   }
 
   function paintRows(resolved) {
-    document.querySelectorAll('#model-ledger [data-model-key]').forEach((row) => {
-      const matches = resolved && (resolved.type === 'model'
-        ? row.dataset.modelKey === resolved.key : identity(row.dataset.modelKey).tool === resolved.tool);
+    document.querySelectorAll(MODEL_ROWS).forEach((row) => {
+      const key = row.dataset.modelKey;
+      const entry = identity(key);
+      const matches = resolved && (resolved.type === 'model' ? key === resolved.key
+        : entry.tool === resolved.tool || (resolved.family && row.closest('#tool-donut-legend')
+          && window.DashboardUtils.toolKey(entry.tool === 'all' ? model(key) : entry) === resolved.family));
       row.classList.toggle('is-focused', Boolean(matches));
       row.classList.toggle('is-dimmed', Boolean(resolved && !matches));
     });
-    document.querySelectorAll('#tool-donut-legend [data-tool]').forEach((row) => {
+    document.querySelectorAll(TOOL_ROWS).forEach((row) => {
       const matches = resolved && row.dataset.tool === resolved.tool;
       row.classList.toggle('is-dimmed', Boolean(resolved && !matches));
     });
@@ -161,7 +169,8 @@
       if (event.pointerType !== 'touch') return;
       lastTouch = performance.now();
       if (!pinned) return;
-      const source = focus.type === 'model' ? '#model-ledger' : '#tool-donut-legend, #chart-cost-by-tool';
+      const source = focus.type === 'model' ? '#model-ledger, #tool-donut-legend, #chart-cost-by-tool, #split-mode'
+        : '#tool-donut-legend, #chart-cost-by-tool, #split-mode';
       if (!event.target.closest(source)) change(null);
     }, true);
     document.addEventListener('pointerup', (event) => {
@@ -170,10 +179,11 @@
       if (row) tap(rowFocus(row));
     });
     document.addEventListener('dashboard:tool-focus', (event) => {
-      const { tool, interaction } = event.detail;
+      const { tool, model, interaction } = event.detail;
+      const value = model ? { type: 'model', key: model } : tool ? { type: 'tool', tool } : null;
       if (interaction === 'leave') leave();
-      else if (interaction === 'tap') tap(tool ? { type: 'tool', tool } : null);
-      else if (tool) enter({ type: 'tool', tool });
+      else if (interaction === 'tap') tap(value);
+      else if (value) enter(value);
     });
     document.addEventListener('keydown', (event) => {
       if (event.key === 'Escape' && focus) {

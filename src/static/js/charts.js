@@ -15,11 +15,19 @@
   const EMPTY_TEXT = 'No usage in this period';
   const METRIC_STORAGE_KEY = 'aiud.heatmapMetric';
   const HEATMAP_METRICS = ['cost', 'tokens', 'calls'];
+  const SPLIT_STORAGE_KEY = 'aiud.splitMode';
+  const SPLIT_MODES = {
+    'cost-tool': { title: 'Cost by tool', description: 'Estimated cost split by tool', metric: 'cost' },
+    'tokens-tool': { title: 'Tokens by tool', description: 'Token volume split by tool', metric: 'tokens' },
+    'tokens-model': { title: 'Tokens by model', description: 'Token volume split by model', metric: 'tokens' },
+  };
   const HEATMAP_DAYS = 30;
   const SPARK_POINTS = 30;
   const PALETTE_TOKENS = [
     'bg', 'surface', 'surface-2', 'surface-3', 'line', 'line-strong', 'ink', 'ink-2', 'ink-3',
     'money', 'tokens', 'count', 'tool-codex', 'tool-claude', 'tool-agy', 'tool-other',
+    'model-claude-1', 'model-claude-2', 'model-claude-3', 'model-codex-1', 'model-codex-2', 'model-codex-3',
+    'model-agy-1', 'model-agy-2', 'model-agy-3', 'model-other',
   ];
   const MISSING_TOKEN_COLOR = 'gray';
 
@@ -58,6 +66,8 @@
   let dailyFocus = null;
   let heatmapFocus = null;
   let donutFocus = null;
+  let splitMode = 'cost-tool';
+  let lastDonutPayload = { data: {}, ctx: {} };
   let focusedDays = null;
   let focusedTotals = null;
   let totalHeatmapCells = [];
@@ -208,6 +218,7 @@
   }
 
   function toolKey(row) {
+    if (utils().toolKey) return utils().toolKey(row);
     if (!row || typeof row !== 'object') return 'other';
     const tool = String(row.tool || '').toLowerCase();
     const raw = tool && tool !== 'all' ? tool : String(row.provider || tool || '').toLowerCase();
@@ -339,7 +350,7 @@
     return canvas.closest('.chart-frame') || canvas.parentElement;
   }
 
-  function setFrameEmpty(canvas, empty) {
+  function setFrameEmpty(canvas, empty, text = EMPTY_TEXT) {
     const frame = frameFor(canvas);
     if (!frame) return;
     let note = frame.querySelector(':scope > .chart-empty');
@@ -347,9 +358,9 @@
       if (!note) {
         note = document.createElement('div');
         note.className = 'chart-empty';
-        note.textContent = EMPTY_TEXT;
         frame.appendChild(note);
       }
+      if (note.textContent !== text) note.textContent = text;
       frame.classList.add('is-empty');
     } else {
       frame.classList.remove('is-empty');
@@ -378,9 +389,9 @@
     return charts[key];
   }
 
-  function commit(inst) {
+  function commit(inst, snap = false) {
     // Only the very first render animates (and only when motion is allowed).
-    inst.chart.update(forceNoAnimation || inst.rendered ? 'none' : undefined);
+    inst.chart.update(snap || forceNoAnimation || inst.rendered ? 'none' : undefined);
     inst.rendered = true;
   }
 
@@ -1341,9 +1352,9 @@
     commit(inst);
   }
 
-  /* ------------------------------------------------------------------ donut: cost by tool */
+  /* ------------------------------------------------------------------ donut: spend and token splits */
 
-  function aggregateCostByTool(data) {
+  function aggregateByTool(data, metric) {
     const sessions = Array.isArray(data.sessions) ? data.sessions : [];
     const models = !sessions.length && Array.isArray(data.models) ? data.models : [];
     // Summary payloads pre-group rows by (tool, provider); an empty list must not fall back to models.
@@ -1353,13 +1364,86 @@
     items.forEach((item) => {
       if (!item || typeof item !== 'object') return;
       const key = toolKey(item);
-      totals[key] += num(item.cost_cached_usd ?? item.est_cost_cached_usd);
+      totals[key] += metric === 'cost'
+        ? num(item.cost_cached_usd ?? item.est_cost_cached_usd) : num(item.total_tokens);
       if (item.tool && item.tool !== 'all') tools[key] = item.tool;
     });
     return Object.keys(totals)
-      .map((key) => ({ key, tool: tools[key], name: TOOL_NAMES[key], cost: Math.round(totals[key] * 10000) / 10000 }))
-      .filter((row) => row.cost > 0)
-      .sort((a, b) => b.cost - a.cost);
+      .map((key) => ({
+        key, tool: tools[key], name: TOOL_NAMES[key],
+        [metric]: metric === 'cost' ? Math.round(totals[key] * 10000) / 10000 : totals[key],
+      }))
+      .filter((row) => row[metric] > 0)
+      .sort((a, b) => b[metric] - a[metric]);
+  }
+
+  function aggregateCostByTool(data) {
+    return aggregateByTool(data, 'cost');
+  }
+
+  function modelShade(family, name, rank) {
+    if (family === 'claude') {
+      const shade = { opus: 1, sonnet: 2, haiku: 3 }[utils().modelTier(name)];
+      return shade ? `claude-${shade}` : 'model-other';
+    }
+    if (family === 'other') return 'model-other';
+    return `${family}-${Math.min(rank + 1, 3)}`;
+  }
+
+  function splitModels(data) {
+    const models = (data.models || []).filter((row) => num(row.total_tokens) > 0)
+      .sort((a, b) => num(b.total_tokens) - num(a.total_tokens));
+    const families = new Map();
+    const familyTotals = new Map();
+    for (const model of models) {
+      const family = toolKey(model);
+      familyTotals.set(family, (familyTotals.get(family) || 0) + num(model.total_tokens));
+    }
+    const hasOther = models.length > 6;
+    for (const model of models.slice(0, hasOther ? 5 : 6)) {
+      const family = toolKey(model);
+      if (!families.has(family)) families.set(family, { rows: [], total: 0 });
+      const group = families.get(family);
+      const name = utils().modelDisplayName(model.model);
+      const tokens = num(model.total_tokens);
+      group.rows.push({ family, modelKey: model.key, name, tokens, shade: modelShade(family, name, group.rows.length) });
+      group.total += tokens;
+    }
+    const rows = [...families.values()].sort((a, b) => b.total - a.total).flatMap((group) => group.rows);
+    if (hasOther) {
+      const other = models.slice(5);
+      rows.push({
+        members: new Set(other.map((model) => model.key)),
+        name: `Other models (${other.length})`, shade: 'model-other',
+        tokens: other.reduce((sum, model) => sum + num(model.total_tokens), 0),
+      });
+    }
+    return { rows, familyTotals, count: models.length };
+  }
+
+  function syncSplitHeading(tool) {
+    const { title, description } = SPLIT_MODES[splitMode];
+    const heading = byId('donut-title');
+    if (heading) heading.textContent = title;
+    const canvas = canvasFor('chart-cost-by-tool');
+    if (canvas) canvas.setAttribute('aria-label', description);
+    const sub = byId('donut-subtitle');
+    if (sub) {
+      sub.hidden = !tool || tool === 'all' || splitMode === 'tokens-model';
+      sub.textContent = sub.hidden ? '' : `Filtered to ${utils().toolLabel(tool)}. Choose Models to split it.`;
+    }
+  }
+
+  function splitValue(value, metric) {
+    return metric === 'cost' ? fmtUsd(value) : utils().formatCompactNumber(num(value));
+  }
+
+  function matchesDonutFocus(row, mode) {
+    if (!donutFocus || !row) return false;
+    if (mode === 'tokens-model' && donutFocus.type === 'model') {
+      return row.modelKey === donutFocus.key || row.members?.has(donutFocus.key);
+    }
+    return (row.family || row.key) === (donutFocus.family || toolKey(donutFocus));
   }
 
   function fmtShare(value) {
@@ -1367,66 +1451,92 @@
     return `${value.toFixed(1)}%`;
   }
 
-  function renderDonutCenter(rows, total) {
+  function renderDonutCenter({ rows, total, count, tool, metric, mode, familyTotals }) {
     const center = byId('tool-donut-center');
     if (!center) return;
-    const tool = donutFocus && rows.find((row) => row.key === toolKey(donutFocus));
-    const cost = donutFocus ? (donutFocus.type === 'model' ? donutFocus.cost : tool?.cost) : total;
-    const label = donutFocus ? donutFocus.label : `${rows.length} ${plural(rows.length, 'tool', 'tools')}`;
-    center.innerHTML = rows.length || donutFocus
-      ? `<span class="donut-center__value">${escapeHtml(fmtUsd(cost))}</span><span class="donut-center__label">${escapeHtml(label)}</span>` : '';
+    if (!rows.length) {
+      center.innerHTML = '';
+      return;
+    }
+    const byModel = mode === 'tokens-model';
+    let value = total;
+    let label = byModel ? `${count} ${plural(count, 'model', 'models')}`
+      : tool && tool !== 'all' ? utils().toolLabel(tool) : `${count} ${plural(count, 'tool', 'tools')}`;
+    if (donutFocus) {
+      label = donutFocus.label;
+      const family = donutFocus.family || toolKey(donutFocus);
+      value = donutFocus.type === 'model' ? donutFocus[metric]
+        : byModel ? familyTotals.get(family) : rows.find((row) => row.key === family)?.[metric];
+    }
+    center.innerHTML = `<span class="donut-center__value">${escapeHtml(splitValue(value, metric))}</span><span class="donut-center__label">${escapeHtml(label)}</span>`;
   }
 
-  function renderDonutText(rows, total) {
-    renderDonutCenter(rows, total);
+  function renderDonutText(split) {
+    const { rows, total, metric, mode } = split;
+    renderDonutCenter(split);
     const legend = byId('tool-donut-legend');
     if (legend) {
       legend.innerHTML = rows.map((row) => {
-        const share = total > 0 ? (row.cost / total) * 100 : 0;
-        const dimmed = donutFocus && row.tool !== donutFocus.tool ? ' is-dimmed' : '';
-        return `<li class="donut-legend__row${dimmed}" data-tool="${escapeHtml(row.tool)}" tabindex="0"><span class="chart-dot chart-dot--${row.key}" aria-hidden="true"></span><span class="donut-legend__name">${escapeHtml(row.name)}</span><span class="donut-legend__cost">${escapeHtml(fmtUsd(row.cost))}</span><span class="donut-legend__share">${escapeHtml(fmtShare(share))}</span></li>`;
+        const share = (row[metric] / total) * 100;
+        const match = matchesDonutFocus(row, mode);
+        const focusClass = donutFocus && !match ? ' is-dimmed' : match && mode === 'tokens-model' ? ' is-focused' : '';
+        const identity = row.modelKey ? ` data-model-key="${escapeHtml(row.modelKey)}" tabindex="0"`
+          : row.tool ? ` data-tool="${escapeHtml(row.tool)}" tabindex="0"` : '';
+        const toolName = row.family ? `<span class="visually-hidden">, ${escapeHtml(TOOL_NAMES[row.family])}</span>` : '';
+        return `<li class="donut-legend__row${focusClass}"${identity}><span class="chart-dot chart-dot--${row.shade || row.key}" aria-hidden="true"></span><span class="donut-legend__name">${escapeHtml(row.name)}${toolName}</span><span class="donut-legend__cost">${escapeHtml(splitValue(row[metric], metric))}</span><span class="donut-legend__share">${escapeHtml(fmtShare(share))}</span></li>`;
       }).join('');
     }
   }
 
-  function updateDonutChart(data, _ctx, focus) {
-    const rows = aggregateCostByTool(data);
-    const total = rows.reduce((sum, row) => sum + row.cost, 0);
+  function updateDonutChart(data, ctx = {}, focus, snap = false) {
+    lastDonutPayload = { data, ctx };
+    const mode = splitMode;
+    const { metric } = SPLIT_MODES[mode];
+    let split;
+    if (mode === 'tokens-model') {
+      split = splitModels(data);
+    } else {
+      const rows = metric === 'cost' ? aggregateCostByTool(data) : aggregateByTool(data, metric);
+      split = { rows, count: rows.length };
+    }
+    const { rows } = split;
+    Object.assign(split, { mode, metric, tool: ctx.tool, total: rows.reduce((sum, row) => sum + row[metric], 0) });
     donutFocus = focus;
-    renderDonutText(rows, total);
+    syncSplitHeading(ctx.tool);
+    renderDonutText(split);
 
     const canvas = canvasFor('chart-cost-by-tool');
-    if (!canvas || typeof Chart === 'undefined') return;
-    setFrameEmpty(canvas, rows.length === 0);
-    describeCanvas(canvas, 'Estimated cost split by tool');
+    if (!canvas) return;
+    const unpriced = metric === 'cost' && !rows.length
+      && (num(data.summary?.total_tokens) > 0 || aggregateByTool(data, 'tokens').length > 0);
+    setFrameEmpty(canvas, !rows.length, unpriced
+      ? 'No priced usage in this period. Switch to Tokens to see volume.' : EMPTY_TEXT);
+    if (typeof Chart === 'undefined') return;
 
     let inst = discardIfStale('donut', canvas);
     if (!inst) {
       const ui = { pointer: null };
+      const segmentColor = (context) => {
+        const row = inst?.split.rows[context.dataIndex];
+        const color = palette[row?.shade ? (row.shade === 'model-other' ? row.shade : `model-${row.shade}`) : `tool-${row?.key || 'other'}`];
+        return donutFocus && row && !matchesDonutFocus(row, inst.split.mode) ? withAlpha(color, 0.35) : color;
+      };
       const chart = new Chart(canvas, {
         type: 'doughnut',
         data: {
           labels: [],
           datasets: [{
             data: [],
-            backgroundColor: (context) => {
-              const row = inst && inst.rows[context.dataIndex];
-              const color = palette[`tool-${row ? row.key : 'other'}`];
-              return donutFocus && row && row.key !== toolKey(donutFocus) ? withAlpha(color, 0.35) : color;
-            },
-            hoverBackgroundColor: (context) => {
-              const row = inst && inst.rows[context.dataIndex];
-              const color = palette[`tool-${row ? row.key : 'other'}`];
-              return donutFocus && row && row.key !== toolKey(donutFocus) ? withAlpha(color, 0.35) : color;
-            },
+            backgroundColor: segmentColor,
+            hoverBackgroundColor: segmentColor,
             borderColor: () => palette.surface,
             hoverBorderColor: () => palette.surface,
             borderWidth: (context) => (context.chart.data.datasets[0].data.length > 1 ? 2 : 0),
             hoverBorderWidth: (context) => (context.chart.data.datasets[0].data.length > 1 ? 2 : 0),
             hoverOffset: 0,
             offset: (context) => {
-              const row = inst && inst.rows[context.dataIndex];
-              return donutFocus && row && row.key === toolKey(donutFocus) ? 10 : 0;
+              const row = inst?.split.rows[context.dataIndex];
+              return matchesDonutFocus(row, inst?.split.mode) ? 10 : 0;
             },
             borderRadius: 0,
           }],
@@ -1441,14 +1551,17 @@
             tooltip: {
               enabled: false,
               external: externalTooltip(ui, (index) => {
-                const row = inst && inst.rows[index];
+                const row = inst?.split.rows[index];
                 if (!row) return null;
-                const share = inst.total > 0 ? (row.cost / inst.total) * 100 : 0;
+                const { metric, total } = inst.split;
+                const share = (row[metric] / total) * 100;
                 return {
-                  title: row.name,
+                  title: row.members ? `${row.members.size} other models` : row.name,
                   rows: [
-                    { swatch: row.key, shape: 'dot', label: 'Spent', value: fmtUsd(row.cost) },
+                    { swatch: row.shade || row.key, shape: 'dot', label: metric === 'cost' ? 'Spent' : 'Tokens',
+                      value: splitValue(row[metric], metric) },
                     { swatch: null, label: 'Share', value: fmtShare(share) },
+                    ...(row.family ? [{ label: 'Tool', value: TOOL_NAMES[row.family] }] : []),
                   ],
                 };
               }, false),
@@ -1457,39 +1570,42 @@
         },
         plugins: [pointerPlugin(ui)],
       });
-      inst = { chart, canvas, ui, rendered: false, rows: [], total: 0 };
+      inst = { chart, canvas, ui, rendered: false, split };
       charts.donut = inst;
       bindDonutFocus(inst);
     }
-    inst.rows = rows;
-    inst.total = total;
+    inst.split = split;
     inst.chart.data.labels = rows.map((row) => row.name);
-    inst.chart.data.datasets[0].data = rows.map((row) => row.cost);
-    commit(inst);
+    inst.chart.data.datasets[0].data = rows.map((row) => row[metric]);
+    if (snap) inst.chart.stop();
+    commit(inst, snap);
   }
 
   function bindDonutFocus(inst) {
-    const notify = (interaction, tool) => inst.canvas.dispatchEvent(new CustomEvent('dashboard:tool-focus', {
-      bubbles: true, detail: { interaction, tool },
+    const notify = (interaction, row) => inst.canvas.dispatchEvent(new CustomEvent('dashboard:tool-focus', {
+      bubbles: true, detail: { interaction, tool: row?.tool || null, model: row?.modelKey || null },
     }));
-    const toolAt = (event) => {
+    const rowAt = (event) => {
       const hit = inst.chart.getElementsAtEventForMode(event, 'nearest', { intersect: true }, false)[0];
-      return hit && inst.rows[hit.index] ? inst.rows[hit.index].tool : null;
+      return hit ? inst.split.rows[hit.index] : null;
     };
-    let hoveredTool = null;
+    let hovered = null;
     const move = (event) => {
       if (event.pointerType === 'touch') return;
-      const tool = toolAt(event);
-      if (tool === hoveredTool) return;
-      hoveredTool = tool;
-      notify(tool ? 'enter' : 'leave', tool);
+      const row = rowAt(event);
+      const key = row?.modelKey || row?.tool || null;
+      if (key === hovered) return;
+      hovered = key;
+      notify(key ? 'enter' : 'leave', row);
     };
     const leave = () => {
-      hoveredTool = null;
+      hovered = null;
       notify('leave', null);
     };
     const tap = (event) => {
-      if (event.pointerType === 'touch') notify('tap', toolAt(event));
+      if (event.pointerType !== 'touch') return;
+      const row = rowAt(event);
+      notify(row?.members ? 'leave' : 'tap', row);
     };
     inst.canvas.addEventListener('pointermove', move);
     inst.canvas.addEventListener('pointerleave', leave);
@@ -1934,9 +2050,9 @@
     }
   }
 
-  function syncMetricControl(group) {
-    Array.from(group.querySelectorAll('[data-metric]')).forEach((button) => {
-      const selected = button.dataset.metric === heatmapState.metric;
+  function syncSegmentedControl(group, key, value) {
+    Array.from(group.querySelectorAll(`[data-${key}]`)).forEach((button) => {
+      const selected = button.dataset[key] === value;
       button.setAttribute('aria-checked', selected ? 'true' : 'false');
       button.tabIndex = selected ? 0 : -1;
     });
@@ -1947,22 +2063,22 @@
     heatmapState.metric = metric;
     if (persist) saveHeatmapMetric(metric);
     const group = byId('heatmap-metric');
-    if (group) syncMetricControl(group);
+    if (group) syncSegmentedControl(group, 'metric', metric);
     guard('renderHeatmap', renderHeatmap);
   }
 
-  function bindHeatmapMetric() {
-    const group = byId('heatmap-metric');
+  function bindSegmentedControl(group, key, value, select) {
     if (!group || group.dataset.chartsBound === 'true') return;
     group.dataset.chartsBound = 'true';
-    syncMetricControl(group);
+    const selector = `[data-${key}]`;
+    syncSegmentedControl(group, key, value);
     group.addEventListener('click', (event) => {
-      const button = event.target.closest('[data-metric]');
-      if (button && group.contains(button)) setHeatmapMetric(button.dataset.metric);
+      const button = event.target.closest(selector);
+      if (button && group.contains(button)) select(button.dataset[key]);
     });
     group.addEventListener('keydown', (event) => {
-      const buttons = Array.from(group.querySelectorAll('[data-metric]'));
-      const current = buttons.indexOf(event.target.closest('[data-metric]'));
+      const buttons = Array.from(group.querySelectorAll(selector));
+      const current = buttons.indexOf(event.target.closest(selector));
       if (current < 0) return;
       let next = -1;
       if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (current + 1) % buttons.length;
@@ -1972,8 +2088,32 @@
       if (next < 0) return;
       event.preventDefault();
       buttons[next].focus();
-      setHeatmapMetric(buttons[next].dataset.metric);
+      select(buttons[next].dataset[key]);
     });
+  }
+
+  function loadSplitMode() {
+    try {
+      const stored = window.localStorage.getItem(SPLIT_STORAGE_KEY);
+      if (Object.hasOwn(SPLIT_MODES, stored)) return stored;
+    } catch {
+      /* storage can be blocked */
+    }
+    return 'cost-tool';
+  }
+
+  function setSplitMode(mode) {
+    if (!Object.hasOwn(SPLIT_MODES, mode) || mode === splitMode) return;
+    splitMode = mode;
+    try {
+      window.localStorage.setItem(SPLIT_STORAGE_KEY, mode);
+    } catch {
+      /* storage can be blocked */
+    }
+    syncSegmentedControl(byId('split-mode'), 'mode', mode);
+    hideTooltip();
+    const { data, ctx } = lastDonutPayload;
+    guard('chart-cost-by-tool', () => updateDonutChart(data, ctx, latestFocus, true));
   }
 
   /* ------------------------------------------------------------------ sparklines */
@@ -2120,7 +2260,15 @@
     const inst = charts.donut;
     if (!inst) return false;
     donutFocus = focus;
-    renderDonutCenter(inst.rows, inst.total);
+    renderDonutCenter(inst.split);
+    if (inst.split.mode === 'tokens-model') {
+      const legend = byId('tool-donut-legend');
+      Array.from(legend?.children || []).forEach((element, index) => {
+        const match = matchesDonutFocus(inst.split.rows[index], inst.split.mode);
+        element.classList.toggle('is-focused', Boolean(match));
+        element.classList.toggle('is-dimmed', Boolean(focus && !match));
+      });
+    }
     updateFocusChart(inst, animate);
     return true;
   }
@@ -2255,7 +2403,10 @@
     applyChartDefaults();
     observeSections();
     heatmapState.metric = loadHeatmapMetric();
-    bindHeatmapMetric();
+    bindSegmentedControl(byId('heatmap-metric'), 'metric', heatmapState.metric, setHeatmapMetric);
+    splitMode = loadSplitMode();
+    syncSplitHeading();
+    bindSegmentedControl(byId('split-mode'), 'mode', splitMode, setSplitMode);
     document.addEventListener('themechange', refreshTheme);
     try {
       const scheme = window.matchMedia('(prefers-color-scheme: dark)');

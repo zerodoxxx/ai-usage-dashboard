@@ -230,16 +230,24 @@
 
       <div class="stack">
         <section class="tray" aria-labelledby="donut-title">
-          <header class="tray__head">
+          <header class="tray__head tray__head--wrap">
             <div class="tray__titles">
               <h3 id="donut-title" class="tray__title">Cost by tool</h3>
+              <p id="donut-subtitle" class="tray__sub" hidden></p>
+            </div>
+            <div class="tray__actions">
+              <div id="split-mode" class="seg" role="radiogroup" aria-label="Split by">
+                <button type="button" class="seg__item" role="radio" data-mode="cost-tool" aria-checked="true" tabindex="0">Cost</button>
+                <button type="button" class="seg__item" role="radio" data-mode="tokens-tool" aria-checked="false" tabindex="-1">Tokens</button>
+                <button type="button" class="seg__item" role="radio" data-mode="tokens-model" aria-checked="false" tabindex="-1">Models</button>
+              </div>
             </div>
           </header>
           <div class="chart-frame chart-frame--donut">
             <canvas id="chart-cost-by-tool" role="img" aria-label="Estimated cost split by tool"></canvas>
             <div id="tool-donut-center" class="donut-center"></div>
           </div>
-          <ul id="tool-donut-legend" class="donut-legend"></ul>
+          <ul id="tool-donut-legend" class="donut-legend" aria-labelledby="donut-title"></ul>
         </section>
 
         <section class="tray tray--fill" aria-labelledby="cache-title">
