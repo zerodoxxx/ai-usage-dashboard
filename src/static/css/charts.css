@@ -534,6 +534,7 @@
 .spark-svg--money { color: var(--money); }
 .spark-svg--tokens { color: var(--tokens); }
 .spark-svg--count { color: var(--count); }
+.spark-band { fill: var(--ink-3); fill-opacity: .14; }
 
 @media (prefers-reduced-motion: reduce) {
   .heatmap-detail-close {

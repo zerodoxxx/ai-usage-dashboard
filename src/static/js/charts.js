@@ -2121,11 +2121,11 @@
   const SPARK_WIDTH = 96;
   const SPARK_HEIGHT = 28;
 
-  function renderSparkline(mount, values, token) {
+  function renderSparkline(mount, values, token, { max, band, gaps = false } = {}) {
     if (!mount) return;
-    const series = (Array.isArray(values) ? values : []).slice(-SPARK_POINTS).map(num);
-    const max = series.reduce((m, v) => Math.max(m, v), 0);
-    if (series.length === 0 || max <= 0) {
+    const series = values.slice(-SPARK_POINTS).map((value) => gaps && value === null ? null : num(value));
+    const scale = max ?? series.reduce((m, v) => Math.max(m, v), 0);
+    if (!series.some((value) => value !== null) || scale <= 0) {
       mount.innerHTML = '';
       return;
     }
@@ -2134,15 +2134,83 @@
     const padBottom = 3.5;
     const plotHeight = SPARK_HEIGHT - padTop - padBottom;
     const step = series.length > 1 ? (SPARK_WIDTH - padX * 2) / (series.length - 1) : 0;
-    const points = series.map((value, index) => [
-      series.length > 1 ? padX + index * step : SPARK_WIDTH - padX,
-      padTop + plotHeight - (value / max) * plotHeight,
-    ]);
-    const line = points.map(([x, y]) => `${x.toFixed(2)},${y.toFixed(2)}`).join(' ');
-    const first = points[0];
-    const last = points[points.length - 1];
-    const area = `M${first[0].toFixed(2)},${SPARK_HEIGHT} L${line.replace(/ /g, ' L')} L${last[0].toFixed(2)},${SPARK_HEIGHT} Z`;
-    mount.innerHTML = `<svg class="spark-svg spark-svg--${token}" width="${SPARK_WIDTH}" height="${SPARK_HEIGHT}" viewBox="0 0 ${SPARK_WIDTH} ${SPARK_HEIGHT}" aria-hidden="true" focusable="false"><path d="${area}" fill="currentColor" fill-opacity="0.1" stroke="none"></path><polyline points="${line}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></polyline><circle cx="${last[0].toFixed(2)}" cy="${last[1].toFixed(2)}" r="2.5" fill="currentColor"></circle></svg>`;
+    const y = (value) => padTop + plotHeight - (value / scale) * plotHeight;
+    const segments = [];
+    let segment = [];
+    series.forEach((value, index) => {
+      if (value === null) {
+        segment = [];
+        return;
+      }
+      if (!segment.length) segments.push(segment);
+      const x = series.length > 1 ? padX + index * step : SPARK_WIDTH - padX;
+      segment.push([x.toFixed(2), y(value).toFixed(2)]);
+    });
+    const [lastX, lastY] = segments.at(-1).at(-1);
+    const lines = segments.filter((points) => points.length > 1).map((points) => points.join(' '));
+    const area = !series.includes(null) && lines.length
+      ? `<path d="M${segments[0][0][0]},${SPARK_HEIGHT} L${lines[0].replace(/ /g, ' L')} L${lastX},${SPARK_HEIGHT} Z" fill="currentColor" fill-opacity="0.1" stroke="none"></path>`
+      : '';
+    const target = band
+      ? `<rect class="spark-band" y="${y(band[1]).toFixed(2)}" width="${SPARK_WIDTH}" height="${(y(band[0]) - y(band[1])).toFixed(2)}"></rect>`
+      : '';
+    const stroke = lines.map((line) => `<polyline points="${line}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></polyline>`).join('');
+    mount.innerHTML = `<svg class="spark-svg spark-svg--${token}" width="${SPARK_WIDTH}" height="${SPARK_HEIGHT}" viewBox="0 0 ${SPARK_WIDTH} ${SPARK_HEIGHT}" aria-hidden="true" focusable="false">${target}${area}${stroke}<circle cx="${lastX}" cy="${lastY}" r="2.5" fill="currentColor"></circle></svg>`;
+  }
+
+  function haikuDays(data) {
+    const dayCount = data.timeline?.length || 0;
+    const series = Object.entries(data.timeline_by_model || {}).map(([key, values]) => ({
+      tier: utils().modelTier(data.model_index?.[key]?.model), values,
+    })).filter(({ tier }) => tier);
+    return Array.from({ length: Math.min(dayCount, SPARK_POINTS) }, (_, offset) => {
+      const index = Math.max(dayCount - SPARK_POINTS, 0) + offset;
+      let haiku = 0;
+      let claude = 0;
+      for (const { tier, values } of series) {
+        const tokens = num(values[index]?.total_tokens);
+        claude += tokens;
+        if (tier === 'haiku') haiku += tokens;
+      }
+      return claude > 0 ? haiku / claude : null;
+    });
+  }
+
+  function updateHaikuShare(data) {
+    const value = byId('readout-haiku');
+    if (!value) return;
+    const { modelTier, formatCompactNumber, HAIKU_TARGET } = utils();
+    const models = data.models || [];
+    const tiers = { haiku: 0, sonnet: 0, opus: 0, claude: 0 };
+    models.forEach((model) => {
+      const tier = modelTier(model.model);
+      if (tier) tiers[tier] += num(model.total_tokens);
+    });
+    const total = Object.values(tiers).reduce((sum, tokens) => sum + tokens, 0);
+    const row = value.closest('.readout__row');
+    const sub = byId('card-haiku-subtext');
+    const breakdown = byId('haiku-breakdown');
+    const band = [HAIKU_TARGET.min, HAIKU_TARGET.max];
+    row.classList.toggle('is-empty', total <= 0);
+    if (total <= 0) {
+      const hasUsage = data.summary?.call_count || data.summary?.total_tokens || models.length;
+      value.textContent = '–';
+      sub.textContent = hasUsage ? 'No Claude tokens in this view' : 'No data yet';
+      row.removeAttribute('title');
+      breakdown.textContent = '';
+    } else {
+      const rounded = (100 * tiers.haiku / total).toFixed(1);
+      const [min, max] = band.map((threshold) => threshold * 100);
+      const status = Number(rounded) < min ? 'below' : Number(rounded) > max ? 'above' : 'within';
+      const labels = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', claude: 'Other Claude' };
+      const details = Object.entries(tiers).filter(([, tokens]) => tokens > 0)
+        .map(([tier, tokens]) => `${labels[tier]} ${formatCompactNumber(tokens)}`).join(', ');
+      value.textContent = `${rounded}%`;
+      sub.textContent = `Of Claude tokens, ${status} the ${min}–${max}% target`;
+      row.setAttribute('title', details);
+      breakdown.textContent = details;
+    }
+    renderSparkline(byId('sparkline-haiku'), total > 0 ? haikuDays(data) : [], 'tokens', { max: 1, band, gaps: true });
   }
 
   function updateSparklines(data) {
@@ -2150,6 +2218,7 @@
     renderSparkline(byId('sparkline-burn'), days.map((day) => day.cost), 'money');
     renderSparkline(byId('sparkline-tokens'), days.map((day) => day.tokens), 'tokens');
     renderSparkline(byId('sparkline-calls'), days.map((day) => day.calls), 'count');
+    updateHaikuShare(data);
   }
 
   /* ------------------------------------------------------------------ lifecycle and public API */

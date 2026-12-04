@@ -64,6 +64,7 @@
     gemini: 'agy',
     google: 'agy',
   };
+  const HAIKU_TARGET = { min: 0.60, max: 0.70 };
 
   function toolKey(value) {
     if (value && typeof value === 'object') {
@@ -234,6 +235,7 @@
     toolDotHtml,
     modelDisplayName,
     modelTier,
+    HAIKU_TARGET,
     formatCompactSig,
     formatUsd,
     formatRate,

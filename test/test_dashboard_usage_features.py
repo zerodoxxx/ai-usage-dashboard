@@ -15,7 +15,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const [jsDir, scenario] = process.argv.slice(1);
 
-function chartHarness(initialMode) {
+function chartHarness(initialMode, { spark = false } = {}) {
   const mounts = {};
   const tasks = [];
   const drawn = [];
@@ -29,6 +29,7 @@ function chartHarness(initialMode) {
       hasAttribute(name) { return name in attributes; },
       getAttribute(name) { return attributes[name]; },
       setAttribute(name, value) { attributes[name] = value; },
+      removeAttribute(name) { delete attributes[name]; },
       addEventListener(type, fn) { handlers[type] = fn; },
       fire(type, event) { if (handlers[type]) handlers[type](event); },
       classList: {
@@ -55,6 +56,11 @@ function chartHarness(initialMode) {
   for (const id of ['donut-title', 'donut-subtitle', 'tool-donut-center', 'tool-donut-legend']) mounts[id] = element();
   mounts['split-mode'] = element({ querySelectorAll: () => buttons, contains: (node) => buttons.includes(node) });
   mounts['chart-cost-by-tool'] = element({ parentElement: frame, closest: () => frame });
+  if (spark) {
+    mounts['sparkline-burn'] = element({ parentElement: frame, closest: () => frame });
+    for (const id of ['haiku-row', 'card-haiku-subtext', 'haiku-breakdown', 'sparkline-haiku']) mounts[id] = element();
+    mounts['readout-haiku'] = element({ closest: () => mounts['haiku-row'] });
+  }
   class Chart {
     static defaults = {
       font: {}, plugins: { legend: {}, tooltip: {} }, elements: { line: {} },
@@ -147,7 +153,50 @@ function splitModes() {
   assert.equal(h.mounts['tool-donut-center'].innerHTML, '');
 }
 
-({ splitModes })[scenario]();
+function haikuShare() {
+  const h = chartHarness(null, { spark: true });
+  const tier = h.DashboardUtils.modelTier;
+  assert.deepEqual(['Claude Opus 5.5', 'claude-HAIKU', 'SONNET', 'claude-extra', 'gpt', 'Gemini', null].map(tier),
+    ['opus', 'haiku', 'sonnet', 'claude', null, null, null]);
+  const timeline = Array.from({ length: 5 }, (_, i) => ({ date: `2026-09-0${i + 1}` }));
+  const model_index = { h: { model: 'Haiku' }, s: { model: 'Sonnet' }, g: { model: 'Gemini' } };
+  const daily = (values) => values.map((total_tokens) => ({ total_tokens }));
+  const timeline_by_model = { h: daily([6, 7, 0, 0, 6]), s: daily([4, 3, 0, 10, 4]), g: daily([90, 90, 90, 90, 90]) };
+  const render = (tokens, otherClaude = 0) => {
+    const models = [{ model: 'Haiku', total_tokens: tokens }, { model: 'Sonnet', total_tokens: 10000 - tokens - otherClaude },
+      { model: 'claude-extra', total_tokens: otherClaude }, { model: 'Gemini', total_tokens: 90000 }];
+    h.DashboardCharts.updateCharts({ timeline, model_index, timeline_by_model, models }, { tool: 'all' });
+    h.flush();
+  };
+  for (const [tokens, display, status] of [[5994, '59.9%', 'below'], [5996, '60.0%', 'within'],
+    [7000, '70.0%', 'within'], [7006, '70.1%', 'above']]) {
+    render(tokens, 10);
+    assert.equal(h.mounts['readout-haiku'].textContent, display);
+    assert.equal(h.mounts['card-haiku-subtext'].textContent, `Of Claude tokens, ${status} the 60–70% target`);
+  }
+  const row = h.mounts['haiku-row'];
+  assert.equal(row.getAttribute('title'), h.mounts['haiku-breakdown'].textContent);
+  assert.match(row.getAttribute('title'), /Haiku .*Sonnet .*Other Claude 10/);
+  const svg = h.mounts['sparkline-haiku'].innerHTML;
+  assert.equal((svg.match(/class="spark-band"/g) || []).length, 1);
+  assert.match(svg, /class="spark-band" y="9\.80".* height="2\.10"/);
+  assert.match(svg, /points="3\.00,11\.90 25\.50,9\.80"/);
+  assert.match(svg, /points="70\.50,24\.50 93\.00,11\.90"/);
+  assert.doesNotMatch(svg, /<path|48\.00,/);
+
+  h.DashboardCharts.updateCharts({ models: [{ model: 'GPT', total_tokens: 100 }] });
+  h.flush();
+  assert.equal(h.mounts['readout-haiku'].textContent, '–');
+  assert.equal(h.mounts['card-haiku-subtext'].textContent, 'No Claude tokens in this view');
+  assert.ok(row.classList.contains('is-empty'));
+  assert.equal(h.mounts['sparkline-haiku'].innerHTML, '');
+  assert.equal(row.getAttribute('title'), undefined);
+  h.DashboardCharts.updateCharts({});
+  h.flush();
+  assert.equal(h.mounts['card-haiku-subtext'].textContent, 'No data yet');
+}
+
+({ splitModes, haikuShare })[scenario]();
 """
 
 
@@ -164,3 +213,7 @@ def _run_dashboard_harness(scenario: str) -> None:
 
 def test_donut_split_modes_render_totals_and_model_groups() -> None:
     _run_dashboard_harness("splitModes")
+
+
+def test_haiku_readout_excludes_other_providers_and_breaks_the_sparkline() -> None:
+    _run_dashboard_harness("haikuShare")
