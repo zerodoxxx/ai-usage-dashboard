@@ -56,6 +56,7 @@ def test_index_html_cache_busts_charts_js() -> None:
     charts_v = _static_asset_version("/static/js/charts.js")
     assert "Cost by tool" in out
     assert 'id="split-mode"' in out
+    assert 'id="drivers-content"' in out and "What moved spend" in out
     assert out.index('id="readout-tokens"') < out.index('id="haiku-basis"') < out.index('id="readout-haiku"') < out.index('id="readout-rate"')
     assert '<ul id="capture-status" class="capture-status" aria-label="Capture status" hidden>' in out
     assert '<div id="store-health-banner" class="store-health-banner" role="status" hidden>' in out

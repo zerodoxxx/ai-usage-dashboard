@@ -409,6 +409,9 @@
       topSessionsTableBody: elements.topSessionsTableBody,
       comparisonSubtitle: elements.comparisonSubtitle,
       comparisonContent: elements.comparisonContent,
+      driversSubtitle: elements.driversSubtitle,
+      driversContent: elements.driversContent,
+      models: data.models || [],
       selectedRangeLabel: `${rangeLabel}${timezoneSuffix}`,
       timezone: data.timezone || '',
     });
@@ -1293,6 +1296,8 @@
     elements.topSessionsTableBody = document.getElementById('top-sessions-table-body');
     elements.comparisonSubtitle = document.getElementById('comparison-subtitle');
     elements.comparisonContent = document.getElementById('comparison-content');
+    elements.driversSubtitle = document.getElementById('drivers-subtitle');
+    elements.driversContent = document.getElementById('drivers-content');
 
     elements.unpricedBanner = document.getElementById('unpriced-banner');
     elements.unpricedSummaryBanner = document.getElementById('unpriced-summary-banner');

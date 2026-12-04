@@ -240,7 +240,58 @@ function haikuCacheBasis() {
   assert.equal(restored.mounts['card-haiku-subtext'].textContent, 'No Claude tokens without cache reads in this view');
 }
 
-({ splitModes, haikuShare, haikuCacheBasis })[scenario]();
+function spendDrivers() {
+  const window = {};
+  const context = vm.createContext({ window });
+  for (const name of ['utils', 'analytics']) vm.runInContext(fs.readFileSync(`${jsDir}/${name}.js`, 'utf8'), context);
+  const ctx = { driversSubtitle: {}, driversContent: {}, comparisonContent: {} };
+  const fixture = [
+    ['A', 15.0049, 3], ['B', 8.0049, 0], ['C', 0, 6.001],
+    ['D', 5.0049, 1], ['E', 4.0049, 1], ['F', 3.0049, 1],
+    ['G', 1.25, 1], ['H', 1.004, 1], ['I', 1.002, 1],
+  ];
+  const render = (rows) => {
+    const current = rows.reduce((sum, row) => sum + row[1], 0);
+    const previous = rows.reduce((sum, row) => sum + row[2], 0);
+    ctx.models = rows.filter(([, now]) => now).map(([model, cost]) => ({
+      key: `codex|${model}`, model, tool: 'codex', est_cost_cached_usd: cost,
+    }));
+    window.DashboardAnalytics.updateAnalytics({ comparison: {
+      label: 'previous 30 days', current: { cost_cached_usd: current },
+      previous: { cost_cached_usd: previous, models: rows.filter(([, , before]) => before).map(([model, , cost]) => ({
+        key: `codex|${model}`, model, tool: 'codex', cost_cached_usd: cost,
+      })) },
+      delta: { cost_cached_usd: current - previous },
+    } }, {}, ctx);
+    return ctx.driversContent.innerHTML || '';
+  };
+  const markup = render(fixture);
+  assert.equal(ctx.driversSubtitle.textContent, 'Change in estimated cost by model, compared with the previous 30 days');
+  assert.deepEqual([...markup.matchAll(/class="drivers__name">([A-Z])</g)].map((match) => match[1]), ['A', 'B', 'C', 'D', 'E', 'F']);
+  assert.match(markup, /3 other models/);
+  assert.match(markup, /new this period[\s\S]*?drivers__before">–</);
+  assert.match(markup, /not used this period[\s\S]*?class="cell-num">–</);
+  assert.match(markup, /drivers__bar--increase" style="width:50%"/);
+  assert.match(markup, /drivers__bar--decrease/);
+  assert.doesNotMatch(markup, /data-model-key/);
+  function checkTotal(html) {
+    const displayed = (amount) => Number(amount.replace(/[\$,]/g, '').replace('−', '-'));
+    const deltas = [...html.matchAll(/class="drivers__amount">([^<]+)</g)].map((match) => displayed(match[1]));
+    const delta = deltas.pop();
+    assert.equal(Math.round(deltas.reduce((sum, number) => sum + number, 0) * 100), Math.round(delta * 100));
+    const [current, before] = [...ctx.comparisonContent.innerHTML.matchAll(/class="cell-num[^\"]*">(\$[^<]+)</g)];
+    const footer = html.split('<tfoot>')[1];
+    assert.ok(footer.includes(current[1]) && footer.includes(before[1]));
+  }
+  checkTotal(markup);
+  checkTotal(render(fixture.slice(0, 6)));
+  assert.match(render([['A', 1.004, 1]]), /Spend by model didn't change\./);
+  window.DashboardAnalytics.updateAnalytics({ comparison: null }, {}, ctx);
+  assert.match(ctx.driversContent.innerHTML, /All time has no previous period/);
+  assert.doesNotMatch(ctx.driversContent.innerHTML, /<table/);
+}
+
+({ splitModes, haikuShare, haikuCacheBasis, spendDrivers })[scenario]();
 """
 
 
@@ -265,3 +316,7 @@ def test_haiku_readout_excludes_other_providers_and_breaks_the_sparkline() -> No
 
 def test_haiku_cache_toggle_updates_daily_and_total_share_and_persists() -> None:
     _run_dashboard_harness("haikuCacheBasis")
+
+
+def test_spend_drivers_render_statuses_and_reconcile_visible_amounts() -> None:
+    _run_dashboard_harness("spendDrivers")

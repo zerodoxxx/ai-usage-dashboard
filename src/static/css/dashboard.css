@@ -1720,6 +1720,79 @@ th[aria-sort="ascending"] .model-sort__chevron {
 .comparison-positive,
 .comparison-negative { color: var(--ink); }
 
+.drivers .drivers__model {
+  min-width: 104px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.drivers__tool {
+  display: block;
+  margin-left: 12px;
+  color: var(--ink-3);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.drivers__change {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.drivers__amount { min-inline-size: 7ch; }
+
+.drivers__track {
+  position: relative;
+  flex: 0 0 160px;
+  height: 16px;
+}
+
+.drivers__track::before {
+  position: absolute;
+  z-index: 1;
+  inset: 0 auto 0 50%;
+  width: 1px;
+  background: var(--line-strong);
+  content: '';
+}
+
+.drivers__bar {
+  position: absolute;
+  top: 4px;
+  height: 8px;
+}
+
+.drivers__bar--increase {
+  left: 50%;
+  border-radius: 0 3px 3px 0;
+  background: var(--money);
+}
+
+.drivers__bar--decrease {
+  right: 50%;
+  border-radius: 3px 0 0 3px;
+  background: var(--money-3);
+}
+
+.drivers .drivers__remainder > * { color: var(--ink-3); }
+
+.drivers tfoot th,
+.drivers tfoot td {
+  position: static;
+  border-top: 1px solid var(--line-strong);
+  border-bottom: 0;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+@media (max-width: 767px) {
+  .drivers .drivers__before { display: none; }
+  .drivers__track { flex-basis: 64px; }
+}
+
 /* ---------------------------------------------------------------- toasts */
 
 .toast-container {
