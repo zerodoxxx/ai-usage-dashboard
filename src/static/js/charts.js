@@ -15,6 +15,8 @@
   const EMPTY_TEXT = 'No usage in this period';
   const METRIC_STORAGE_KEY = 'aiud.heatmapMetric';
   const HEATMAP_METRICS = ['cost', 'tokens', 'calls'];
+  const HAIKU_BASIS_STORAGE_KEY = 'aiud.haikuShareCache';
+  const HAIKU_BASES = ['include', 'exclude'];
   const SPLIT_STORAGE_KEY = 'aiud.splitMode';
   const SPLIT_MODES = {
     'cost-tool': { title: 'Cost by tool', description: 'Estimated cost split by tool', metric: 'cost' },
@@ -68,6 +70,8 @@
   let donutFocus = null;
   let splitMode = 'cost-tool';
   let lastDonutPayload = { data: {}, ctx: {} };
+  let haikuBasis = 'include';
+  let lastHaikuPayload = {};
   let focusedDays = null;
   let focusedTotals = null;
   let totalHeatmapCells = [];
@@ -2032,19 +2036,19 @@
     renderHeatmap();
   }
 
-  function loadHeatmapMetric() {
+  function loadChartChoice(key, choices, fallback) {
     try {
-      const stored = window.localStorage.getItem(METRIC_STORAGE_KEY);
-      if (HEATMAP_METRICS.includes(stored)) return stored;
+      const stored = window.localStorage.getItem(key);
+      if (choices.includes(stored)) return stored;
     } catch {
       /* storage can be blocked */
     }
-    return 'cost';
+    return fallback;
   }
 
-  function saveHeatmapMetric(metric) {
+  function saveChartChoice(key, value) {
     try {
-      window.localStorage.setItem(METRIC_STORAGE_KEY, metric);
+      window.localStorage.setItem(key, value);
     } catch {
       /* storage can be blocked */
     }
@@ -2061,7 +2065,7 @@
   function setHeatmapMetric(metric, { persist = true } = {}) {
     if (!HEATMAP_METRICS.includes(metric)) return;
     heatmapState.metric = metric;
-    if (persist) saveHeatmapMetric(metric);
+    if (persist) saveChartChoice(METRIC_STORAGE_KEY, metric);
     const group = byId('heatmap-metric');
     if (group) syncSegmentedControl(group, 'metric', metric);
     guard('renderHeatmap', renderHeatmap);
@@ -2092,28 +2096,22 @@
     });
   }
 
-  function loadSplitMode() {
-    try {
-      const stored = window.localStorage.getItem(SPLIT_STORAGE_KEY);
-      if (Object.hasOwn(SPLIT_MODES, stored)) return stored;
-    } catch {
-      /* storage can be blocked */
-    }
-    return 'cost-tool';
-  }
-
   function setSplitMode(mode) {
     if (!Object.hasOwn(SPLIT_MODES, mode) || mode === splitMode) return;
     splitMode = mode;
-    try {
-      window.localStorage.setItem(SPLIT_STORAGE_KEY, mode);
-    } catch {
-      /* storage can be blocked */
-    }
+    saveChartChoice(SPLIT_STORAGE_KEY, mode);
     syncSegmentedControl(byId('split-mode'), 'mode', mode);
     hideTooltip();
     const { data, ctx } = lastDonutPayload;
     guard('chart-cost-by-tool', () => updateDonutChart(data, ctx, latestFocus, true));
+  }
+
+  function setHaikuBasis(basis) {
+    if (!HAIKU_BASES.includes(basis) || basis === haikuBasis) return;
+    haikuBasis = basis;
+    saveChartChoice(HAIKU_BASIS_STORAGE_KEY, basis);
+    syncSegmentedControl(byId('haiku-basis'), 'basis', basis);
+    guard('readout-haiku', () => updateHaikuShare(lastHaikuPayload));
   }
 
   /* ------------------------------------------------------------------ sparklines */
@@ -2158,17 +2156,24 @@
     mount.innerHTML = `<svg class="spark-svg spark-svg--${token}" width="${SPARK_WIDTH}" height="${SPARK_HEIGHT}" viewBox="0 0 ${SPARK_WIDTH} ${SPARK_HEIGHT}" aria-hidden="true" focusable="false">${target}${area}${stroke}<circle cx="${lastX}" cy="${lastY}" r="2.5" fill="currentColor"></circle></svg>`;
   }
 
-  function haikuDays(data) {
+  function shareTokens(row, excludeCache) {
+    return num(row?.total_tokens) - (excludeCache ? num(row?.cached_input) : 0);
+  }
+
+  function haikuDays(data, excludeCache) {
     const dayCount = data.timeline?.length || 0;
     const series = Object.entries(data.timeline_by_model || {}).map(([key, values]) => ({
       tier: utils().modelTier(data.model_index?.[key]?.model), values,
     })).filter(({ tier }) => tier);
-    return Array.from({ length: Math.min(dayCount, SPARK_POINTS) }, (_, offset) => {
-      const index = Math.max(dayCount - SPARK_POINTS, 0) + offset;
+    const start = Math.max(dayCount - SPARK_POINTS, 0);
+    if (excludeCache && series.some(({ values }) => values.length < dayCount
+      || values.slice(start, dayCount).some((day) => !Number.isInteger(day?.cached_input)))) return [];
+    return Array.from({ length: dayCount - start }, (_, offset) => {
+      const index = start + offset;
       let haiku = 0;
       let claude = 0;
       for (const { tier, values } of series) {
-        const tokens = num(values[index]?.total_tokens);
+        const tokens = shareTokens(values[index], excludeCache);
         claude += tokens;
         if (tier === 'haiku') haiku += tokens;
       }
@@ -2179,12 +2184,17 @@
   function updateHaikuShare(data) {
     const value = byId('readout-haiku');
     if (!value) return;
+    lastHaikuPayload = data;
+    const excludeCache = haikuBasis === 'exclude';
     const { modelTier, formatCompactNumber, HAIKU_TARGET } = utils();
     const models = data.models || [];
     const tiers = { haiku: 0, sonnet: 0, opus: 0, claude: 0 };
+    let claudeTokens = 0;
     models.forEach((model) => {
       const tier = modelTier(model.model);
-      if (tier) tiers[tier] += num(model.total_tokens);
+      if (!tier) return;
+      claudeTokens += num(model.total_tokens);
+      tiers[tier] += shareTokens(model, excludeCache);
     });
     const total = Object.values(tiers).reduce((sum, tokens) => sum + tokens, 0);
     const row = value.closest('.readout__row');
@@ -2196,6 +2206,7 @@
       const hasUsage = data.summary?.call_count || data.summary?.total_tokens || models.length;
       value.textContent = '–';
       sub.textContent = hasUsage ? 'No Claude tokens in this view' : 'No data yet';
+      if (excludeCache && claudeTokens > 0) sub.textContent = 'No Claude tokens without cache reads in this view';
       row.removeAttribute('title');
       breakdown.textContent = '';
     } else {
@@ -2203,14 +2214,16 @@
       const [min, max] = band.map((threshold) => threshold * 100);
       const status = Number(rounded) < min ? 'below' : Number(rounded) > max ? 'above' : 'within';
       const labels = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', claude: 'Other Claude' };
-      const details = Object.entries(tiers).filter(([, tokens]) => tokens > 0)
+      let details = Object.entries(tiers).filter(([, tokens]) => tokens > 0)
         .map(([tier, tokens]) => `${labels[tier]} ${formatCompactNumber(tokens)}`).join(', ');
+      const basis = excludeCache ? 'Of Claude tokens without cache reads' : 'Of all Claude tokens';
+      if (excludeCache) details += ' (without cache reads)';
       value.textContent = `${rounded}%`;
-      sub.textContent = `Of Claude tokens, ${status} the ${min}–${max}% target`;
+      sub.textContent = `${basis}, ${status} the ${min}–${max}% target`;
       row.setAttribute('title', details);
       breakdown.textContent = details;
     }
-    renderSparkline(byId('sparkline-haiku'), total > 0 ? haikuDays(data) : [], 'tokens', { max: 1, band, gaps: true });
+    renderSparkline(byId('sparkline-haiku'), total > 0 ? haikuDays(data, excludeCache) : [], 'tokens', { max: 1, band, gaps: true });
   }
 
   function updateSparklines(data) {
@@ -2471,11 +2484,13 @@
     readPalette();
     applyChartDefaults();
     observeSections();
-    heatmapState.metric = loadHeatmapMetric();
+    heatmapState.metric = loadChartChoice(METRIC_STORAGE_KEY, HEATMAP_METRICS, 'cost');
     bindSegmentedControl(byId('heatmap-metric'), 'metric', heatmapState.metric, setHeatmapMetric);
-    splitMode = loadSplitMode();
+    splitMode = loadChartChoice(SPLIT_STORAGE_KEY, Object.keys(SPLIT_MODES), 'cost-tool');
     syncSplitHeading();
     bindSegmentedControl(byId('split-mode'), 'mode', splitMode, setSplitMode);
+    haikuBasis = loadChartChoice(HAIKU_BASIS_STORAGE_KEY, HAIKU_BASES, 'include');
+    bindSegmentedControl(byId('haiku-basis'), 'basis', haikuBasis, setHaikuBasis);
     document.addEventListener('themechange', refreshTheme);
     try {
       const scheme = window.matchMedia('(prefers-color-scheme: dark)');

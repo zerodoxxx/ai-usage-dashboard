@@ -15,11 +15,11 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const [jsDir, scenario] = process.argv.slice(1);
 
-function chartHarness(initialMode, { spark = false } = {}) {
+function chartHarness(initialMode, { spark = false, basis } = {}) {
   const mounts = {};
   const tasks = [];
   const drawn = [];
-  const stored = new Map([['aiud.splitMode', initialMode]]);
+  const stored = new Map([['aiud.splitMode', initialMode], ['aiud.haikuShareCache', basis]]);
   function element(fields = {}) {
     const handlers = {};
     const attributes = {};
@@ -53,6 +53,9 @@ function chartHarness(initialMode, { spark = false } = {}) {
   const buttons = ['cost-tool', 'tokens-tool', 'tokens-model'].map((mode) => element({
     dataset: { mode }, closest() { return this; }, focus() { this.focused = true; },
   }));
+  const basisButtons = ['include', 'exclude'].map((basis) => element({
+    dataset: { basis }, closest() { return this; }, focus() { this.focused = true; },
+  }));
   for (const id of ['donut-title', 'donut-subtitle', 'tool-donut-center', 'tool-donut-legend']) mounts[id] = element();
   mounts['split-mode'] = element({ querySelectorAll: () => buttons, contains: (node) => buttons.includes(node) });
   mounts['chart-cost-by-tool'] = element({ parentElement: frame, closest: () => frame });
@@ -60,6 +63,7 @@ function chartHarness(initialMode, { spark = false } = {}) {
     mounts['sparkline-burn'] = element({ parentElement: frame, closest: () => frame });
     for (const id of ['haiku-row', 'card-haiku-subtext', 'haiku-breakdown', 'sparkline-haiku']) mounts[id] = element();
     mounts['readout-haiku'] = element({ closest: () => mounts['haiku-row'] });
+    mounts['haiku-basis'] = element({ querySelectorAll: () => basisButtons, contains: (node) => basisButtons.includes(node) });
   }
   class Chart {
     static defaults = {
@@ -88,7 +92,7 @@ function chartHarness(initialMode, { spark = false } = {}) {
   });
   for (const name of ['utils', 'charts']) vm.runInContext(fs.readFileSync(`${jsDir}/${name}.js`, 'utf8'), context);
   return {
-    ...window, mounts, frame, buttons, stored, drawn,
+    ...window, mounts, frame, buttons, basisButtons, stored, drawn,
     click(index) { mounts['split-mode'].fire('click', { target: buttons[index] }); },
     flush() { while (tasks.length) tasks.shift()(); },
   };
@@ -172,7 +176,7 @@ function haikuShare() {
     [7000, '70.0%', 'within'], [7006, '70.1%', 'above']]) {
     render(tokens, 10);
     assert.equal(h.mounts['readout-haiku'].textContent, display);
-    assert.equal(h.mounts['card-haiku-subtext'].textContent, `Of Claude tokens, ${status} the 60–70% target`);
+    assert.equal(h.mounts['card-haiku-subtext'].textContent, `Of all Claude tokens, ${status} the 60–70% target`);
   }
   const row = h.mounts['haiku-row'];
   assert.equal(row.getAttribute('title'), h.mounts['haiku-breakdown'].textContent);
@@ -196,7 +200,47 @@ function haikuShare() {
   assert.equal(h.mounts['card-haiku-subtext'].textContent, 'No data yet');
 }
 
-({ splitModes, haikuShare })[scenario]();
+function haikuCacheBasis() {
+  const h = chartHarness(null, { spark: true, basis: 'invalid' });
+  const models = [{ model: 'Haiku', total_tokens: 8, cached_input: 2 },
+    { model: 'Claude Opus', total_tokens: 12, cached_input: 8 },
+    { model: 'Gemini', total_tokens: 100, cached_input: 0 }];
+  const payload = {
+    models, timeline: [{ date: '2026-09-01' }, { date: '2026-09-02' }],
+    model_index: { h: { model: 'Haiku' }, o: { model: 'Claude Opus' } },
+    timeline_by_model: {
+      h: [{ total_tokens: 4, cached_input: 0 }, { total_tokens: 4, cached_input: 2 }],
+      o: [{ total_tokens: 6, cached_input: 3 }, { total_tokens: 6, cached_input: 5 }],
+    },
+  };
+  h.DashboardCharts.updateCharts(payload);
+  h.flush();
+  assert.equal(h.mounts['readout-haiku'].textContent, '40.0%');
+  assert.deepEqual(h.basisButtons.map((button) => button.tabIndex), [0, -1]);
+  h.mounts['haiku-basis'].fire('keydown', { target: h.basisButtons[0], key: 'ArrowRight', preventDefault() {} });
+  assert.deepEqual(h.basisButtons.map((button) => button.tabIndex), [-1, 0]);
+  assert.equal(h.basisButtons[1].focused, true);
+  assert.equal(h.stored.get('aiud.haikuShareCache'), 'exclude');
+  assert.equal(h.mounts['readout-haiku'].textContent, '60.0%');
+  assert.equal(h.mounts['card-haiku-subtext'].textContent, 'Of Claude tokens without cache reads, within the 60–70% target');
+  assert.equal(h.mounts['haiku-breakdown'].textContent, 'Haiku 6, Opus 4 (without cache reads)');
+  assert.match(h.mounts['sparkline-haiku'].innerHTML, /points="3\.00,12\.50 93\.00,10\.50"/);
+
+  const restored = chartHarness(null, { spark: true, basis: h.stored.get('aiud.haikuShareCache') });
+  delete payload.timeline_by_model.h[0].cached_input;
+  restored.DashboardCharts.updateCharts(payload);
+  restored.flush();
+  assert.equal(restored.basisButtons[1].getAttribute('aria-checked'), 'true');
+  assert.equal(restored.mounts['readout-haiku'].textContent, '60.0%');
+  assert.equal(restored.mounts['sparkline-haiku'].innerHTML, '');
+
+  restored.DashboardCharts.updateCharts({ models: [{ model: 'Haiku', total_tokens: 12, cached_input: 12 }] });
+  restored.flush();
+  assert.equal(restored.mounts['readout-haiku'].textContent, '–');
+  assert.equal(restored.mounts['card-haiku-subtext'].textContent, 'No Claude tokens without cache reads in this view');
+}
+
+({ splitModes, haikuShare, haikuCacheBasis })[scenario]();
 """
 
 
@@ -217,3 +261,7 @@ def test_donut_split_modes_render_totals_and_model_groups() -> None:
 
 def test_haiku_readout_excludes_other_providers_and_breaks_the_sparkline() -> None:
     _run_dashboard_harness("haikuShare")
+
+
+def test_haiku_cache_toggle_updates_daily_and_total_share_and_persists() -> None:
+    _run_dashboard_harness("haikuCacheBasis")

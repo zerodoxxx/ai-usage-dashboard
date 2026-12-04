@@ -1039,7 +1039,7 @@ def _usage_model_key(
 
 
 def _blank_model_day() -> dict[str, Any]:
-    return {"total_tokens": 0, "call_count": 0, "cost_cached_usd": 0.0}
+    return {"total_tokens": 0, "call_count": 0, "cost_cached_usd": 0.0, "cached_input": 0}
 
 
 def _add_model_day(
@@ -1047,6 +1047,7 @@ def _add_model_day(
     model_key: str,
     date_key: str,
     total_tokens: int,
+    cached_input: int,
     call_count: int,
     cost: Mapping[str, float],
 ) -> None:
@@ -1056,6 +1057,7 @@ def _add_model_day(
     if row is None:
         row = days[date_key] = _blank_model_day()
     row["total_tokens"] += total_tokens
+    row["cached_input"] += cached_input
     row["call_count"] += call_count
     row["cost_cached_usd"] += float(cost.get("cost_cached_usd") or 0.0)
 
@@ -1528,7 +1530,7 @@ def _aggregate_usage_history(
             cost,
         )
         timeline_session_ids[date_key].add(session_key)
-        _add_model_day(model_days, model_key, date_key, total_tokens, call_count, cost)
+        _add_model_day(model_days, model_key, date_key, total_tokens, cached_input, call_count, cost)
 
         hour = when.hour
         weekday = when.weekday()
@@ -1649,7 +1651,8 @@ def _aggregate_usage_history(
         timeline_session_ids[date_key].add(session_key)
         _add_model_day(
             model_days, _usage_model_key(session, {}, tool), date_key,
-            _as_int(session.get("total_tokens")), _as_int(session.get("call_count")), session_cost,
+            _as_int(session.get("total_tokens")), _as_int(session.get("cached_input")),
+            _as_int(session.get("call_count")), session_cost,
         )
 
     for date_key, day in timeline_map.items():
@@ -2177,7 +2180,7 @@ def _build_heatmap_daily(
         )
         session_ids[date_key].add(session_key)
         if model_days is not None:
-            _add_model_day(model_days, model_key, date_key, total_tokens, call_count, cost)
+            _add_model_day(model_days, model_key, date_key, total_tokens, cached_input, call_count, cost)
         if model_index is not None:
             _add_model_metadata(model_index, model_key, model_tool)
 
@@ -2286,7 +2289,8 @@ def _build_heatmap_daily(
             if model_days is not None:
                 _add_model_day(
                     model_days, _usage_model_key(session, {}, tool), date_key,
-                    _as_int(session.get("total_tokens")), _as_int(session.get("call_count")), session_cost,
+                    _as_int(session.get("total_tokens")), _as_int(session.get("cached_input")),
+                    _as_int(session.get("call_count")), session_cost,
                 )
             if model_index is not None:
                 _add_model_metadata(model_index, _usage_model_key(session, {}, tool), model_tool)

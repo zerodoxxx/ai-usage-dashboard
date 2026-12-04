@@ -155,8 +155,14 @@
         </div>
         <div class="readout__row is-empty">
           <dt class="readout__label">Haiku share</dt>
-          <dd class="readout__sub" id="card-haiku-subtext">No data yet</dd>
-          <dd class="readout__value"><span id="readout-haiku" class="readout__num">–</span><span id="haiku-breakdown" class="visually-hidden"></span></dd>
+          <dd class="readout__sub readout__sub--with-control">
+            <span id="card-haiku-subtext">No data yet</span>
+            <span id="haiku-basis" class="seg seg--mini" role="radiogroup" aria-label="Cache reads in Haiku share">
+              <button type="button" class="seg__item" role="radio" data-basis="include" aria-checked="true" tabindex="0" title="Count cache reads">All</button>
+              <button type="button" class="seg__item" role="radio" data-basis="exclude" aria-checked="false" tabindex="-1" title="Leave out cache reads">No cache</button>
+            </span>
+          </dd>
+          <dd class="readout__value"><span id="readout-haiku" class="readout__num" aria-describedby="card-haiku-subtext">–</span><span id="haiku-breakdown" class="visually-hidden"></span></dd>
           <dd class="readout__spark"><div id="sparkline-haiku" class="spark" aria-hidden="true"></div></dd>
         </div>
         <div class="readout__row is-empty">

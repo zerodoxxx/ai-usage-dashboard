@@ -573,6 +573,14 @@ input[type="date"].control {
   box-shadow: var(--shadow-seg);
 }
 
+.seg--mini { padding: 2px; }
+
+.seg--mini .seg__item {
+  height: 18px;
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
 /* The topbar sits on the page background, where the track needs a hairline to read. */
 .topbar .seg {
   box-shadow: inset 0 0 0 1px var(--line);
@@ -922,6 +930,18 @@ input[type="date"].control {
   grid-row: 2;
   color: var(--ink-3);
   font-size: 12px;
+}
+
+.readout__sub--with-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+#readout-haiku {
+  display: inline-block;
+  min-inline-size: 6ch;
 }
 
 .readout__value {
@@ -2016,6 +2036,7 @@ th[aria-sort="ascending"] .model-sort__chevron {
 
 @media (max-width: 420px) {
   .tray__head--wrap > .tray__actions { flex-basis: 100%; }
+  .readout__sub--with-control > :first-child { flex-basis: 100%; }
 }
 
 @media (max-width: 360px) {
