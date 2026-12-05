@@ -55,6 +55,50 @@ def _session(
     )
 
 
+def test_cost_split_uses_selected_events_and_excludes_reported_cost(monkeypatch):
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
+    claude = _session("claude-code", "ttl-writes", [(TIE, None), (RECENT, 7.0)], model="claude-opus-4-6")
+    claude.events[0].usage = TokenUsage(
+        input_tokens=3_000_000, cached_input_tokens=2_000_000,
+        output_tokens=250_000, reasoning_output_tokens=100_000,
+        cache_write_tokens=1_000_000, cache_write_5m_tokens=250_000, cache_write_1h_tokens=500_000,
+    )
+    claude.usage = TokenUsage(
+        input_tokens=3_000_100, cached_input_tokens=2_000_000,
+        output_tokens=250_010, reasoning_output_tokens=100_000,
+        cache_write_tokens=1_000_000, cache_write_5m_tokens=250_000, cache_write_1h_tokens=500_000,
+    )
+    codex = _session("codex", "priced-codex", [(TIE, None)])
+    legacy_codex = _session("codex", "legacy-codex", [(TIE, None)])
+    legacy_codex.events.clear()
+    legacy_codex.usage = TokenUsage(input_tokens=300, cached_input_tokens=100, output_tokens=20)
+    unpriced = _session("antigravity", "missing-price", [(TIE, None)], model="projection-test-model")
+    write_usage_sessions("claude-code", [claude])
+    write_usage_sessions("codex", [codex, legacy_codex])
+    write_usage_sessions("antigravity", [unpriced])
+
+    options = {"include_cost_breakdown": True, "include_sessions": False}
+    claude_split = {"cache_read": 1.0, "cache_write": 8.125, "input": 5.0, "output": 6.25}
+    selected = aggregator.get_tool_usage("claude-code", time_range="custom", **CUSTOM_DATES, **options)["summary"]
+    assert selected["cost_split_usd"] == pytest.approx(claude_split)
+    assert selected["cost_cached_usd"] == pytest.approx(sum(claude_split.values()), abs=1e-6)
+    token_counts = ("cached_input", "cache_write", "uncached_input", "output")
+    assert sum(selected[key] for key in token_counts) == selected["total_tokens"]
+
+    codex_data = aggregator.get_tool_usage("codex", time_range="custom", **CUSTOM_DATES, **options)
+    codex_split = codex_data["summary"]["cost_split_usd"]
+    assert codex_split == pytest.approx({"cache_read": 0.000001, "cache_write": 0.0, "input": 0.00003, "output": 0.000015})
+    unpriced_split = aggregator.get_tool_usage("antigravity", **options)["summary"]["cost_split_usd"]
+    assert unpriced_split == dict.fromkeys(claude_split, 0.0)
+
+    full = aggregator.get_tool_usage(**options)["summary"]
+    assert full["cost_split_usd"] == pytest.approx({key: value + codex_split[key] for key, value in claude_split.items()})
+    assert full["cost_cached_usd"] - sum(full["cost_split_usd"].values()) == pytest.approx(7.0, abs=1e-6)
+    default = aggregator.get_tool_usage()
+    assert "cost_split_usd" not in default["summary"]
+    assert all("_cost_split_usd" not in session for session in default["sessions"])
+
+
 @pytest.fixture
 def seeded_store(monkeypatch):
     class Clock(datetime):

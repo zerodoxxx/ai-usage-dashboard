@@ -516,6 +516,212 @@
     if (row) row.classList.toggle('is-empty', Boolean(isEmpty));
   }
 
+  const SPLIT_COMPONENTS = [
+    { key: 'read', label: 'Cache reads', tokenField: 'cached_input', costField: 'cache_read' },
+    { key: 'write', label: 'Cache writes', tokenField: 'cache_write', costField: 'cache_write' },
+    { key: 'input', label: 'Input', tokenField: 'uncached_input', costField: 'input' },
+    { key: 'output', label: 'Output', tokenField: 'output', costField: 'output' },
+  ];
+
+  function finiteNumber(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  function allocateDisplayCents(rawCosts, targetUsd) {
+    const rawSum = rawCosts.reduce((sum, value) => sum + value, 0);
+    const formattedTotal = Math.max(0, targetUsd).toLocaleString('en-US', {
+      useGrouping: false,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    const targetCents = Math.round(Number(formattedTotal) * 100);
+    if (targetCents <= 0 || rawSum <= 0) return rawCosts.map(() => 0);
+
+    const parts = rawCosts.map((value, index) => {
+      if (value <= 0) return { index, cents: 0, remainder: -1 };
+      const exact = (value / rawSum) * targetCents;
+      const cents = Math.floor(exact);
+      return { index, cents, remainder: exact - cents };
+    });
+    let remaining = targetCents - parts.reduce((sum, part) => sum + part.cents, 0);
+    if (remaining > 0) {
+      const order = [...parts].sort((a, b) => b.remainder - a.remainder || a.index - b.index);
+      for (let i = 0; i < order.length && remaining > 0; i += 1) {
+        if (order[i].remainder < 0) continue;
+        order[i].cents += 1;
+        remaining -= 1;
+      }
+    } else if (remaining < 0) {
+      const order = [...parts].sort((a, b) => a.remainder - b.remainder || b.index - a.index);
+      for (let i = 0; i < order.length && remaining < 0; i += 1) {
+        if (order[i].cents <= 0) continue;
+        order[i].cents -= 1;
+        remaining += 1;
+      }
+    }
+    return parts.map((part) => part.cents);
+  }
+
+  function buildSplitTrack(trackModifier, items, total, valueKey, segPrefix, formatTitleValue) {
+    const track = document.createElement('div');
+    track.className = `split__track split__track--${trackModifier}`;
+    if (!(total > 0)) {
+      track.classList.add('split__track--empty');
+      return track;
+    }
+    items.forEach((item) => {
+      const raw = item[valueKey];
+      if (!(raw > 0)) return;
+      const seg = document.createElement('span');
+      seg.className = `split__seg split__seg--${segPrefix}-${item.key}`;
+      const percent = (raw / total) * 100;
+      seg.style.flexGrow = String(percent);
+      seg.title = `${item.label}: ${formatTitleValue(item)} (${percent.toFixed(1)}%)`;
+      track.appendChild(seg);
+    });
+    if (!track.children.length) track.classList.add('split__track--empty');
+    return track;
+  }
+
+  function updateMeterSplit(totals, { storeUnavailable, unpricedCount, totalCost }) {
+    const container = elements.meterSplit;
+    if (!container) return { hasUnattributedCost: false };
+
+    const hideSplit = () => {
+      container.hidden = true;
+      container.replaceChildren();
+      return { hasUnattributedCost: false };
+    };
+
+    if (storeUnavailable) return hideSplit();
+
+    const hasTokenFields = SPLIT_COMPONENTS.some(({ tokenField }) => finiteNumber(totals[tokenField]) !== null);
+    if (!hasTokenFields) return hideSplit();
+
+    const { formatUsd, formatCompactSig } = window.DashboardUtils;
+    const items = SPLIT_COMPONENTS.map((comp) => ({
+      ...comp,
+      tokens: Math.max(0, finiteNumber(totals[comp.tokenField]) ?? 0),
+      cost: 0,
+      costText: EMPTY_VALUE,
+    }));
+    const tokenTotal = items.reduce((sum, item) => sum + item.tokens, 0);
+    if (!(tokenTotal > 0)) return hideSplit();
+
+    const costSplitRaw = totals.cost_split_usd;
+    const hasCostSplit = Boolean(
+      costSplitRaw
+      && typeof costSplitRaw === 'object'
+      && !Array.isArray(costSplitRaw)
+      && SPLIT_COMPONENTS.some(({ costField }) => finiteNumber(costSplitRaw[costField]) !== null),
+    );
+
+    let attributableCostSum = 0;
+    if (hasCostSplit) {
+      items.forEach((item) => {
+        item.cost = Math.max(0, finiteNumber(costSplitRaw[item.costField]) ?? 0);
+      });
+      attributableCostSum = items.reduce((sum, item) => sum + item.cost, 0);
+    }
+
+    const reportedCostField = totals.cost_cached_usd !== undefined ? totals.cost_cached_usd : totals.total_cost_usd;
+    const reportedCost = Math.max(0, finiteNumber(reportedCostField) ?? totalCost);
+    const hasUnattributedCost = hasCostSplit && reportedCost > 0 && (reportedCost - attributableCostSum) > 1e-6;
+    const isUnpriced = unpricedCount > 0 || totals.cost_complete === false;
+
+    if (hasCostSplit && attributableCostSum > 0) {
+      const hasReportedTotal = finiteNumber(reportedCostField) !== null;
+      const targetUsd = !hasUnattributedCost && hasReportedTotal ? reportedCost : attributableCostSum;
+      const cents = allocateDisplayCents(items.map((item) => item.cost), targetUsd);
+      items.forEach((item, index) => {
+        item.costText = formatUsd(cents[index] / 100, 2);
+      });
+    } else if (hasCostSplit && !isUnpriced && !hasUnattributedCost) {
+      const zeroUsd = formatUsd(0, 2);
+      items.forEach((item) => {
+        item.costText = zeroUsd;
+      });
+    }
+
+    const bars = document.createElement('div');
+    bars.className = 'split__bars';
+    bars.setAttribute('aria-hidden', 'true');
+
+    const tokLabel = document.createElement('span');
+    tokLabel.className = 'split__label';
+    tokLabel.textContent = 'Tokens';
+    const tokTrack = buildSplitTrack(
+      'tokens',
+      items,
+      tokenTotal,
+      'tokens',
+      'tok',
+      (item) => `${formatCompactSig(item.tokens)} tokens`,
+    );
+
+    const costLabel = document.createElement('span');
+    costLabel.className = 'split__label';
+    costLabel.textContent = 'Cost';
+    const costTrack = buildSplitTrack(
+      'cost',
+      items,
+      hasCostSplit ? attributableCostSum : 0,
+      'cost',
+      'usd',
+      (item) => item.costText,
+    );
+
+    bars.append(tokLabel, tokTrack, costLabel, costTrack);
+
+    const key = document.createElement('ul');
+    key.className = 'split-key';
+    key.setAttribute('aria-label', 'Token and cost split');
+
+    items.forEach((item) => {
+      const li = document.createElement('li');
+      li.className = 'split-key__item';
+
+      const head = document.createElement('div');
+      head.className = 'split-key__head';
+
+      const swatches = document.createElement('span');
+      swatches.className = 'split-key__swatches';
+      swatches.setAttribute('aria-hidden', 'true');
+
+      const tokSwatch = document.createElement('span');
+      tokSwatch.className = `split-key__swatch split-key__swatch--tok-${item.key}`;
+      const usdSwatch = document.createElement('span');
+      usdSwatch.className = `split-key__swatch split-key__swatch--usd-${item.key}`;
+      swatches.append(tokSwatch, usdSwatch);
+
+      const name = document.createElement('span');
+      name.className = 'split-key__name';
+      name.textContent = item.label;
+      head.append(swatches, name);
+
+      const tokensEl = document.createElement('div');
+      tokensEl.className = 'split-key__tokens';
+      tokensEl.textContent = formatCompactSig(item.tokens);
+      const unit = document.createElement('span');
+      unit.className = 'visually-hidden';
+      unit.textContent = ' tokens';
+      tokensEl.appendChild(unit);
+
+      const costEl = document.createElement('div');
+      costEl.className = 'split-key__cost';
+      costEl.textContent = item.costText;
+
+      li.append(head, tokensEl, costEl);
+      key.appendChild(li);
+    });
+
+    container.replaceChildren(bars, key);
+    container.hidden = false;
+    return { hasUnattributedCost };
+  }
+
   /**
    * Update the drum register and the four readout rows. Only the register rolls;
    * the readout values are plain text.
@@ -530,7 +736,7 @@
     };
 
     const totalTokens = num(totals.total_tokens);
-    const totalCost = num(totals.cost_cached_usd);
+    const totalCost = num(totals.cost_cached_usd ?? totals.total_cost_usd);
     const uncachedCost = num(totals.cost_uncached_usd);
     const savings = num(totals.savings_usd);
     const cacheHitRate = num(totals.cache_hit_rate);
@@ -569,6 +775,8 @@
       }
     }
 
+    const splitState = updateMeterSplit(totals, { storeUnavailable, unpricedCount, totalCost });
+
     if (elements.cardSpendSubtext) {
       const lines = ['What this usage would cost at pay-as-you-go API rates.'];
       if (!hasUsage && !storeUnavailable) {
@@ -579,6 +787,7 @@
         lines.push(`Without caching ${formatUsd(uncachedCost)}.`);
       }
       if (unpricedCount > 0) lines.push('Some models have no catalog rate, so this total is partial.');
+      if (splitState.hasUnattributedCost) lines.push('Some costs can’t be attributed to token types.');
       elements.cardSpendSubtext.textContent = '';
       lines.forEach((line) => {
         const p = document.createElement('p');
@@ -1274,6 +1483,7 @@
     elements.storeHealthBanner = document.getElementById('store-health-banner');
 
     elements.meterLabel = document.getElementById('meter-label');
+    elements.meterSplit = document.getElementById('meter-split');
     elements.cardSpendSubtext = document.getElementById('card-spend-subtext');
     elements.readoutBurn = document.getElementById('readout-burn');
     elements.readoutTokens = document.getElementById('readout-tokens');

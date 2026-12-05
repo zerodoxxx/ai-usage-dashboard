@@ -135,6 +135,7 @@
       });
       if (view && view !== 'full') query.set('view', view);
       if (!includeWindowBounds) query.set('include_window_bounds', 'false');
+      if (view === 'summary' && !includeWindowBounds) query.set('include_cost_breakdown', 'true');
       if (allowStale) query.set('allow_stale', 'true');
       if (timeRange === 'custom') {
         if (customRange && customRange.start) query.set('start', customRange.start);

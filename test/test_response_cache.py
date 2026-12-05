@@ -242,6 +242,68 @@ def test_dashboard_representation_revalidates_without_window_timestamp_churn(agg
         assert client.get(query).json()["analytics"]["window_end"] == aggregation_clock.current.isoformat()
 
 
+@pytest.mark.parametrize("opt_in_first", [False, True])
+def test_cost_breakdown_has_an_independent_cached_representation(monkeypatch, cached_usage, opt_in_first):
+    client, _ = cached_usage
+    real_usage = app_module.get_tool_usage
+
+    def usage_with_breakdown(*args, **kwargs):
+        include_cost_breakdown = kwargs.pop("include_cost_breakdown", False)
+        payload = real_usage(*args, **kwargs)
+        if include_cost_breakdown:
+            payload["summary"]["cost_split_usd"] = {
+                "cache_read": 0.1, "cache_write": 0.0, "input": 0.2, "output": 0.2,
+            }
+        return payload
+
+    monkeypatch.setattr(app_module, "get_tool_usage", usage_with_breakdown)
+    base = "/api/usage?tool=codex&time_range=all&view=summary"
+    opted_in = f"{base}&include_cost_breakdown=true"
+    urls = (opted_in, base) if opt_in_first else (base, opted_in)
+    responses = {url: client.get(url) for url in urls}
+    legacy, breakdown = responses[base], responses[opted_in]
+    assert legacy.status_code == breakdown.status_code == 200
+    assert "cost_split_usd" not in legacy.json()["summary"]
+    assert breakdown.json()["summary"]["cost_split_usd"]["cache_read"] == 0.1
+    assert legacy.headers["etag"] != breakdown.headers["etag"]
+    for url, response in responses.items():
+        assert client.get(url, headers={"If-None-Match": response.headers["etag"]}).status_code == 304
+    assert client.get(base, headers={"If-None-Match": breakdown.headers["etag"]}).status_code == 200
+    assert client.get(opted_in, headers={"If-None-Match": legacy.headers["etag"]}).status_code == 200
+    parameters = app_module.app.openapi()["paths"]["/api/usage"]["get"]["parameters"]
+    assert "include_cost_breakdown" not in {parameter["name"] for parameter in parameters}
+
+
+def test_cost_breakdown_stale_refresh_keeps_its_representation(monkeypatch, cached_usage):
+    client, _ = cached_usage
+    real_usage = app_module.get_tool_usage
+
+    def usage_with_breakdown(*args, **kwargs):
+        include_cost_breakdown = kwargs.pop("include_cost_breakdown", False)
+        payload = real_usage(*args, **kwargs)
+        if include_cost_breakdown:
+            payload["summary"]["cost_split_usd"] = {"input": payload["summary"]["cost_cached_usd"]}
+        return payload
+
+    monkeypatch.setattr(app_module, "get_tool_usage", usage_with_breakdown)
+    query = "tool=codex&time_range=all&view=summary&include_cost_breakdown=true"
+    before = _usage(client, query)
+    write_usage_sessions("codex", [_make_session(
+        "codex", "cache-breakdown", "Two", "gpt-6-luna",
+        input_tokens=2_000, cached_tokens=0, output_tokens=200, reported_cost=0.7,
+    )])
+    with _blocked_refresh(monkeypatch) as (started, release):
+        assert _usage(client, f"{query}&allow_stale=true") == before
+        assert started.wait(timeout=5)
+        job = _refresh_job()
+        release.set()
+        job.result(timeout=5)
+    after = _usage(client, query)
+    assert after["summary"]["cost_split_usd"]["input"] == after["summary"]["cost_cached_usd"]
+    assert after["summary"]["cost_cached_usd"] != before["summary"]["cost_cached_usd"]
+    assert "cost_split_usd" not in _usage(client, "tool=codex&time_range=all&view=summary")["summary"]
+
+
 def test_database_revision_evicts_aggregates_across_tool_views(monkeypatch, aggregation_clock):
     write_usage_sessions("codex", [_session_at("first", aggregation_clock.current)])
     aggregate = Mock(wraps=aggregator._aggregate_usage_history)

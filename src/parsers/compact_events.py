@@ -27,13 +27,14 @@ _TIME_DEPENDENT = 4
 _TIMED = 8
 _TTFT = 16
 _KIND_SHIFT = 5
+_MEMO_SPLIT = 128
 
 # Integer columns: input, cached, uncached, output, reasoning, total,
 # cache_write, cache_write_5m, cache_write_1h, call_count, tps_output, flags.
 _INT_STRIDE = 12
 # Float columns: tps_duration, ttft_seconds, then the memoized cached,
-# uncached and savings cost.
-_FLOAT_STRIDE = 5
+# uncached and savings cost, followed by the four cost split components.
+_FLOAT_STRIDE = 9
 
 
 def _int(value: Any) -> int:
@@ -108,6 +109,7 @@ class CompactUsageEvents(Sequence):
                 flags |= _TTFT | (_TTFT_KINDS.index(ttft[1]) << _KIND_SHIFT)
                 ttft_seconds = ttft[0]
             memo_cost = (nan, nan, nan)
+            memo_split = (0.0, 0.0, 0.0, 0.0)
             memo = row.get("_priced_cost")
             if memo is not None:
                 memo_catalog, memo_version, cost_time, cost = memo
@@ -121,6 +123,9 @@ class CompactUsageEvents(Sequence):
                     memo_cost = (
                         cost["cost_cached_usd"], cost["cost_uncached_usd"], cost["savings_usd"],
                     )
+                    if "_cost_split_usd" in cost:
+                        flags |= _MEMO_SPLIT
+                        memo_split = cost["_cost_split_usd"]
             ints.extend((
                 _int(row.get("input_tokens")), _int(row.get("cached_input_tokens")),
                 _int(row.get("uncached_input_tokens")), _int(row.get("output_tokens")),
@@ -128,7 +133,7 @@ class CompactUsageEvents(Sequence):
                 _int(row.get("cache_write_tokens")), _int(row.get("cache_write_5m_tokens")),
                 _int(row.get("cache_write_1h_tokens")), call_count, tps_output, flags,
             ))
-            floats.extend((duration, ttft_seconds, *memo_cost))
+            floats.extend((duration, ttft_seconds, *memo_cost, *memo_split))
             timestamps.append(row.get("timestamp"))
             model = row.get("model")
             models.append(sys.intern(model) if isinstance(model, str) else model)
@@ -185,7 +190,8 @@ class CompactUsageEvents(Sequence):
     ) -> dict[str, Any]:
         (input_tokens, cached, uncached, output, reasoning, total,
          cache_write, write_5m, write_1h, call_count, tps_output, flags) = ints
-        duration, ttft_seconds, cost_cached, cost_uncached, savings = floats
+        (duration, ttft_seconds, cost_cached, cost_uncached, savings,
+         cache_read_cost, cache_write_cost, input_cost, output_cost) = floats
         event: dict[str, Any] = {
             "input_tokens": input_tokens,
             "cached_input_tokens": cached,
@@ -208,15 +214,18 @@ class CompactUsageEvents(Sequence):
                 metadata["ttft_kind"] = _TTFT_KINDS[(flags >> _KIND_SHIFT) & 3]
             event["metadata"] = metadata
         if flags & _MEMO:
+            cost: dict[str, Any] = {
+                "cost_cached_usd": cost_cached,
+                "cost_uncached_usd": cost_uncached,
+                "savings_usd": savings,
+                "reported": bool(flags & _MEMO_REPORTED),
+            }
+            if flags & _MEMO_SPLIT:
+                cost["_cost_split_usd"] = (cache_read_cost, cache_write_cost, input_cost, output_cost)
             event["_priced_cost"] = (
                 self._pricing_catalog, self._pricing_version,
                 ((timestamp or self._fallback_time),) if flags & _TIME_DEPENDENT else None,
-                {
-                    "cost_cached_usd": cost_cached,
-                    "cost_uncached_usd": cost_uncached,
-                    "savings_usd": savings,
-                    "reported": bool(flags & _MEMO_REPORTED),
-                },
+                cost,
             )
         if self._reported and index in self._reported:
             (event["reported_cost_usd"], event["cost_uncached_usd"],

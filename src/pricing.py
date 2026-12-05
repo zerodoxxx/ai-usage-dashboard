@@ -1270,6 +1270,8 @@ def _calculate_with_rates(
     cache_creation: int | None = None,
     cache_write_5m: int | None = None,
     cache_write_1h: int | None = None,
+    *,
+    cost_split: list[float] | None = None,
 ) -> dict[str, float]:
     u_in, c_in, out = _token_count(uncached_input), _token_count(cached_input), _token_count(output)
     raw_writes = _token_count(cache_write)
@@ -1294,6 +1296,16 @@ def _calculate_with_rates(
 
     cost_cached = (u_in * rates.uncached_input + c_in * rates.cached_input + out * rates.output) / 1_000_000.0
     cost_cached += write_cost + creation_cost
+    rounded_cost = round(cost_cached, 6)
+    if cost_split is not None:
+        # Reconcile fractions of a microdollar without changing their relative weights.
+        scale = rounded_cost / cost_cached if cost_cached else 0.0
+        cost_split.extend((
+            c_in * rates.cached_input / 1_000_000.0 * scale,
+            (write_cost + creation_cost) * scale,
+            u_in * rates.uncached_input / 1_000_000.0 * scale,
+            out * rates.output / 1_000_000.0 * scale,
+        ))
 
     # The no-cache counterfactual prices every input token at the regular input
     # rate. Cache-write premiums therefore disappear, and expensive writes can
@@ -1301,7 +1313,7 @@ def _calculate_with_rates(
     total_input = u_in + c_in + generic_writes + generic_creations + writes_5m + writes_1h
     cost_uncached = (total_input * rates.uncached_input + out * rates.output) / 1_000_000.0
     return {
-        "cost_cached_usd": round(cost_cached, 6),
+        "cost_cached_usd": rounded_cost,
         "cost_uncached_usd": round(cost_uncached, 6),
         "savings_usd": round(cost_uncached - cost_cached, 6),
     }
@@ -1335,6 +1347,7 @@ def calculate_cost_strict(
     provider: str | None = None, cache_write: int | None = None, cache_creation: int | None = None,
     cache_write_5m: int | None = None, cache_write_1h: int | None = None,
     timestamp: Any = None, catalog: PricingCatalog | None = None,
+    include_cost_breakdown: bool = False,
 ) -> dict[str, Any]:
     """Calculate cost without fallback and include model-resolution status."""
     resolution = resolve_pricing_strict(model_name, provider, timestamp=timestamp, catalog=catalog)
@@ -1342,6 +1355,7 @@ def calculate_cost_strict(
     if resolution.rates is None:
         result.update({"cost_cached_usd": None, "cost_uncached_usd": None, "savings_usd": None})
     else:
+        cost_split: list[float] | None = [] if include_cost_breakdown else None
         result.update(_calculate_with_rates(
             resolution.rates,
             uncached_input,
@@ -1351,7 +1365,10 @@ def calculate_cost_strict(
             cache_creation,
             cache_write_5m,
             cache_write_1h,
+            cost_split=cost_split,
         ))
+        if cost_split is not None:
+            result["_cost_split_usd"] = tuple(cost_split)
     return result
 
 

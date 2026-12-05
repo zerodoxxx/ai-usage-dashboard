@@ -118,18 +118,19 @@ def test_dashboard_lifespan_retries_t3_antigravity_sync(tmp_path, monkeypatch) -
 
 
 def test_prewarm_usage_caches_prioritizes_the_dashboard_default(monkeypatch) -> None:
-    calls: list[tuple[str, str, bool, bool]] = []
+    calls: list[tuple[str, str, bool, bool, bool]] = []
 
     def get_usage_response(
         tool: str, time_range: str, *, include_sessions: bool = True, include_window_bounds: bool = True,
+        include_cost_breakdown: bool = False,
     ) -> bytes:
-        calls.append((tool, time_range, include_sessions, include_window_bounds))
+        calls.append((tool, time_range, include_sessions, include_window_bounds, include_cost_breakdown))
         return b"{}"
 
     monkeypatch.setattr(app_module, "_get_usage_response", get_usage_response)
     app_module._prewarm_usage_caches()
 
-    assert calls == [("all", "30d", False, False)]
+    assert calls == [("all", "30d", False, False, True)]
 
 
 def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
@@ -167,9 +168,12 @@ def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
 
     asyncio.run(run_lifespan())
     with TestClient(app_module.app) as client:
-        dashboard_response = client.get("/api/usage?tool=all&time_range=30d&view=summary&include_window_bounds=false")
-        response = client.get("/api/usage?view=summary&include_window_bounds=false")
+        dashboard_response = client.get(
+            "/api/usage?tool=all&time_range=30d&view=summary&include_window_bounds=false"
+            "&include_cost_breakdown=true"
+        )
         assert [call[2]["time_range"] for call in calls if call[0] == "get_tool_usage"] == ["30d"]
+        response = client.get("/api/usage?view=summary&include_window_bounds=false")
         all_time_response = client.get("/api/usage?time_range=all&view=summary")
     assert dashboard_response.status_code == 200
     dashboard_usage = dashboard_response.json()
@@ -179,12 +183,15 @@ def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
     usage = response.json()
     assert usage["time_range"] == "30d"
     assert usage["tool_costs"][0]["tool"] == "codex"
+    assert "cost_split_usd" not in usage["summary"]
+    assert "cost_split_usd" in dashboard_usage["summary"]
+    del dashboard_usage["summary"]["cost_split_usd"]
     assert usage == dashboard_usage
     assert all_time_response.status_code == 200
     all_time_usage = all_time_response.json()
     assert all_time_usage["time_range"] == "all"
     assert all_time_usage["summary"]["session_count"] == 1
-    assert [call[2]["time_range"] for call in calls if call[0] == "get_tool_usage"] == ["30d", "all"]
+    assert [call[2]["time_range"] for call in calls if call[0] == "get_tool_usage"] == ["30d", "30d", "all"]
 
 
 def test_dashboard_lifespan_skips_usage_prewarm_when_disabled(monkeypatch) -> None:
