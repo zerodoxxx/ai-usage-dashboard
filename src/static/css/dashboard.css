@@ -693,6 +693,9 @@ input[type="date"].control {
 .range-control {
   position: relative;
   flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .popover {
@@ -1994,9 +1997,6 @@ th[aria-sort="ascending"] .model-sort__chevron {
 
   .range-control {
     grid-area: range;
-    display: flex;
-    align-items: center;
-    gap: 4px;
     min-width: 0;
     justify-self: stretch;
     max-width: 100%;
