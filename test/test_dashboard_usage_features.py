@@ -743,10 +743,488 @@ function sharedSpendDrivers() {
   assert.deepEqual(driverStatuses(html), ['Multiple tools, not used this period', 'Multiple tools, new this period']);
 }
 
-({ splitModes, sharedModelLabels, sharedModelToolFocus, toolDailyFocus, sharedOtherModels, sharedSpendDrivers, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding, spendDriverSubcentRemainder,
+function meterHarness(responses) {
+  let textStore = new WeakMap();
+  function matchSelector(node, selector) {
+    if (selector.startsWith('.')) return node.classList.contains(selector.slice(1));
+    return false;
+  }
+  function makeEl(tag = 'div', fields = {}) {
+    const handlers = {};
+    const attributes = {};
+    const classes = new Set();
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: '',
+      hidden: false,
+      title: '',
+      style: {},
+      dataset: {},
+      children: [],
+      attributes,
+      get className() {
+        return [...classes].join(' ');
+      },
+      set className(val) {
+        classes.clear();
+        String(val || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));
+      },
+      get textContent() {
+        const own = textStore.get(this) || '';
+        return own + this.children.map((c) => c.textContent).join('');
+      },
+      set textContent(val) {
+        this.children = [];
+        textStore.set(this, val == null ? '' : String(val));
+      },
+      append(...nodes) {
+        for (const n of nodes) this.children.push(n);
+      },
+      appendChild(node) {
+        this.children.push(node);
+        return node;
+      },
+      replaceChildren(...nodes) {
+        this.children = [...nodes];
+        textStore.set(this, '');
+      },
+      querySelector(sel) {
+        for (const child of this.children) {
+          if (matchSelector(child, sel)) return child;
+          const found = child.querySelector(sel);
+          if (found) return found;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        for (const child of this.children) {
+          if (matchSelector(child, sel)) out.push(child);
+          out.push(...child.querySelectorAll(sel));
+        }
+        return out;
+      },
+      closest() { return null; },
+      contains() { return false; },
+      hasAttribute(name) { return name in attributes; },
+      getAttribute(name) { return attributes[name]; },
+      setAttribute(name, value) { attributes[name] = String(value); },
+      removeAttribute(name) { delete attributes[name]; },
+      addEventListener(type, fn) { (handlers[type] ||= []).push(fn); },
+      fire(type, event = {}) { (handlers[type] || []).forEach((fn) => fn(event)); },
+      focus() {},
+      classList: {
+        add(name) { classes.add(name); },
+        remove(name) { classes.delete(name); },
+        contains(name) { return classes.has(name); },
+        toggle(name, add) {
+          if (add === undefined ? !classes.has(name) : add) classes.add(name);
+          else classes.delete(name);
+        },
+      },
+      ...fields,
+    };
+    return el;
+  }
+
+  const radios = ['all', 'claude-code'].map((tool, i) => makeEl('button', {
+    attributes: { 'data-tool': tool, 'aria-checked': i === 0 ? 'true' : 'false' },
+    getAttribute(name) { return this.attributes[name]; },
+    setAttribute(name, value) { this.attributes[name] = String(value); },
+  }));
+  const mounts = {
+    'tool-filter': makeEl('div', { querySelectorAll: (sel) => sel === '[role="radio"]' ? radios : [] }),
+    'time-range-select': makeEl('select', {
+      value: 'month',
+      options: [
+        { value: 'month', textContent: 'This month' },
+        { value: '7d', textContent: 'Past 7 days' },
+      ],
+    }),
+    'meter-label': makeEl('p'),
+    'odo-total-cost': makeEl('div'),
+    'meter-split': makeEl('div', { hidden: true }),
+    'card-spend-subtext': makeEl('div'),
+    'store-health-banner': makeEl('div', { hidden: true }),
+    'unpriced-summary-banner': makeEl('div', { hidden: true }),
+    'readout-burn': makeEl('span'),
+    'readout-tokens': makeEl('span'),
+    'readout-rate': makeEl('span'),
+    'readout-calls': makeEl('span'),
+    'card-burn-subtext': makeEl('dd'),
+    'card-tokens-subtext': makeEl('dd'),
+    'card-rate-subtext': makeEl('dd'),
+    'card-calls-subtext': makeEl('dd'),
+  };
+
+  const odometerCalls = [];
+  class RollingOdometer {
+    boot(val) { odometerCalls.push(['boot', val]); }
+    update(val) { odometerCalls.push(['update', val]); }
+  }
+
+  let reqIndex = 0;
+  const requests = [];
+  const window = {
+    scrollY: 0,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener() {},
+    DashboardApi: {
+      async requestUsage(tool, timeRange, isUserInitiated) {
+        requests.push({ tool, timeRange, isUserInitiated });
+        const next = responses[reqIndex++];
+        return { status: 'ok', data: next };
+      },
+      async fetchPricing() { return {}; },
+      updatePricingStatus() {},
+    },
+    DashboardAnalytics: { updateAnalytics() {} },
+    DashboardTables: { renderModelLedger() {}, renderModelTable() {}, renderSessionsTable() {} },
+    DashboardCharts: { updateCharts() {} },
+  };
+  const document = {
+    readyState: 'complete',
+    documentElement: makeEl('html'),
+    body: makeEl('body'),
+    addEventListener() {},
+    dispatchEvent() {},
+    getElementById: (id) => mounts[id] || null,
+    querySelectorAll: () => [],
+    createElement: (tag) => makeEl(tag),
+  };
+  const context = vm.createContext({
+    window, document, console, Date, Promise, URLSearchParams,
+    setTimeout, clearTimeout, RollingOdometer,
+    CustomEvent: class CustomEvent { constructor(type) { this.type = type; } },
+  });
+  for (const name of ['utils', 'dashboard']) {
+    vm.runInContext(fs.readFileSync(`${jsDir}/${name}.js`, 'utf8'), context);
+  }
+
+  async function flush() {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  return {
+    mounts, radios, requests, odometerCalls, flush,
+    async selectTool(index) {
+      radios[index].fire('click');
+      await flush();
+    },
+    async selectRange(value) {
+      mounts['time-range-select'].value = value;
+      mounts['time-range-select'].fire('change', { target: { value } });
+      await flush();
+    },
+    split() { return mounts['meter-split']; },
+    noteLines() { return mounts['card-spend-subtext'].children.map((p) => p.textContent); },
+  };
+}
+
+async function meterSplitFilterRefreshes() {
+  const h = meterHarness([
+    {
+      summary: {
+        total_tokens: 1000000,
+        cached_input: 500000,
+        cache_write: 100000,
+        uncached_input: 300000,
+        output: 100000,
+        reasoning_output: 40000,
+        cost_cached_usd: 1.00,
+        cost_complete: true,
+        unpriced_model_count: 0,
+        call_count: 10,
+        session_count: 2,
+        cost_split_usd: { cache_read: 0.25, cache_write: 0.15, input: 0.40, output: 0.20 },
+      },
+    },
+    {
+      summary: {
+        total_tokens: 2500,
+        cached_input: 0,
+        cache_write: 2000,
+        uncached_input: 0,
+        output: 500,
+        cost_cached_usd: 0.01,
+        cost_complete: true,
+        unpriced_model_count: 0,
+        call_count: 2,
+        session_count: 1,
+        cost_split_usd: { cache_read: 0, cache_write: 0.004, input: 0, output: 0.006 },
+      },
+    },
+    {
+      summary: {
+        total_tokens: 0,
+        cached_input: 0,
+        cache_write: 0,
+        uncached_input: 0,
+        output: 0,
+        cost_cached_usd: 0,
+        cost_complete: true,
+        unpriced_model_count: 0,
+        call_count: 0,
+        session_count: 0,
+      },
+    },
+  ]);
+  await h.flush();
+
+  assert.deepEqual(h.odometerCalls[0], ['boot', 1]);
+  const split = h.split();
+  assert.equal(split.hidden, false);
+
+  const bars = split.querySelector('.split__bars');
+  assert.ok(bars, 'bars container exists');
+  assert.equal(bars.getAttribute('aria-hidden'), 'true');
+  assert.equal(bars.getAttribute('tabindex'), undefined);
+
+  const tokSegs = split.querySelector('.split__track--tokens').children;
+  assert.deepEqual(tokSegs.map((s) => s.className), [
+    'split__seg split__seg--tok-read',
+    'split__seg split__seg--tok-write',
+    'split__seg split__seg--tok-input',
+    'split__seg split__seg--tok-output',
+  ]);
+  assert.deepEqual(tokSegs.map((s) => Number(s.style.flexGrow)), [50, 10, 30, 10]);
+  assert.match(tokSegs[0].title, /Cache reads.*500K.*50\.0%/);
+  assert.match(tokSegs[1].title, /Cache writes.*100K.*10\.0%/);
+  assert.match(tokSegs[2].title, /Input.*300K.*30\.0%/);
+  assert.match(tokSegs[3].title, /Output.*100K.*10\.0%/);
+
+  const costSegs = split.querySelector('.split__track--cost').children;
+  assert.deepEqual(costSegs.map((s) => s.className), [
+    'split__seg split__seg--usd-read',
+    'split__seg split__seg--usd-write',
+    'split__seg split__seg--usd-input',
+    'split__seg split__seg--usd-output',
+  ]);
+  assert.deepEqual(costSegs.map((s) => Number(s.style.flexGrow)), [25, 15, 40, 20]);
+  assert.match(costSegs[0].title, /Cache reads.*\$0\.25.*25\.0%/);
+
+  const key = split.querySelector('.split-key');
+  assert.equal(key.tagName, 'UL');
+  assert.equal(key.getAttribute('aria-label'), 'Token and cost split');
+  const items = key.querySelectorAll('.split-key__item');
+  assert.equal(items.length, 4);
+  assert.deepEqual(items.map((el) => el.querySelector('.split-key__name').textContent),
+    ['Cache reads', 'Cache writes', 'Input', 'Output']);
+  assert.deepEqual(items.map((el) => el.querySelector('.split-key__tokens').textContent),
+    ['500K tokens', '100K tokens', '300K tokens', '100K tokens']);
+  assert.deepEqual(items.map((el) => el.querySelector('.split-key__cost').textContent),
+    ['$0.25', '$0.15', '$0.40', '$0.20']);
+  assert.doesNotMatch(split.textContent, /reasoning/i);
+
+  // Filter refresh #1: zero segments strictly omitted, legend items remain stable
+  await h.selectTool(1);
+  assert.deepEqual(h.odometerCalls[1], ['update', 0.01]);
+  assert.equal(split.hidden, false);
+  const tokSegs2 = split.querySelector('.split__track--tokens').children;
+  assert.deepEqual(tokSegs2.map((s) => s.className), [
+    'split__seg split__seg--tok-write',
+    'split__seg split__seg--tok-output',
+  ]);
+  assert.deepEqual(tokSegs2.map((s) => Number(s.style.flexGrow)), [80, 20]);
+  const costSegs2 = split.querySelector('.split__track--cost').children;
+  assert.deepEqual(costSegs2.map((s) => s.className), [
+    'split__seg split__seg--usd-write',
+    'split__seg split__seg--usd-output',
+  ]);
+  assert.deepEqual(costSegs2.map((s) => Number(s.style.flexGrow)), [40, 60]);
+  const items2 = split.querySelectorAll('.split-key__item');
+  assert.deepEqual(items2.map((el) => el.querySelector('.split-key__tokens').textContent),
+    ['0 tokens', '2.00K tokens', '0 tokens', '500 tokens']);
+  assert.deepEqual(items2.map((el) => el.querySelector('.split-key__cost').textContent),
+    ['$0.00', '$0.00', '$0.00', '$0.01']);
+
+  // Filter refresh #2: empty period hides split and clears stale children
+  await h.selectRange('7d');
+  assert.equal(split.hidden, true);
+  assert.equal(split.children.length, 0);
+}
+
+async function meterSplitDisplayCents() {
+  const h = meterHarness([
+    {
+      summary: {
+        cached_input: 100, cache_write: 100, uncached_input: 100, output: 0,
+        cost_cached_usd: 1.00, cost_complete: true, unpriced_model_count: 0,
+        cost_split_usd: { cache_read: 0.334, cache_write: 0.333, input: 0.333, output: 0 },
+      },
+    },
+    {
+      summary: {
+        cached_input: 10, cache_write: 10, uncached_input: 10, output: 0,
+        cost_cached_usd: 0.012, cost_complete: true, unpriced_model_count: 0,
+        cost_split_usd: { cache_read: 0.004, cache_write: 0.004, input: 0.004, output: 0 },
+      },
+    },
+    {
+      summary: {
+        cached_input: 10, cache_write: 10, uncached_input: 10, output: 10,
+        cost_cached_usd: 1.005, cost_complete: true, unpriced_model_count: 0,
+        cost_split_usd: { cache_read: 0.25125, cache_write: 0.25125, input: 0.25125, output: 0.25125 },
+      },
+    },
+  ]);
+  await h.flush();
+  const costs = () => h.split().querySelectorAll('.split-key__cost').map((el) => el.textContent);
+  assert.deepEqual(costs(), ['$0.34', '$0.33', '$0.33', '$0.00']);
+
+  await h.selectTool(1);
+  assert.deepEqual(costs(), ['$0.01', '$0.00', '$0.00', '$0.00']);
+  const costWeights = h.split().querySelector('.split__track--cost').children.map((s) => Number(s.style.flexGrow));
+  assert.equal(costWeights.length, 3);
+  assert.ok(costWeights.every((weight) => Math.abs(weight - 100 / 3) < 1e-9));
+
+  await h.selectRange('7d');
+  assert.deepEqual(costs(), ['$0.26', '$0.25', '$0.25', '$0.25']);
+}
+
+async function meterSplitProviderAdjustment() {
+  const h = meterHarness([
+    {
+      summary: {
+        total_tokens: 500, uncached_input: 500, cost_cached_usd: 3,
+        cost_complete: true, unpriced_model_count: 0, call_count: 1,
+        cost_split_usd: { cache_read: 0, cache_write: 0, input: 5, output: 0 },
+      },
+    },
+    {
+      summary: {
+        total_tokens: 500, uncached_input: 500, cost_cached_usd: -1,
+        cost_complete: true, unpriced_model_count: 0, call_count: 1,
+        cost_split_usd: { cache_read: 0, cache_write: 0, input: 5, output: 0 },
+      },
+    },
+  ]);
+  await h.flush();
+  const costs = () => h.split().querySelectorAll('.split-key__cost').map((el) => el.textContent);
+  assert.deepEqual(h.odometerCalls[0], ['boot', 3]);
+  assert.deepEqual(costs(), ['$0.00', '$0.00', '$5.00', '$0.00']);
+  assert.ok(h.noteLines().includes('A provider adjustment of -$2.00 can’t be attributed to token types.'));
+
+  await h.selectTool(1);
+  assert.deepEqual(h.odometerCalls[1], ['update', -1]);
+  assert.deepEqual(costs(), ['$0.00', '$0.00', '$5.00', '$0.00']);
+  assert.ok(h.noteLines().includes('A provider adjustment of -$6.00 can’t be attributed to token types.'));
+}
+
+async function meterSplitUnavailableAndAttribution() {
+  const h = meterHarness([
+    // 1. Missing cost_split_usd -> empty cost track, en-dash legend costs, no unattributed note
+    {
+      summary: {
+        total_tokens: 500, cached_input: 200, cache_write: 0, uncached_input: 200, output: 100,
+        cost_cached_usd: 1.25, cost_complete: true, unpriced_model_count: 0, call_count: 1,
+      },
+    },
+    // 2. Unpriced ($0 attributable, cost_complete: false) -> empty cost track, en-dash legend costs
+    {
+      summary: {
+        total_tokens: 500, cached_input: 200, cache_write: 0, uncached_input: 200, output: 100,
+        cost_cached_usd: 0, cost_complete: false, unpriced_model_count: 1, call_count: 1,
+        cost_split_usd: { cache_read: 0, cache_write: 0, input: 0, output: 0 },
+      },
+    },
+    // 3. Reported-only ($2.50 reported, $0 attributable) -> empty cost track, en-dash legend costs, unattributed note
+    {
+      summary: {
+        total_tokens: 500, cached_input: 200, cache_write: 0, uncached_input: 200, output: 100,
+        cost_cached_usd: 2.50, cost_complete: true, unpriced_model_count: 0, call_count: 1,
+        cost_split_usd: { cache_read: 0, cache_write: 0, input: 0, output: 0 },
+      },
+    },
+    // 4. Legitimate free $0.00 -> empty cost track, $0.00 legend costs, no unattributed note
+    {
+      summary: {
+        total_tokens: 500, cached_input: 200, cache_write: 0, uncached_input: 200, output: 100,
+        cost_cached_usd: 0, cost_complete: true, unpriced_model_count: 0, call_count: 1,
+        cost_split_usd: { cache_read: 0, cache_write: 0, input: 0, output: 0 },
+      },
+    },
+    // 5. Partial attributable + reported-only ($2.50 reported, $1.50 attributable)
+    {
+      summary: {
+        total_tokens: 500, cached_input: 200, cache_write: 0, uncached_input: 200, output: 100,
+        cost_cached_usd: 2.50, cost_complete: true, unpriced_model_count: 0, call_count: 1,
+        cost_split_usd: { cache_read: 0, cache_write: 0, input: 1.00, output: 0.50 },
+      },
+    },
+    // 6. Store unavailable -> hidden and cleared
+    {
+      store: { database_exists: false, readable: false, path: '/tmp/missing.db' },
+      summary: {
+        total_tokens: 500, cached_input: 200, cache_write: 0, uncached_input: 200, output: 100,
+        cost_cached_usd: 1.50, cost_complete: true, unpriced_model_count: 0, call_count: 1,
+        cost_split_usd: { cache_read: 0.5, cache_write: 0, input: 0.5, output: 0.5 },
+      },
+    },
+    // 7. Missing token breakdown -> hidden and cleared
+    {
+      summary: {
+        total_tokens: 1000, cost_cached_usd: 1.50, cost_complete: true, unpriced_model_count: 0, call_count: 1,
+      },
+    },
+  ]);
+  await h.flush();
+  const costTrack = () => h.split().querySelector('.split__track--cost');
+  const costs = () => h.split().querySelectorAll('.split-key__cost').map((el) => el.textContent);
+
+  // 1. Missing cost_split_usd
+  assert.equal(h.split().hidden, false);
+  assert.ok(costTrack().classList.contains('split__track--empty'));
+  assert.equal(costTrack().children.length, 0);
+  assert.deepEqual(costs(), ['–', '–', '–', '–']);
+  assert.ok(!h.noteLines().includes('Some costs can’t be attributed to token types.'));
+
+  // 2. Unpriced
+  await h.selectTool(1);
+  assert.ok(costTrack().classList.contains('split__track--empty'));
+  assert.deepEqual(costs(), ['–', '–', '–', '–']);
+  assert.ok(h.noteLines().some((l) => l.includes('Some models have no catalog rate')));
+  assert.ok(!h.noteLines().includes('Some costs can’t be attributed to token types.'));
+
+  // 3. Reported-only
+  await h.selectRange('7d');
+  assert.ok(costTrack().classList.contains('split__track--empty'));
+  assert.deepEqual(costs(), ['–', '–', '–', '–']);
+  assert.ok(h.noteLines().includes('Some costs can’t be attributed to token types.'));
+
+  // 4. Legitimate free $0.00
+  await h.selectTool(0);
+  assert.ok(costTrack().classList.contains('split__track--empty'));
+  assert.deepEqual(costs(), ['$0.00', '$0.00', '$0.00', '$0.00']);
+  assert.ok(!h.noteLines().includes('Some costs can’t be attributed to token types.'));
+
+  // 5. Partial attributable + reported-only
+  await h.selectRange('month');
+  assert.equal(costTrack().classList.contains('split__track--empty'), false);
+  assert.equal(costTrack().children.length, 2);
+  assert.deepEqual(costs(), ['$0.00', '$0.00', '$1.00', '$0.50']);
+  assert.ok(h.noteLines().includes('Some costs can’t be attributed to token types.'));
+
+  // 6. Store unavailable
+  await h.selectTool(1);
+  assert.equal(h.split().hidden, true);
+  assert.equal(h.split().children.length, 0);
+
+  // 7. Missing token breakdown
+  await h.selectRange('7d');
+  assert.equal(h.split().hidden, true);
+  assert.equal(h.split().children.length, 0);
+}
+
+Promise.resolve(({ splitModes, sharedModelLabels, sharedModelToolFocus, toolDailyFocus, sharedOtherModels, sharedSpendDrivers, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding, spendDriverSubcentRemainder,
   spendDriverUsageStatus, spendDriverCallsWithoutTokens, legacyModelShares, modelSplitOmitsZeroShares, modelSplitNamesUnknownTools,
   receiptToolSplit, driverSignRegression, driverRemainderSignRegression, driverRoundingRow, driverUnattributedRow,
-  driverRoundingInvariants, driverRepro1a, driverRepro1b, driverRepro1c, driverRepro1dBoundary, driverZeroRoundedRemainderOmitted, driverRepro2 })[scenario]();
+  driverRoundingInvariants, driverRepro1a, driverRepro1b, driverRepro1c, driverRepro1dBoundary, driverZeroRoundedRemainderOmitted, driverRepro2,
+  meterSplitFilterRefreshes, meterSplitDisplayCents, meterSplitProviderAdjustment, meterSplitUnavailableAndAttribution })[scenario]()).catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});
 """
 
 
@@ -888,4 +1366,14 @@ def test_linked_tool_heatmap_uses_history_outside_selected_range(fixed_usage_clo
     "receiptToolSplit",
 ])
 def test_shared_usage_followup_regressions(scenario: str) -> None:
+    _run_dashboard_harness(scenario)
+
+
+@pytest.mark.parametrize("scenario", [
+    "meterSplitFilterRefreshes",
+    "meterSplitDisplayCents",
+    "meterSplitProviderAdjustment",
+    "meterSplitUnavailableAndAttribution",
+])
+def test_meter_token_and_cost_split_bars(scenario: str) -> None:
     _run_dashboard_harness(scenario)

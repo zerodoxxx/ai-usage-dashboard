@@ -38,6 +38,8 @@ _SESSION_CACHE_LOCK = RLock()
 _SESSION_CACHE_LIMIT = 4
 _FIXED_RANGE_CACHE_LIMIT = 2
 _ROLLING_RANGE_CACHE_LIMIT = 2
+_COST_SPLIT_KEYS = ("cache_read", "cache_write", "input", "output")
+_CostSplit = tuple[float, ...]
 
 
 class _SessionEntry(NamedTuple):
@@ -204,12 +206,20 @@ def _as_int(value: Any) -> int:
         return 0
 
 
-def _strip_usage_events(session: dict[str, Any]) -> dict[str, Any]:
+def _strip_usage_events(session: dict[str, Any], *, keep_cost_split: bool = False) -> dict[str, Any]:
     """Return a response-safe session without internal per-call records."""
     public_session = dict(session)
     public_session.pop("usage_events", None)
     public_session.pop("_usage_bounds", None)
+    if not keep_cost_split:
+        public_session.pop("_cost_split_usd", None)
     return public_session
+
+
+def _add_cost_split(total: list[float], split: _CostSplit | None) -> None:
+    if split is not None:
+        for index, dollars in enumerate(split):
+            total[index] += dollars
 
 
 def _session_response_sort_key(session: dict[str, Any]) -> str:
@@ -268,7 +278,7 @@ def _event_cost(
     cached_input: int,
     output: int,
     cache_write: int = 0,
-) -> dict[str, float]:
+) -> dict[str, Any]:
     """Use reported/estimated event cost, or price tokens without fallback."""
     memo = event.get("_priced_cost")
     if memo is not None:
@@ -326,13 +336,17 @@ def _event_cost(
             or event.get("ephemeral_1h_input_tokens")
         ),
         timestamp=event_ts,
+        include_cost_breakdown=True,
     )
-    return {
+    cost: dict[str, Any] = {
         "cost_cached_usd": float(result.get("cost_cached_usd") or 0.0),
         "cost_uncached_usd": float(result.get("cost_uncached_usd") or 0.0),
         "savings_usd": float(result.get("savings_usd") or 0.0),
         "reported": False,
     }
+    if "_cost_split_usd" in result:
+        cost["_cost_split_usd"] = result["_cost_split_usd"]
+    return cost
 
 
 def _materialize_reported_call_events(session: UsageSession) -> None:
@@ -392,12 +406,14 @@ def _allocate_reported_cost_to_events(session: UsageSession) -> None:
         )
 
 
-def _refresh_estimated_session_cost(session: UsageSession) -> None:
+def _refresh_estimated_session_cost(session: UsageSession) -> tuple[_CostSplit | None, dict[int, _CostSplit]]:
     """Reprice estimated data against the current catalog.
 
     Parser snapshots can outlive a pricing refresh. Repricing here keeps the
     dashboard current while preserving provider-reported costs verbatim.
+    Return the session and event cost splits for the in-process price memo.
     """
+    event_cost_splits: dict[int, _CostSplit] = {}
     reported_session_cost = None
     if session.cost is not None and (
         session.cost.source == "reported" or session.cost.reported_usd is not None
@@ -410,7 +426,7 @@ def _refresh_estimated_session_cost(session: UsageSession) -> None:
             for event in session.events
         )
         if not session.events or all_events_reported:
-            return
+            return None, event_cost_splits
         # A mixed session still needs its non-reported event costs repriced;
         # the event aggregate below will retain the reported subtotal.
         session.cost = None
@@ -433,6 +449,7 @@ def _refresh_estimated_session_cost(session: UsageSession) -> None:
         cache_write_5m=usage.cache_write_5m_tokens,
         cache_write_1h=usage.cache_write_1h_tokens,
         timestamp=session.created_at or session.start_time or session.activity_at,
+        include_cost_breakdown=not session.events,
     )
     if resolved.get("status") == "known":
         session.cost = CostEstimate(
@@ -446,7 +463,7 @@ def _refresh_estimated_session_cost(session: UsageSession) -> None:
         # legacy fallback amount (historically Luna).
         session.cost = None
 
-    for event in session.events:
+    for event_index, event in enumerate(session.events):
         if event.cost is not None and (
             event.cost.source == "reported" or event.cost.reported_usd is not None
         ):
@@ -467,7 +484,10 @@ def _refresh_estimated_session_cost(session: UsageSession) -> None:
             cache_write_5m=event_usage.cache_write_5m_tokens,
             cache_write_1h=event_usage.cache_write_1h_tokens,
             timestamp=event.timestamp or event_fallback_time,
+            include_cost_breakdown=True,
         )
+        if "_cost_split_usd" in event_result:
+            event_cost_splits[event_index] = event_result["_cost_split_usd"]
         if event_result.get("status") == "known":
             event.cost = CostEstimate(
                 cached_usd=event_result.get("cost_cached_usd") or 0.0,
@@ -539,7 +559,10 @@ def _refresh_estimated_session_cost(session: UsageSession) -> None:
                 cache_write_5m=residual_cache_write_5m,
                 cache_write_1h=residual_cache_write_1h,
                 timestamp=event_fallback_time,
+                include_cost_breakdown=True,
             )
+            if "_cost_split_usd" in residual_cost_data:
+                event_cost_splits[len(session.events)] = residual_cost_data["_cost_split_usd"]
             residual_cost = (
                 CostEstimate(
                     cached_usd=residual_cost_data.get("cost_cached_usd") or 0.0,
@@ -585,7 +608,7 @@ def _refresh_estimated_session_cost(session: UsageSession) -> None:
         event_costs = [event.cost for event in session.events if event.cost is not None]
         if not event_costs and reported_session_cost is not None:
             session.cost = reported_session_cost
-            return
+            return None, event_cost_splits
         if event_costs:
             all_reported = (
                 len(event_costs) == len(session.events)
@@ -611,6 +634,13 @@ def _refresh_estimated_session_cost(session: UsageSession) -> None:
                     else "estimated"
                 ),
             )
+
+    if not session.events:
+        return resolved.get("_cost_split_usd"), event_cost_splits
+    session_split = [0.0] * len(_COST_SPLIT_KEYS)
+    for split in event_cost_splits.values():
+        _add_cost_split(session_split, split)
+    return tuple(session_split), event_cost_splits
 
 
 def _timestamp_in_bounds(
@@ -687,7 +717,7 @@ def _slice_session(
         session_timestamp = _session_timestamp(session, local_tz)
         if session_timestamp is None or not includes(session_timestamp):
             return None
-        sliced = _strip_usage_events(session)
+        sliced = _strip_usage_events(session, keep_cost_split=True)
         sliced["activity_at"] = session_timestamp.isoformat()
         return sliced
 
@@ -729,7 +759,7 @@ def _slice_session(
         session_timestamp = _session_timestamp(session, local_tz)
         if session_timestamp is None or not includes(session_timestamp):
             return None
-        sliced = _strip_usage_events(session)
+        sliced = _strip_usage_events(session, keep_cost_split=True)
         sliced["activity_at"] = session_timestamp.isoformat()
         return sliced
 
@@ -744,6 +774,7 @@ def _slice_session(
     cost_cached = 0.0
     cost_uncached = 0.0
     savings = 0.0
+    cost_split = [0.0] * len(_COST_SPLIT_KEYS)
     for event, _event_time in selected_events:
         event_uncached, event_cached, event_cache_write, event_output, event_reasoning, event_total = _event_metrics(event)
         uncached_input += event_uncached
@@ -765,6 +796,7 @@ def _slice_session(
         cost_cached += event_cost["cost_cached_usd"]
         cost_uncached += event_cost["cost_uncached_usd"]
         savings += event_cost["savings_usd"]
+        _add_cost_split(cost_split, event_cost.get("_cost_split_usd"))
 
     sliced = dict(session)
     if isinstance(raw_events, CompactUsageEvents):
@@ -787,6 +819,7 @@ def _slice_session(
         "cost_cached_usd": round(cost_cached, 6),
         "cost_uncached_usd": round(cost_uncached, 6),
         "savings_usd": round(savings, 6),
+        "_cost_split_usd": tuple(cost_split),
         "activity_at": max(timestamp for _event, timestamp in selected_events).isoformat(),
     })
     if session.get("reported_cost_usd") is not None:
@@ -1737,6 +1770,9 @@ def _aggregate_usage_history(
     cost_uncached = round(sum(float(s.get("cost_uncached_usd") or 0.0) for s in sessions_combined), 6)
     savings = round(sum(float(s.get("savings_usd") or 0.0) for s in sessions_combined), 6)
     unpriced_count = sum(1 for m in models_list if m.get("unpriced"))
+    cost_split = [0.0] * len(_COST_SPLIT_KEYS)
+    for session in sessions_combined:
+        _add_cost_split(cost_split, session.get("_cost_split_usd"))
 
     summary = {
         "total_tokens": comparison_metrics["total_tokens"],
@@ -1779,6 +1815,7 @@ def _aggregate_usage_history(
         "tool": tool,
         "timezone": timezone_name(local_tz),
         "summary": summary,
+        "_cost_split_usd": tuple(cost_split),
         "models": models_list,
         "timeline": [],
         "timeline_by_model": {},
@@ -2431,6 +2468,7 @@ def _filter_usage_data(
     *,
     snapshot: _PricedSessions | None = None,
     include_sessions: bool = True,
+    include_cost_breakdown: bool = False,
 ) -> dict[str, Any]:
     """Apply a time range and rebuild all derived metrics."""
     normalized = _normalize_time_range(time_range)
@@ -2518,6 +2556,9 @@ def _filter_usage_data(
     )
     if not include_sessions:
         result["tool_costs"] = _project_tool_costs(result.pop("sessions"))
+    cost_split = result.pop("_cost_split_usd")
+    if include_cost_breakdown:
+        result["summary"] = {**result["summary"], "cost_split_usd": dict(zip(_COST_SPLIT_KEYS, cost_split))}
     # Library callers can mutate the returned payload without touching cached aggregates.
     return deepcopy(result) if uses_cache else result
 
@@ -2827,7 +2868,9 @@ def _merge_usage_sessions(sessions: list[UsageSession]) -> list[UsageSession]:
                 event.model = session.model
     return [merged[key] for key in order]
 
-def _memoize_serialized_costs(session: UsageSession, serialized: dict[str, Any]) -> None:
+def _memoize_serialized_costs(
+    session: UsageSession, serialized: dict[str, Any], event_cost_splits: dict[int, _CostSplit],
+) -> None:
     """Reuse freshly calculated event costs in every aggregate pass.
 
     Reported values still follow _event_cost's baseline/savings rules. For
@@ -2837,7 +2880,7 @@ def _memoize_serialized_costs(session: UsageSession, serialized: dict[str, Any])
     local_tz = local_timezone()
     fallback = _session_timestamp(serialized, local_tz)
     timestamps = []
-    for event, row in zip(session.events, serialized.get("usage_events", [])):
+    for event_index, (event, row) in enumerate(zip(session.events, serialized.get("usage_events", []))):
         model = str(row.get("model") or serialized.get("model") or "")
         provider = _model_provider(model, str(serialized.get("provider") or serialized.get("tool") or "") or None)
         resolution = PRICING_CATALOG.resolve(model, provider)
@@ -2849,8 +2892,13 @@ def _memoize_serialized_costs(session: UsageSession, serialized: dict[str, Any])
                 and serialized.get("reported_cost_usd") is None
                 and event.cost is not None
                 and (not time_dependent or priced_time == event_time)):
-            cost = {key: float(row.get(key) or 0.0) for key in ("cost_cached_usd", "cost_uncached_usd", "savings_usd")}
+            cost: dict[str, Any] = {
+                key: float(row.get(key) or 0.0)
+                for key in ("cost_cached_usd", "cost_uncached_usd", "savings_usd")
+            }
             cost["reported"] = False
+            if event_index in event_cost_splits:
+                cost["_cost_split_usd"] = event_cost_splits[event_index]
         else:
             uncached, cached, writes, output, _reasoning, _total = _event_metrics(row)
             cost = _event_cost(serialized, row, uncached, cached, output, writes)
@@ -2868,9 +2916,11 @@ def _memoize_serialized_costs(session: UsageSession, serialized: dict[str, Any])
         serialized["_usage_bounds"] = (min(timestamps), max(timestamps))
 
 
-def _finalize_serialized_events(session: UsageSession, serialized: dict[str, Any]) -> None:
+def _finalize_serialized_events(
+    session: UsageSession, serialized: dict[str, Any], event_cost_splits: dict[int, _CostSplit],
+) -> None:
     """Memoize event prices, then replace the per-call dicts with compact storage."""
-    _memoize_serialized_costs(session, serialized)
+    _memoize_serialized_costs(session, serialized, event_cost_splits)
     rows = serialized.get("usage_events")
     if not rows:
         return
@@ -2899,8 +2949,10 @@ def _serialize_extracted_session(session: UsageSession) -> dict[str, Any]:
     cost provenance: ``estimated``/``token_source`` describe the token
     counts, while ``cost_source``/``pricing_status`` describe cost.
     """
-    _refresh_estimated_session_cost(session)
+    cost_split, event_cost_splits = _refresh_estimated_session_cost(session)
     serialized = session.to_legacy_dict(include_events=True)
+    if cost_split is not None:
+        serialized["_cost_split_usd"] = cost_split
     component_total = int(session.usage.total_input + session.usage.output_tokens)
     reported_total = int(session.usage.total_tokens)
     serialized["total_tokens"] = component_total or reported_total
@@ -2914,7 +2966,7 @@ def _serialize_extracted_session(session: UsageSession) -> dict[str, Any]:
     serialized["cost_source"] = session.cost.source if session.cost is not None else "unavailable"
     if session.cost is not None:
         serialized["pricing_status"] = session.cost.source
-        _finalize_serialized_events(session, serialized)
+        _finalize_serialized_events(session, serialized, event_cost_splits)
         return serialized
 
     usage = session.usage
@@ -2938,7 +2990,7 @@ def _serialize_extracted_session(session: UsageSession) -> dict[str, Any]:
     serialized["cost_uncached_usd"] = resolved.get("cost_uncached_usd") or 0.0
     serialized["savings_usd"] = resolved.get("savings_usd") or 0.0
     serialized["total_cost_usd"] = serialized["cost_cached_usd"]
-    _finalize_serialized_events(session, serialized)
+    _finalize_serialized_events(session, serialized, event_cost_splits)
     return serialized
 
 
@@ -3331,6 +3383,7 @@ def get_tool_usage(
     start: str | None = None,
     end: str | None = None,
     include_sessions: bool = True,
+    include_cost_breakdown: bool = False,
 ) -> dict[str, Any]:
     """Extract and aggregate usage through registered provider adapters.
 
@@ -3341,6 +3394,7 @@ def get_tool_usage(
     current instant in the dashboard timezone.
     Set ``include_sessions=False`` to return per-tool costs in place of session
     rows while keeping the full analytics.
+    Set ``include_cost_breakdown=True`` to include attributable cost by token type.
     """
     from ..usage_store import read_store_health
 
@@ -3361,6 +3415,7 @@ def get_tool_usage(
         end=end,
         snapshot=snapshot,
         include_sessions=include_sessions,
+        include_cost_breakdown=include_cost_breakdown,
     )
     result["store"] = _dashboard_store_status(health)
     return result

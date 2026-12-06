@@ -508,7 +508,10 @@ def test_dashboard_sends_poll_flag_and_only_committed_etag() -> None:
     poll_url, manual_url, summary_url = (call["url"] for call in api["calls"])
     assert poll_url == "/api/usage?tool=all&time_range=7d&allow_stale=true"
     assert manual_url == "/api/usage?tool=all&time_range=7d"
-    assert summary_url == "/api/usage?tool=all&time_range=7d&view=summary&include_window_bounds=false"
+    assert summary_url == (
+        "/api/usage?tool=all&time_range=7d&view=summary&include_window_bounds=false"
+        "&include_cost_breakdown=true"
+    )
     assert dashboard["omitsWindowBounds"] is True
     assert all(call["cache"] == "no-store" for call in api["calls"])
 
