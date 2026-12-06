@@ -627,13 +627,15 @@
     }
 
     const reportedCostField = totals.cost_cached_usd !== undefined ? totals.cost_cached_usd : totals.total_cost_usd;
-    const reportedCost = Math.max(0, finiteNumber(reportedCostField) ?? totalCost);
+    const hasReportedTotal = finiteNumber(reportedCostField) !== null;
+    const reportedCost = finiteNumber(reportedCostField) ?? totalCost;
     const hasUnattributedCost = hasCostSplit && reportedCost > 0 && (reportedCost - attributableCostSum) > 1e-6;
+    const adjustment = hasCostSplit && hasReportedTotal && (reportedCost - attributableCostSum) < -1e-6
+      ? reportedCost - attributableCostSum : 0;
     const isUnpriced = unpricedCount > 0 || totals.cost_complete === false;
 
     if (hasCostSplit && attributableCostSum > 0) {
-      const hasReportedTotal = finiteNumber(reportedCostField) !== null;
-      const targetUsd = !hasUnattributedCost && hasReportedTotal ? reportedCost : attributableCostSum;
+      const targetUsd = !hasUnattributedCost && !adjustment && hasReportedTotal ? reportedCost : attributableCostSum;
       const cents = allocateDisplayCents(items.map((item) => item.cost), targetUsd);
       items.forEach((item, index) => {
         item.costText = formatUsd(cents[index] / 100, 2);
@@ -719,7 +721,7 @@
 
     container.replaceChildren(bars, key);
     container.hidden = false;
-    return { hasUnattributedCost };
+    return { hasUnattributedCost, adjustment };
   }
 
   /**
@@ -788,6 +790,7 @@
       }
       if (unpricedCount > 0) lines.push('Some models have no catalog rate, so this total is partial.');
       if (splitState.hasUnattributedCost) lines.push('Some costs can’t be attributed to token types.');
+      if (splitState.adjustment) lines.push(`A provider adjustment of ${formatUsd(splitState.adjustment)} can’t be attributed to token types.`);
       elements.cardSpendSubtext.textContent = '';
       lines.forEach((line) => {
         const p = document.createElement('p');

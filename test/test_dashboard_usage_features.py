@@ -1083,6 +1083,35 @@ async function meterSplitDisplayCents() {
   assert.deepEqual(costs(), ['$0.26', '$0.25', '$0.25', '$0.25']);
 }
 
+async function meterSplitProviderAdjustment() {
+  const h = meterHarness([
+    {
+      summary: {
+        total_tokens: 500, uncached_input: 500, cost_cached_usd: 3,
+        cost_complete: true, unpriced_model_count: 0, call_count: 1,
+        cost_split_usd: { cache_read: 0, cache_write: 0, input: 5, output: 0 },
+      },
+    },
+    {
+      summary: {
+        total_tokens: 500, uncached_input: 500, cost_cached_usd: -1,
+        cost_complete: true, unpriced_model_count: 0, call_count: 1,
+        cost_split_usd: { cache_read: 0, cache_write: 0, input: 5, output: 0 },
+      },
+    },
+  ]);
+  await h.flush();
+  const costs = () => h.split().querySelectorAll('.split-key__cost').map((el) => el.textContent);
+  assert.deepEqual(h.odometerCalls[0], ['boot', 3]);
+  assert.deepEqual(costs(), ['$0.00', '$0.00', '$5.00', '$0.00']);
+  assert.ok(h.noteLines().includes('A provider adjustment of -$2.00 can’t be attributed to token types.'));
+
+  await h.selectTool(1);
+  assert.deepEqual(h.odometerCalls[1], ['update', -1]);
+  assert.deepEqual(costs(), ['$0.00', '$0.00', '$5.00', '$0.00']);
+  assert.ok(h.noteLines().includes('A provider adjustment of -$6.00 can’t be attributed to token types.'));
+}
+
 async function meterSplitUnavailableAndAttribution() {
   const h = meterHarness([
     // 1. Missing cost_split_usd -> empty cost track, en-dash legend costs, no unattributed note
@@ -1192,7 +1221,7 @@ Promise.resolve(({ splitModes, sharedModelLabels, sharedModelToolFocus, toolDail
   spendDriverUsageStatus, spendDriverCallsWithoutTokens, legacyModelShares, modelSplitOmitsZeroShares, modelSplitNamesUnknownTools,
   receiptToolSplit, driverSignRegression, driverRemainderSignRegression, driverRoundingRow, driverUnattributedRow,
   driverRoundingInvariants, driverRepro1a, driverRepro1b, driverRepro1c, driverRepro1dBoundary, driverZeroRoundedRemainderOmitted, driverRepro2,
-  meterSplitFilterRefreshes, meterSplitDisplayCents, meterSplitUnavailableAndAttribution })[scenario]()).catch((err) => {
+  meterSplitFilterRefreshes, meterSplitDisplayCents, meterSplitProviderAdjustment, meterSplitUnavailableAndAttribution })[scenario]()).catch((err) => {
   console.error(err);
   process.exitCode = 1;
 });
@@ -1343,6 +1372,7 @@ def test_shared_usage_followup_regressions(scenario: str) -> None:
 @pytest.mark.parametrize("scenario", [
     "meterSplitFilterRefreshes",
     "meterSplitDisplayCents",
+    "meterSplitProviderAdjustment",
     "meterSplitUnavailableAndAttribution",
 ])
 def test_meter_token_and_cost_split_bars(scenario: str) -> None:
