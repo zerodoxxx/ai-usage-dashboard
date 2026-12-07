@@ -1533,6 +1533,57 @@ async function scenarioPollAfterClosingInsightsDefersComparison() {
   assert.match(h.elements['comparison-content'].innerHTML, /Est\. cost/);
 }
 
+async function scenarioPollAfterClosingInsightsRequiresFreshOnFormatSwitch() {
+  const h = createHarness();
+  await h.start();
+
+  // Initial staged load at $12.50 (stage 1 + stage 2 heatmap).
+  h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-1"' });
+  await h.flushMicrotasks();
+  h.fetchCalls[1].resolveJson(
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    { etag: '"hm-1"' },
+  );
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.deepEqual(h.odometerCalls.boot, [12.5]);
+
+  // Open Insights: full response arrives with updated bill $19.75, committing defer=null.
+  h.openTab(2);
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 3);
+  const updatedFull = makeFullPayload();
+  updatedFull.summary.cost_cached_usd = 19.75;
+  h.fetchCalls[2].resolveJson(updatedFull, { etag: '"full-1"' });
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.deepEqual(h.odometerCalls.update, [19.75]);
+
+  // Close Insights and fire a poll: it switches from defer=null to defer=comparison,
+  // so it must drop the old ETag AND omit allow_stale=true to avoid serving an older cached $12.50 response.
+  h.openTab(0);
+  await h.firePoll();
+  assert.equal(h.fetchCalls.length, 4);
+  assert.match(h.fetchCalls[3].url, /defer=comparison$/);
+  assert.equal(h.fetchCalls[3].headers['If-None-Match'], undefined);
+  assert.doesNotMatch(h.fetchCalls[3].url, /allow_stale=true/);
+
+  // Fresh defer=comparison response keeps the $19.75 bill and commits its format + ETag.
+  const freshStaged = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] });
+  freshStaged.summary.cost_cached_usd = 19.75;
+  h.fetchCalls[3].resolveJson(freshStaged, { etag: '"hm-2"' });
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.deepEqual(h.odometerCalls.update, [19.75, 19.75]);
+
+  // Next poll stays on defer=comparison (same format), so allow_stale=true and If-None-Match resume.
+  await h.firePoll();
+  assert.equal(h.fetchCalls.length, 5);
+  assert.match(h.fetchCalls[4].url, /allow_stale=true/);
+  assert.match(h.fetchCalls[4].url, /defer=comparison$/);
+  assert.equal(h.fetchCalls[4].headers['If-None-Match'], '"hm-2"');
+}
+
 const scenarios = {
   billThenStage2: scenarioBillThenStage2,
   filterChangeDiscardsStage2: scenarioFilterChangeDiscardsStage2,
@@ -1559,6 +1610,7 @@ const scenarios = {
   pendingCalendarDoesNotBlockRefresh: scenarioPendingCalendarDoesNotBlockRefresh,
   calendarTimeoutRetryAndError: scenarioCalendarTimeoutRetryAndError,
   pollAfterClosingInsightsDefersComparison: scenarioPollAfterClosingInsightsDefersComparison,
+  pollAfterClosingInsightsRequiresFreshOnFormatSwitch: scenarioPollAfterClosingInsightsRequiresFreshOnFormatSwitch,
 };
 
 scenarios[scenario]().then(
@@ -1599,6 +1651,7 @@ scenarios[scenario]().then(
         "pendingCalendarDoesNotBlockRefresh",
         "calendarTimeoutRetryAndError",
         "pollAfterClosingInsightsDefersComparison",
+        "pollAfterClosingInsightsRequiresFreshOnFormatSwitch",
     ],
 )
 def test_staged_loading_scenario(scenario: str) -> None:

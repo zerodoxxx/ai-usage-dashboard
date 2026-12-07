@@ -97,17 +97,16 @@
   function selectUsageRequestFormat(request, isPoll, hasCommitted) {
     if (!isStagedRequest(request)) {
       const requestDefer = null;
-      const requestEtag = isPoll && hasCommitted && deferFormatsMatch(committedUsage.defer, requestDefer)
-        ? committedUsage.etag
-        : null;
-      return { requestDefer, requestEtag };
+      const formatMatches = Boolean(isPoll && hasCommitted && deferFormatsMatch(committedUsage.defer, requestDefer));
+      const requestEtag = formatMatches ? committedUsage.etag : null;
+      return { requestDefer, requestEtag, allowStale: formatMatches };
     }
     if (!isPoll || !hasCommitted) {
-      return { requestDefer: ['heatmap', 'comparison'], requestEtag: null };
+      return { requestDefer: ['heatmap', 'comparison'], requestEtag: null, allowStale: false };
     }
     if (committedUsage.stagingSupported === false) {
       const requestDefer = committedUsage.defer;
-      return { requestDefer, requestEtag: committedUsage.etag };
+      return { requestDefer, requestEtag: committedUsage.etag, allowStale: true };
     }
     let requestDefer;
     if (!insightsOpen) {
@@ -116,10 +115,10 @@
     } else {
       requestDefer = committedUsage.defer;
     }
-    const requestEtag = deferFormatsMatch(committedUsage.defer, requestDefer)
-      ? committedUsage.etag
-      : null;
-    return { requestDefer, requestEtag };
+    const formatMatches = deferFormatsMatch(committedUsage.defer, requestDefer);
+    const requestEtag = formatMatches ? committedUsage.etag : null;
+    // Switching response formats hits a separate server cache entry that may hold an older bill.
+    return { requestDefer, requestEtag, allowStale: formatMatches };
   }
 
   function activeFilterMatches(request) {
@@ -836,8 +835,8 @@
       end: state.customEnd,
     };
     const requestKey = usageValidatorKey(request);
-    const hasCommitted = committedUsage && committedUsage.key === requestKey;
-    const { requestDefer, requestEtag } = selectUsageRequestFormat(request, isPoll, hasCommitted);
+    const hasCommitted = Boolean(committedUsage && committedUsage.key === requestKey);
+    const { requestDefer, requestEtag, allowStale } = selectUsageRequestFormat(request, isPoll, hasCommitted);
 
     const refreshIcon = elements.refreshBtn ? elements.refreshBtn.querySelector('.refresh-icon') : null;
     if (refreshIcon) {
@@ -854,7 +853,7 @@
         isUserInitiated,
         { start: request.start, end: request.end },
         {
-          allowStale: isPoll,
+          allowStale,
           etag: requestEtag,
           view: USAGE_VIEW,
           includeWindowBounds: false,
