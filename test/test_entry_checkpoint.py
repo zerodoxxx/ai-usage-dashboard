@@ -1500,3 +1500,59 @@ def test_preexisting_ai_usage_dir_outside_default_cache_preserves_mode(
     )
     assert new_cp.publish({("codex", "s1"): (mk, "UTC", "fp", s1, m1, sk1)}, live_keys={"codex": {"s1"}}) is True
     assert stat.S_IMODE(new_parent.stat().st_mode) == 0o700
+
+
+def test_refused_override_preserves_existing_lock_mode_and_fresh_lock_is_0600(tmp_path: Path) -> None:
+    # 1) Pre-existing <override>.lock (0640) next to a refused foreign target keeps 0640.
+    foreign_cp = tmp_path / "custom" / "foreign.sqlite3"
+    foreign_cp.parent.mkdir(parents=True)
+    _make_usage_db(foreign_cp)
+    foreign_lock = Path(f"{foreign_cp}.lock")
+    foreign_lock.write_bytes(b"")
+    os.chmod(foreign_lock, 0o640)
+
+    cp_foreign = EntryCheckpoint(foreign_cp, db_identity=(str(tmp_path / "usage.db"), 1, 1), code_fingerprint="v1")
+    assert _load_and_publish(cp_foreign) is False
+    assert stat.S_IMODE(foreign_lock.stat().st_mode) == 0o640
+
+    # 2) Pre-existing <override>.lock (0640) next to an absent target with unrelated -wal sidecar keeps 0640.
+    wal_cp = tmp_path / "custom" / "absent-with-wal.sqlite3"
+    Path(f"{wal_cp}-wal").write_bytes(b"other-db-wal")
+    wal_lock = Path(f"{wal_cp}.lock")
+    wal_lock.write_bytes(b"")
+    os.chmod(wal_lock, 0o640)
+
+    cp_wal = EntryCheckpoint(wal_cp, db_identity=(str(tmp_path / "usage.db"), 1, 1), code_fingerprint="v1")
+    assert _load_and_publish(cp_wal) is False
+    assert not wal_cp.exists()
+    assert stat.S_IMODE(wal_lock.stat().st_mode) == 0o640
+
+    # 3) Freshly created lock file is 0600 even under a permissive/normal umask.
+    old_umask = os.umask(0o022)
+    try:
+        fresh_cp = tmp_path / "fresh-override" / "cp.sqlite3"
+        cp_fresh = EntryCheckpoint(fresh_cp, db_identity=(str(tmp_path / "usage.db"), 1, 1), code_fingerprint="v1")
+        assert _load_and_publish(cp_fresh) is True
+        assert stat.S_IMODE(Path(f"{fresh_cp}.lock").stat().st_mode) == 0o600
+    finally:
+        os.umask(old_umask)
+
+
+def test_existing_lock_not_owned_by_current_user_is_refused_and_untouched(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    cp_path = tmp_path / "custom" / "cp.sqlite3"
+    cp_path.parent.mkdir(parents=True)
+    lock_path = Path(f"{cp_path}.lock")
+    lock_path.write_bytes(b"")
+    os.chmod(lock_path, 0o640)
+
+    other_uid = lock_path.stat().st_uid + 1
+    monkeypatch.setattr(os, "getuid", lambda: other_uid)
+
+    cp = EntryCheckpoint(cp_path, db_identity=(str(tmp_path / "usage.db"), 1, 1), code_fingerprint="v1")
+    with caplog.at_level(logging.WARNING, logger="src.entry_checkpoint"):
+        assert _load_and_publish(cp) is False
+    assert not cp_path.exists()
+    assert stat.S_IMODE(lock_path.stat().st_mode) == 0o640
+    assert any("Refusing" in r.getMessage() for r in caplog.records)

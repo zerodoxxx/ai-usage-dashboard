@@ -165,15 +165,51 @@ def _is_wal_sqlite_file(db_path: Path) -> bool:
     return len(hdr) >= 20 and hdr[:16] == _SQLITE_HEADER_PREFIX and hdr[18] == 2 and hdr[19] == 2
 
 
-def _acquire_exclusive_lock(lock_path: Path, timeout_s: float) -> int | None:
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600)
+def _open_lock_file(lock_path: Path) -> tuple[int, bool]:
+    uid = os.getuid()
+    for _ in range(3):
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | _O_NOFOLLOW, 0o600)
+            created = True
+            pre_st: os.stat_result | None = None
+        except FileExistsError:
+            try:
+                pre_st = os.lstat(lock_path)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(pre_st.st_mode) or pre_st.st_uid != uid:
+                raise OSError(f"Refusing to use lock file at {lock_path}")
+            try:
+                fd = os.open(lock_path, os.O_RDWR | _O_NOFOLLOW)
+            except FileNotFoundError:
+                continue
+            created = False
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+                raise OSError(f"Refusing to use lock file at {lock_path}")
+            if pre_st is not None and (st.st_dev, st.st_ino) != (pre_st.st_dev, pre_st.st_ino):
+                raise OSError(f"Refusing to use lock file at {lock_path}: file changed while opening")
+            if created:
+                os.fchmod(fd, 0o600)
+            return fd, created
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+    raise OSError(f"Refusing to use lock file at {lock_path}")
+
+
+def _acquire_exclusive_lock(lock_path: Path, timeout_s: float) -> tuple[int, bool] | None:
+    fd, created = _open_lock_file(lock_path)
     try:
-        os.fchmod(fd, 0o600)
         deadline = time.monotonic() + max(0.0, timeout_s)
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return fd
+                return fd, created
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     os.close(fd)
@@ -1164,38 +1200,57 @@ class EntryCheckpoint:
     ) -> bool:
         """Atomically publish upserts and prune non-live rows; never raises."""
         lock_fd: int | None = None
+        lock_created = False
         conn: sqlite3.Connection | None = None
         prepared_rows: list[tuple[str, str, str, str, str, str, str, str, bytes, int]] = []
+
+        def _finish(ok: bool, *, tighten_lock: bool = True) -> bool:
+            if ok and tighten_lock and lock_fd is not None and not lock_created:
+                os.fchmod(lock_fd, 0o600)
+            return ok
+
         try:
             if not self._check_no_symlinks() or self._refused_usage_db():
                 return False
-            self._ensure_parent_dir()
-            lock_fd = _acquire_exclusive_lock(Path(f"{self.path}.lock"), _BUSY_TIMEOUT_MS / 1000.0)
-            if lock_fd is None:
+            pre_state, _ = self._classify_existing()
+            if pre_state not in ("absent", "ours") and not (
+                pre_state in ("garbage", "damaged") and self._may_quarantine(pre_state)
+            ):
+                self._refuse(f"{self.path} is not a recognised checkpoint file ({pre_state})")
                 return False
+            self._ensure_parent_dir()
+            acquired = _acquire_exclusive_lock(Path(f"{self.path}.lock"), _BUSY_TIMEOUT_MS / 1000.0)
+            if acquired is None:
+                return False
+            lock_fd, lock_created = acquired
 
             prepared_rows = self._prepare_upserts(upserts)
             state, ident = self._classify_existing()
             if state == "absent":
-                return self._rebuild(prepared_rows, live_keys, preserve_live=False, target=None)
+                return _finish(
+                    self._rebuild(prepared_rows, live_keys, preserve_live=False, target=None),
+                    tighten_lock=self._in_default_cache_dir(),
+                )
             if state in ("garbage", "damaged") and self._may_quarantine(state):
                 self._quarantine_corrupt()  # raises OSError (-> False) unless safe to move aside
-                return self._rebuild(prepared_rows, live_keys, preserve_live=False, target=None)
+                return _finish(self._rebuild(prepared_rows, live_keys, preserve_live=False, target=None))
             if state != "ours":
                 self._refuse(f"{self.path} is not a recognised checkpoint file ({state})")
                 return False
 
             opened = self._open_and_verify_inode(expected=ident)
             if opened is None:
-                return self._rebuild(prepared_rows, live_keys, preserve_live=False, target=None)
+                return _finish(self._rebuild(prepared_rows, live_keys, preserve_live=False, target=None))
 
             conn, pre_dev, pre_ino = opened
 
             if not self._meta_matches(conn):
                 conn_ref = conn
                 conn = None
-                return self._rebuild(
-                    prepared_rows, live_keys, preserve_live=False, target=(pre_dev, pre_ino), old_conn=conn_ref
+                return _finish(
+                    self._rebuild(
+                        prepared_rows, live_keys, preserve_live=False, target=(pre_dev, pre_ino), old_conn=conn_ref
+                    )
                 )
 
             incoming_bytes = sum(row[9] for row in prepared_rows)
@@ -1203,8 +1258,10 @@ class EntryCheckpoint:
             if current_bytes > self.max_bytes or current_bytes + incoming_bytes > self.max_bytes:
                 conn_ref = conn
                 conn = None
-                return self._rebuild(
-                    prepared_rows, live_keys, preserve_live=True, target=(pre_dev, pre_ino), old_conn=conn_ref
+                return _finish(
+                    self._rebuild(
+                        prepared_rows, live_keys, preserve_live=True, target=(pre_dev, pre_ino), old_conn=conn_ref
+                    )
                 )
 
             if prepared_rows:
@@ -1235,15 +1292,17 @@ class EntryCheckpoint:
                         return False
                     conn_ref = conn
                     conn = None
-                    return self._rebuild(
-                        prepared_rows, live_keys, preserve_live=True, target=(pre_dev, pre_ino), old_conn=conn_ref
+                    return _finish(
+                        self._rebuild(
+                            prepared_rows, live_keys, preserve_live=True, target=(pre_dev, pre_ino), old_conn=conn_ref
+                        )
                     )
 
             _chmod_if_exists(self.path, 0o600)
             _chmod_if_exists(Path(f"{self.path}-wal"), 0o600)
             _chmod_if_exists(Path(f"{self.path}-shm"), 0o600)
             self._os_error_logged = False
-            return True
+            return _finish(True)
         except OSError as exc:
             self._log_os_error_once(exc)
             return False
