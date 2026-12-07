@@ -557,6 +557,8 @@ class EntryCheckpoint:
                             continue
                         try:
                             decoded = decode_entry(doc, bytes(arrays))
+                            if type(decoded[2]) is not str:
+                                raise CodecError("Entry sort_key must be a str")
                         except (CodecError, UnsupportedValue, ValueError, TypeError) as exc:
                             load_decode_errors += 1
                             load_error_classes.add(type(exc).__name__)
@@ -873,7 +875,14 @@ class EntryCheckpoint:
                 raise OSError(f"Refusing to replace {self.path}: file changed since it was identified")
             if self._usage_db_collision() is not None:
                 raise OSError(f"Refusing to replace {self.path}: aliases the usage database")
-            _unlink_wal_sidecars(self.path)
+            if target is None:
+                # Nothing at the path is positively ours, so any -wal/-shm here may belong to
+                # another database; deleting them could lose its uncheckpointed writes.
+                for suffix in ("-wal", "-shm"):
+                    if os.path.lexists(f"{self.path}{suffix}"):
+                        raise OSError(f"Refusing to create {self.path}: unrelated {suffix} sidecar already exists")
+            else:
+                _unlink_wal_sidecars(self.path)
             os.replace(tmp_path, self.path)
             tmp_path = None
             _chmod_if_exists(self.path, 0o600)

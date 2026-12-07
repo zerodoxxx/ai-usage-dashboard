@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import sqlite3
@@ -1169,3 +1170,51 @@ def test_rebuild_removes_only_our_stale_orphaned_temp_files(tmp_path: Path) -> N
     assert not any(path.exists() for path in stale)
     assert fresh.exists()
     assert all(path.exists() for path in unrelated)
+
+
+def test_create_refuses_and_keeps_foreign_sidecars_next_to_absent_path(tmp_path: Path, caplog) -> None:
+    cp_path = tmp_path / "ai-usage" / "override.sqlite3"
+    cp_path.parent.mkdir()
+    wal = Path(f"{cp_path}-wal")
+    shm = Path(f"{cp_path}-shm")
+    wal.write_bytes(b"other-db-wal")
+    shm.write_bytes(b"other-db-shm")
+
+    cp = EntryCheckpoint(cp_path, db_identity=(str(tmp_path / "usage.db"), 1, 1), code_fingerprint="v1")
+    with caplog.at_level(logging.WARNING, logger="src.entry_checkpoint"):
+        assert _load_and_publish(cp) is False
+
+    assert not cp_path.exists()
+    assert wal.read_bytes() == b"other-db-wal"
+    assert shm.read_bytes() == b"other-db-shm"
+    assert not list(cp_path.parent.glob(f".{cp_path.name}.*.tmp*"))
+
+
+def test_null_sort_key_row_is_skipped_as_decode_error_and_load_still_sorts(tmp_path: Path) -> None:
+    cp_path = tmp_path / "ai-usage" / "cp.sqlite3"
+    cp = EntryCheckpoint(cp_path, db_identity=(str(tmp_path / "usage.db"), 1, 100), code_fingerprint="code-v1")
+
+    s1, m1, sk1 = _make_serialized("s1")
+    s2, m2, sk2 = _make_serialized("s2")
+    k1, k2 = ("codex", "s1"), ("codex", "s2")
+    marker1, marker2 = ("t1", 1, 1), ("t2", 1, 2)
+    assert cp.publish(
+        {
+            k1: (marker1, "UTC", "fp1", s1, m1, sk1),
+            k2: (marker2, "UTC", "fp1", s2, m2, sk2),
+        },
+        live_keys={"codex": {"s1", "s2"}},
+    )
+
+    conn = sqlite3.connect(cp_path)
+    (doc,) = conn.execute("SELECT doc FROM entries WHERE original_id = 's1'").fetchone()
+    payload = json.loads(doc)
+    payload["sort_key"] = None
+    conn.execute("UPDATE entries SET doc = ? WHERE original_id = 's1'", (json.dumps(payload, separators=(",", ":")),))
+    conn.commit()
+    conn.close()
+
+    loaded = cp.load([k1, k2], markers={k1: marker1, k2: marker2}, tz="UTC", pricing_fp="fp1")
+    assert set(loaded.keys()) == {k2}
+    assert all(type(entry[2]) is str for entry in loaded.values())
+    assert cp.skipped_row_counts["decode_error"] == 1
