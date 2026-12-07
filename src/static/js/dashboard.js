@@ -16,6 +16,9 @@
   const THEME_KEY = 'aiud.theme';
   const DEFAULT_TIME_RANGE = 'month';
   const DEFAULT_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+  const STAGE2_HEATMAP_TIMEOUT_MS = 15000;
+  const STAGE2_HEATMAP_MAX_RETRIES = 2;
+  const STAGE2_HEATMAP_RETRY_DELAYS_MS = [1000, 2000];
 
   const RANGE_PHRASES = {
     all: 'all time',
@@ -39,14 +42,161 @@
   const NO_USAGE = 'No usage in this period';
   let hasRenderedOnce = false;
   let lastUsageRender = null;
-  // ETag of the payload currently on screen, keyed by the request that produced it.
+  // ETag and defer representation of the payload currently on screen, keyed by request.
   // Only a payload that finished rendering is committed; sent as If-None-Match by polls.
   let committedUsage = null;
   // The dashboard never downloads the full sessions list; the Sessions tab pages its own.
   const USAGE_VIEW = 'summary';
+  const BILL_SUBSET_FIELDS = [
+    'summary',
+    'models',
+    'tool_costs',
+    'timeline',
+    'timeline_by_model',
+    'timeline_by_tool',
+    'hourly_timeline',
+    'store',
+    'pricing',
+    'unpriced_models',
+  ];
+  let insightsOpen = false;
+  let stage2Controller = null;
+  let insightsController = null;
+  let insightsFetchState = null;
+  let committedSnapshotId = 0;
+  const deferredErrors = { heatmap: false, comparison: false };
 
   function usageValidatorKey(request) {
     return JSON.stringify([request.tool, request.timeRange, request.start, request.end, USAGE_VIEW]);
+  }
+
+  function isStagedRequest(request) {
+    return Boolean(request && request.timeRange === 'month');
+  }
+
+  function deferredSections(data) {
+    return Array.isArray(data && data.deferred) ? data.deferred.filter(Boolean) : [];
+  }
+
+  function committedDeferForData(data) {
+    const deferred = deferredSections(data);
+    if (deferred.includes('heatmap') && deferred.includes('comparison')) return ['heatmap', 'comparison'];
+    if (deferred.includes('comparison')) return ['comparison'];
+    if (deferred.includes('heatmap')) return ['heatmap'];
+    return null;
+  }
+
+  function normalizeDeferList(defer) {
+    if (!Array.isArray(defer) || defer.length === 0) return [];
+    return [...new Set(defer.filter(Boolean))].sort();
+  }
+
+  function deferFormatsMatch(a, b) {
+    return deepEqual(normalizeDeferList(a), normalizeDeferList(b));
+  }
+
+  function selectUsageRequestFormat(request, isPoll, hasCommitted) {
+    if (!isStagedRequest(request)) {
+      const requestDefer = null;
+      const formatMatches = Boolean(isPoll && hasCommitted && deferFormatsMatch(committedUsage.defer, requestDefer));
+      const requestEtag = formatMatches ? committedUsage.etag : null;
+      return { requestDefer, requestEtag, allowStale: formatMatches };
+    }
+    if (!isPoll || !hasCommitted) {
+      return { requestDefer: ['heatmap', 'comparison'], requestEtag: null, allowStale: false };
+    }
+    if (committedUsage.stagingSupported === false) {
+      const requestDefer = committedUsage.defer;
+      return { requestDefer, requestEtag: committedUsage.etag, allowStale: true };
+    }
+    let requestDefer;
+    if (!insightsOpen) {
+      const needsHeatmap = Array.isArray(committedUsage.defer) && committedUsage.defer.includes('heatmap');
+      requestDefer = needsHeatmap ? ['heatmap', 'comparison'] : ['comparison'];
+    } else {
+      requestDefer = committedUsage.defer;
+    }
+    const formatMatches = deferFormatsMatch(committedUsage.defer, requestDefer);
+    const requestEtag = formatMatches ? committedUsage.etag : null;
+    // Switching response formats hits a separate server cache entry that may hold an older bill.
+    return { requestDefer, requestEtag, allowStale: formatMatches };
+  }
+
+  function activeFilterMatches(request) {
+    return usageValidatorKey(request) === usageValidatorKey({
+      tool: state.currentTool,
+      timeRange: state.appliedTimeRange,
+      start: state.customStart,
+      end: state.customEnd,
+    });
+  }
+
+  function deepEqual(a, b) {
+    if (Object.is(a, b)) return true;
+    if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+    if (Array.isArray(a) !== Array.isArray(b)) return false;
+    if (Array.isArray(a)) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) {
+        if (!deepEqual(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (let i = 0; i < keysA.length; i += 1) {
+      const key = keysA[i];
+      if (!Object.hasOwn(b, key) || !deepEqual(a[key], b[key])) return false;
+    }
+    return true;
+  }
+
+  // The comparison is a deferred stage, and the projections are run-rate extrapolations
+  // from the server clock: stages fetched seconds apart drift them with identical usage.
+  // Usage changes still show up in the summary/timeline fields compared alongside.
+  const STAGE_VOLATILE_ANALYTICS = new Set([
+    'comparison',
+    'projected_30d_usd',
+    'monthly_projection_usd',
+    'projection_basis',
+  ]);
+
+  function analyticsWithoutVolatile(analytics) {
+    if (!analytics || typeof analytics !== 'object') return analytics;
+    const copy = {};
+    for (const key of Object.keys(analytics)) {
+      if (!STAGE_VOLATILE_ANALYTICS.has(key)) copy[key] = analytics[key];
+    }
+    return copy;
+  }
+
+  const HEATMAP_FIELDS = ['heatmap_daily', 'heatmap_by_model', 'heatmap_by_tool', 'model_index'];
+
+  function billSubsetMatches(committedData, nextData) {
+    if (!committedData || !nextData) return false;
+    for (const field of BILL_SUBSET_FIELDS) {
+      if (!deepEqual(committedData[field], nextData[field])) return false;
+    }
+    return deepEqual(
+      analyticsWithoutVolatile(committedData.analytics),
+      analyticsWithoutVolatile(nextData.analytics),
+    );
+  }
+
+  function abortSecondaryUsageRequests() {
+    if (stage2Controller) {
+      stage2Controller.abort();
+      stage2Controller = null;
+    }
+    if (insightsController) {
+      insightsController.abort();
+      insightsController = null;
+    }
+    insightsFetchState = null;
+    if (window.DashboardApi && typeof window.DashboardApi.abortSecondaryRequests === 'function') {
+      window.DashboardApi.abortSecondaryRequests();
+    }
   }
 
   // Global Dashboard State
@@ -256,147 +406,35 @@
     pulseLiveDot();
   }
 
-  /**
-   * Fetch usage data from /api/usage?tool=...&time_range=...[&start=...&end=...]
-   * @param {boolean} [isUserInitiated=false]
-   * @param {boolean} [allowInactiveRender=false]
-   * @param {boolean} [isPoll=false] scheduled auto-refresh: send allow_stale and the committed ETag
-   */
-  async function fetchUsageData(isUserInitiated = false, allowInactiveRender = false, isPoll = false) {
-    if (state.customPending) {
-      if (isUserInitiated) {
-        window.DashboardUtils.showToast('Apply a custom date range before refreshing.', 'info');
-      }
-      return;
-    }
-    if (isUserInitiated) state.pendingRender = null;
-
-    // A skipped poll must not supersede the request whose result is still pending.
-    // Keep the guard through pricing and rendering, while user requests may abort it.
-    if (!isUserInitiated && state.activeUsageRequest !== null) return;
-
-    const generation = ++state.usageRequestGeneration;
-    state.activeUsageRequest = generation;
-    const request = {
-      tool: state.currentTool,
-      timeRange: state.appliedTimeRange,
-      start: state.customStart,
-      end: state.customEnd,
-    };
-
-    const refreshIcon = elements.refreshBtn ? elements.refreshBtn.querySelector('.refresh-icon') : null;
-    if (refreshIcon) {
-      refreshIcon.classList.remove('spin');
-      void refreshIcon.getBoundingClientRect(); // restart the rotation
-      refreshIcon.classList.add('spin');
-    }
-    setSyncState('loading');
-
-    try {
-      const result = await window.DashboardApi.requestUsage(
-        request.tool,
-        request.timeRange,
-        isUserInitiated,
-        { start: request.start, end: request.end },
-        {
-          allowStale: isPoll,
-          etag: isPoll && committedUsage && committedUsage.key === usageValidatorKey(request)
-            ? committedUsage.etag
-            : null,
-          view: USAGE_VIEW,
-          includeWindowBounds: false,
-        },
-      );
-      if (!isCurrentUsageRequest(generation)) return;
-      if (result.status === 'not-modified') {
-        // The committed render is still current: no decode, pricing or redraw.
-        state.lastFetchAt = Date.now();
-        state.pendingRender = null;
-        if (lastUsageRender && committedUsage) {
-          const data = lastUsageRender.data;
-          const calendarKey = usageCalendarKey(data.timezone);
-          if (lastUsageRender.calendarKey !== calendarKey) {
-            // The day rolled over: redraw the cached payload so date-based views refresh.
-            if (PageActivity.isActive() || allowInactiveRender) {
-              renderUsagePayload(data, request, true, false, committedUsage.etag);
-            }
-          } else {
-            markUsageSynced(data.timezone || '');
-          }
-        } else {
-          markUsageSynced('');
-        }
-        return;
-      }
-      if (result.status !== 'ok') {
-        // 'skipped' (background poll while fetching) or 'aborted'
-        // (superseded by a newer user-initiated fetch): silently exit.
-        return;
-      }
-
-      const data = result.data;
-      const hasUsagePricing = applyUsagePricing(data, generation);
-      if (!hasUsagePricing) {
-        // Older servers still expose /api/pricing as a separate endpoint.
-        await fetchPricing(generation);
-      }
-
-      if (!isCurrentUsageRequest(generation)) return;
-
-      state.lastFetchAt = Date.now();
-      if (!isUserInitiated && !allowInactiveRender && !PageActivity.isActive()) {
-        state.pendingRender = { data, request, hasUsagePricing, isUserInitiated, etag: result.etag || null };
-        return;
-      }
-      state.pendingRender = null;
-      renderUsagePayload(data, request, hasUsagePricing, isUserInitiated, result.etag || null);
-      refreshSessionsAfterUsage();
-    } catch (err) {
-      if (!isCurrentUsageRequest(generation)) return;
-      console.warn('Failed to fetch usage metrics:', err);
-      // Keep the pricing badge useful on first launch if usage itself failed.
-      if (!state.pricingData) await fetchPricing(generation);
-      if (!isCurrentUsageRequest(generation)) return;
-      const errorMessage = err && typeof err.message === 'string' && err.message.trim()
-        ? err.message
-        : "Couldn't load usage data. Check that the server is running, then refresh.";
-      window.DashboardUtils.showToast(errorMessage, 'error');
-      setSyncState('error');
-    } finally {
-      if (state.activeUsageRequest === generation) state.activeUsageRequest = null;
-    }
-  }
-
-
-  function renderUsagePayload(data, request, hasUsagePricing, isUserInitiated, etag = null) {
-    const ctx = {
-      boot: !hasRenderedOnce,
+  function buildRenderContext(request, boot = false) {
+    return {
+      boot,
       queryKey: JSON.stringify([request.tool, request.timeRange, request.start, request.end]),
       tool: request.tool,
       timeRange: request.timeRange,
     };
-    state.appliedRequest = request;
-    resetSessionsScopeIfChanged(request);
-    updateStoreHealth(data.store);
-    // Keep badges and calendar labels current even when the data is unchanged.
-    const calendarKey = usageCalendarKey(data.timezone);
-    if (!isUserInitiated && hasUsagePricing && lastUsageRender?.data === data
-      && lastUsageRender.queryKey === ctx.queryKey && lastUsageRender.calendarKey === calendarKey) {
-      markUsageSynced(data.timezone || '');
-      committedUsage = etag ? { key: usageValidatorKey(request), etag } : null;
-      return;
+  }
+
+  function comparisonStateForData(data) {
+    if (deferredSections(data).includes('comparison')) {
+      return deferredErrors.comparison ? 'error' : 'loading';
     }
+    return 'ready';
+  }
 
-    lastUsageRender = null;
-    committedUsage = null;
-    state.currentUsageData = data;
+  function heatmapCtx(ctx, data) {
+    const deferred = deferredSections(data).includes('heatmap');
+    return {
+      ...ctx,
+      heatmapDeferred: deferred,
+      heatmapFailed: deferred && deferredErrors.heatmap,
+    };
+  }
 
-    // Update UI components
-    updateMeter(data.summary || {}, data.analytics || {}, request, ctx);
-    markUsageSynced(data.timezone || '');
+  function buildAnalyticsContext(data, request) {
     const rangeLabel = describeRangeLabel(request.timeRange, request.start, request.end);
     const timezoneSuffix = data.timezone ? ` (${data.timezone})` : '';
-    window.DashboardAnalytics.updateAnalytics(data.analytics || {}, data.summary || {}, {
+    return {
       analyticsWindowBadge: elements.analyticsWindowBadge,
       analyticsCallCount: elements.analyticsCallCount,
       analyticsAvgCost: elements.analyticsAvgCost,
@@ -414,7 +452,635 @@
       models: data.models || [],
       selectedRangeLabel: `${rangeLabel}${timezoneSuffix}`,
       timezone: data.timezone || '',
+      comparisonState: comparisonStateForData(data),
+    };
+  }
+
+  function patchHeatmapConsumers(data, request) {
+    const ctx = buildRenderContext(request, false);
+    const hmCtx = heatmapCtx(ctx, data);
+    if (window.DashboardCharts && typeof window.DashboardCharts.updateHeatmap === 'function') {
+      try {
+        window.DashboardCharts.updateHeatmap(data, hmCtx);
+      } catch (chartErr) {
+        console.error('Failed to render heatmap:', chartErr);
+      }
+    }
+    if (window.DashboardSkyline && typeof window.DashboardSkyline.update === 'function') {
+      try {
+        window.DashboardSkyline.update(data, hmCtx);
+      } catch (featureErr) {
+        console.error('Failed to update skyline:', featureErr);
+      }
+    }
+    if (window.DashboardLinked && typeof window.DashboardLinked.update === 'function') {
+      try {
+        window.DashboardLinked.update(data, ctx);
+      } catch (featureErr) {
+        console.error('Failed to update linked views:', featureErr);
+      }
+    }
+  }
+
+  function patchComparisonConsumer(data, request) {
+    if (window.DashboardAnalytics && typeof window.DashboardAnalytics.updateComparison === 'function') {
+      window.DashboardAnalytics.updateComparison(data.analytics || {}, buildAnalyticsContext(data, request));
+    }
+  }
+
+  async function applyFullFallbackPayload(data, request, generation, etag) {
+    const hasUsagePricing = applyUsagePricing(data, generation);
+    if (!hasUsagePricing) {
+      await fetchPricing(generation);
+    }
+    if (!isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
+    state.lastFetchAt = Date.now();
+    if (!PageActivity.isActive()) {
+      state.pendingRender = {
+        data, request, hasUsagePricing, isUserInitiated: false,
+        etag: etag || null, stagingSupported: true, generation,
+      };
+      return;
+    }
+    state.pendingRender = null;
+    renderUsagePayload(data, request, hasUsagePricing, false, etag || null, true);
+    setupAutoRefresh();
+    refreshSessionsAfterUsage();
+    if (insightsOpen && deferredSections(data).includes('comparison')) {
+      loadDeferredComparison(generation, request).catch((err) => console.error('Error loading comparison:', err));
+    }
+  }
+
+  function waitForRetry(delayMs, signal) {
+    return new Promise((resolve) => {
+      if (signal.aborted) {
+        resolve(false);
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timerId);
+        resolve(false);
+      };
+      function onStage2Retry() {
+        signal.removeEventListener('abort', onAbort);
+        resolve(true);
+      }
+      const timerId = setTimeout(onStage2Retry, delayMs);
+      signal.addEventListener('abort', onAbort, { once: true });
     });
+  }
+
+  async function requestStage2HeatmapAttempt(request, parentSignal) {
+    const attemptController = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => attemptController.abort();
+    if (parentSignal.aborted) {
+      attemptController.abort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+    function onStage2Timeout() {
+      timedOut = true;
+      attemptController.abort();
+    }
+    const timeoutId = setTimeout(onStage2Timeout, STAGE2_HEATMAP_TIMEOUT_MS);
+    try {
+      const result = await window.DashboardApi.requestUsageStage(
+        request.tool,
+        request.timeRange,
+        { start: request.start, end: request.end },
+        {
+          view: USAGE_VIEW,
+          includeWindowBounds: false,
+          defer: ['comparison'],
+          signal: attemptController.signal,
+        },
+      );
+      if (result.status === 'aborted' && timedOut && !parentSignal.aborted) {
+        const err = new Error('Stage-2 heatmap request timed out');
+        err.isTimeout = true;
+        throw err;
+      }
+      return result;
+    } catch (err) {
+      if (err && err.name === 'AbortError' && timedOut && !parentSignal.aborted) {
+        const timeoutErr = new Error('Stage-2 heatmap request timed out');
+        timeoutErr.isTimeout = true;
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeoutId);
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  }
+
+  function projectionAmount(analytics) {
+    if (!analytics || typeof analytics !== 'object') return 0;
+    const parsed = Number(analytics.projected_30d_usd ?? analytics.monthly_projection_usd);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  // Mirrors PROJECTION_LABELS / projectionBasisLabel in analytics.js (not exported).
+  const ANALYTICS_PROJECTION_LABELS = {
+    all_run_rate: 'All-time daily average × 30',
+    current_month_run_rate: 'Current-month daily average × 30',
+    custom_run_rate: 'Selected-range daily average × 30',
+    '30d_run_rate': '30-day daily average × 30',
+    '7d_run_rate': '7-day daily average × 30',
+    '24h_run_rate': '24-hour daily average × 30',
+  };
+
+  function analyticsProjectionBasisLabel(basis) {
+    return ANALYTICS_PROJECTION_LABELS[basis] || 'Filter daily average × 30';
+  }
+
+  /** Apply follow-up run-rate projections to patched state and DOM before committing an ETag. */
+  function patchProjection(patched, nextData) {
+    const nextAnalytics = nextData && typeof nextData.analytics === 'object' ? nextData.analytics : null;
+    if (!nextAnalytics) return;
+    const hasProjected30d = Object.hasOwn(nextAnalytics, 'projected_30d_usd');
+    const hasMonthly = Object.hasOwn(nextAnalytics, 'monthly_projection_usd');
+    const hasBasis = Object.hasOwn(nextAnalytics, 'projection_basis');
+    if (!hasProjected30d && !hasMonthly && !hasBasis) return;
+
+    const currentAnalytics = patched.analytics && typeof patched.analytics === 'object' ? patched.analytics : {};
+    const updatedAnalytics = { ...currentAnalytics };
+    if (hasProjected30d || hasMonthly) {
+      if (hasProjected30d) updatedAnalytics.projected_30d_usd = nextAnalytics.projected_30d_usd;
+      else delete updatedAnalytics.projected_30d_usd;
+      if (hasMonthly) updatedAnalytics.monthly_projection_usd = nextAnalytics.monthly_projection_usd;
+      else delete updatedAnalytics.monthly_projection_usd;
+    }
+    if (hasBasis) {
+      updatedAnalytics.projection_basis = nextAnalytics.projection_basis;
+    }
+    patched.analytics = updatedAnalytics;
+
+    if (hasProjected30d || hasMonthly) {
+      const amount = projectionAmount(updatedAnalytics);
+      const { formatUsd } = window.DashboardUtils;
+      if (elements.readoutBurn) {
+        elements.readoutBurn.textContent = formatUsd(amount, 2);
+      }
+      if (elements.analyticsMonthlyProjection) {
+        const precision = Math.abs(amount) >= 1 ? 2 : 4;
+        elements.analyticsMonthlyProjection.textContent = formatUsd(amount, precision);
+      }
+    }
+    if (hasBasis) {
+      if (elements.cardBurnSubtext) {
+        const unpricedCount = Number(patched.summary && patched.summary.unpriced_model_count);
+        const burnSub = projectionSubtext(updatedAnalytics.projection_basis);
+        elements.cardBurnSubtext.textContent = (Number.isFinite(unpricedCount) && unpricedCount > 0)
+          ? `${burnSub}, partial cost`
+          : burnSub;
+      }
+      if (elements.analyticsProjectionBasis) {
+        elements.analyticsProjectionBasis.textContent = analyticsProjectionBasisLabel(updatedAnalytics.projection_basis);
+      }
+    }
+  }
+
+  async function runStage2Heatmap(generation, request) {
+    if (!isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
+    if (!window.DashboardApi || typeof window.DashboardApi.requestUsageStage !== 'function') return;
+    const snapshotId = committedSnapshotId;
+    if (deferredErrors.heatmap && state.currentUsageData) {
+      deferredErrors.heatmap = false;
+      patchHeatmapConsumers(state.currentUsageData, request);
+    }
+    if (stage2Controller) stage2Controller.abort();
+    const controller = new AbortController();
+    stage2Controller = controller;
+    let lastError = null;
+    try {
+      for (let attempt = 0; attempt <= STAGE2_HEATMAP_MAX_RETRIES; attempt += 1) {
+        if (controller.signal.aborted || !isCurrentUsageRequest(generation) || !activeFilterMatches(request) || snapshotId !== committedSnapshotId) return;
+        if (!state.currentUsageData || !deferredSections(state.currentUsageData).includes('heatmap')) return;
+
+        try {
+          const result = await requestStage2HeatmapAttempt(request, controller.signal);
+          if (controller.signal.aborted || !isCurrentUsageRequest(generation) || !activeFilterMatches(request) || snapshotId !== committedSnapshotId) return;
+          if (result.status === 'aborted' || result.status !== 'ok') return;
+          if (!state.currentUsageData || !deferredSections(state.currentUsageData).includes('heatmap')) return;
+
+          const data = result.data;
+          if (billSubsetMatches(state.currentUsageData, data)) {
+            const patched = {
+              ...state.currentUsageData,
+              heatmap_daily: data.heatmap_daily,
+              heatmap_by_model: data.heatmap_by_model,
+              heatmap_by_tool: data.heatmap_by_tool,
+              model_index: data.model_index,
+            };
+            const comparisonResolved = !deferredSections(data).includes('comparison')
+              && data.analytics
+              && data.analytics.comparison !== undefined;
+            if (comparisonResolved) {
+              patched.analytics = {
+                ...(state.currentUsageData.analytics || {}),
+                comparison: data.analytics.comparison,
+              };
+            }
+            patchProjection(patched, data);
+            if (Array.isArray(data.deferred) && data.deferred.length > 0) {
+              patched.deferred = data.deferred;
+            } else {
+              delete patched.deferred;
+            }
+            deferredErrors.heatmap = false;
+            state.currentUsageData = patched;
+            if (lastUsageRender) lastUsageRender = { ...lastUsageRender, data: patched };
+            committedUsage = {
+              key: usageValidatorKey(request),
+              etag: result.etag || null,
+              defer: committedDeferForData(patched),
+              stagingSupported: true,
+            };
+            patchHeatmapConsumers(patched, request);
+            if (comparisonResolved) {
+              deferredErrors.comparison = false;
+              patchComparisonConsumer(patched, request);
+            }
+          } else {
+            await applyFullFallbackPayload(data, request, generation, result.etag || null);
+          }
+          return;
+        } catch (err) {
+          if (
+            (err && err.name === 'AbortError')
+            || controller.signal.aborted
+            || !isCurrentUsageRequest(generation)
+            || !activeFilterMatches(request)
+            || snapshotId !== committedSnapshotId
+          ) {
+            return;
+          }
+          lastError = err;
+          if (attempt < STAGE2_HEATMAP_MAX_RETRIES) {
+            const delay = STAGE2_HEATMAP_RETRY_DELAYS_MS[attempt]
+              ?? STAGE2_HEATMAP_RETRY_DELAYS_MS[STAGE2_HEATMAP_RETRY_DELAYS_MS.length - 1];
+            const shouldContinue = await waitForRetry(delay, controller.signal);
+            if (!shouldContinue) return;
+          }
+        }
+      }
+
+      if (controller.signal.aborted || !isCurrentUsageRequest(generation) || !activeFilterMatches(request) || snapshotId !== committedSnapshotId) return;
+      console.warn('Failed to fetch stage-2 heatmap:', lastError);
+      deferredErrors.heatmap = true;
+      if (state.currentUsageData) patchHeatmapConsumers(state.currentUsageData, request);
+    } finally {
+      if (stage2Controller === controller) stage2Controller = null;
+    }
+  }
+
+  async function loadDeferredComparison(generation, request) {
+    if (!request || !isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
+    if (!state.currentUsageData || !deferredSections(state.currentUsageData).includes('comparison')) return;
+    if (!window.DashboardApi || typeof window.DashboardApi.requestUsageStage !== 'function') return;
+    const requestKey = usageValidatorKey(request);
+    const snapshotId = committedSnapshotId;
+    if (
+      insightsFetchState
+      && insightsFetchState.generation === generation
+      && insightsFetchState.key === requestKey
+      && insightsFetchState.snapshotId === snapshotId
+    ) {
+      return;
+    }
+    if (deferredErrors.comparison) {
+      deferredErrors.comparison = false;
+      patchComparisonConsumer(state.currentUsageData, request);
+    }
+    if (insightsController) insightsController.abort();
+    const controller = new AbortController();
+    insightsController = controller;
+    insightsFetchState = { generation, key: requestKey, snapshotId };
+    try {
+      const result = await window.DashboardApi.requestUsageStage(
+        request.tool,
+        request.timeRange,
+        { start: request.start, end: request.end },
+        {
+          view: USAGE_VIEW,
+          includeWindowBounds: false,
+          defer: null,
+          signal: controller.signal,
+        },
+      );
+      if (
+        !insightsOpen
+        || !isCurrentUsageRequest(generation)
+        || !activeFilterMatches(request)
+        || snapshotId !== committedSnapshotId
+      ) {
+        return;
+      }
+      if (result.status !== 'ok') return;
+
+      // Full comparison response supersedes an in-flight stage-2 heatmap fetch.
+      if (stage2Controller) {
+        stage2Controller.abort();
+        stage2Controller = null;
+      }
+      const data = result.data;
+      if (billSubsetMatches(state.currentUsageData, data)) {
+        const needsHeatmap = deferredSections(state.currentUsageData).includes('heatmap');
+        // A full response carries the heatmap; take it whenever present so the committed
+        // (full) representation and ETag never outlive a stale calendar.
+        const heatmapIncluded = !deferredSections(data).includes('heatmap') && Array.isArray(data.heatmap_daily);
+        const heatmapChanged = heatmapIncluded && HEATMAP_FIELDS.some(
+          (field) => !deepEqual(state.currentUsageData[field], data[field]),
+        );
+        const patched = {
+          ...state.currentUsageData,
+          analytics: {
+            ...(state.currentUsageData.analytics || {}),
+            comparison: data.analytics ? data.analytics.comparison : null,
+          },
+        };
+        patchProjection(patched, data);
+        if (heatmapIncluded) {
+          for (const field of HEATMAP_FIELDS) patched[field] = data[field];
+        }
+        const deferredRemaining = Array.isArray(data.deferred) ? [...data.deferred] : [];
+        if (needsHeatmap && !heatmapIncluded && !deferredRemaining.includes('heatmap')) {
+          deferredRemaining.push('heatmap');
+        }
+        if (deferredRemaining.length > 0) {
+          patched.deferred = deferredRemaining;
+        } else {
+          delete patched.deferred;
+        }
+        deferredErrors.comparison = false;
+        state.currentUsageData = patched;
+        if (lastUsageRender) lastUsageRender = { ...lastUsageRender, data: patched };
+        committedUsage = {
+          key: requestKey,
+          etag: result.etag || null,
+          defer: committedDeferForData(patched),
+          stagingSupported: true,
+        };
+        if (needsHeatmap || heatmapChanged) {
+          deferredErrors.heatmap = false;
+          patchHeatmapConsumers(patched, request);
+        }
+        patchComparisonConsumer(patched, request);
+      } else {
+        await applyFullFallbackPayload(data, request, generation, result.etag || null);
+      }
+    } catch (err) {
+      if (
+        (err && err.name === 'AbortError')
+        || !isCurrentUsageRequest(generation)
+        || !activeFilterMatches(request)
+        || snapshotId !== committedSnapshotId
+      ) {
+        return;
+      }
+      console.warn('Failed to fetch Insights comparison:', err);
+      deferredErrors.comparison = true;
+      if (state.currentUsageData) patchComparisonConsumer(state.currentUsageData, request);
+    } finally {
+      if (insightsController === controller) {
+        insightsController = null;
+        insightsFetchState = null;
+      }
+    }
+  }
+
+  function setInsightsOpen(open) {
+    const next = Boolean(open);
+    if (insightsOpen === next) return;
+    insightsOpen = next;
+    if (!next) {
+      if (insightsController) {
+        insightsController.abort();
+        insightsController = null;
+      }
+      insightsFetchState = null;
+      return;
+    }
+    if (!state.appliedRequest || !state.currentUsageData) return;
+    // Defer comparison until an in-flight refresh or pending render commits its bill snapshot.
+    if (state.activeUsageRequest !== null || state.pendingRender) return;
+    if (deferredSections(state.currentUsageData).includes('comparison')) {
+      loadDeferredComparison(state.usageRequestGeneration, state.appliedRequest)
+        .catch((err) => console.error('Error loading comparison:', err));
+    }
+  }
+
+  /** Start any deferred comparison and stage-2 heatmap fetches still missing from data. */
+  function loadDeferredSections(data, generation, request) {
+    const remaining = deferredSections(data);
+    if (insightsOpen && remaining.includes('comparison')) {
+      loadDeferredComparison(generation, request)
+        .catch((err) => console.error('Error loading comparison:', err));
+    }
+    if (remaining.includes('heatmap')) {
+      return runStage2Heatmap(generation, request);
+    }
+    return Promise.resolve();
+  }
+
+  /**
+   * A failed or skipped poll leaves any in-flight deferred fetch on a stale generation (its
+   * response is discarded). Relaunch whatever the committed data still lacks, under the
+   * current generation. loadDeferredComparison/runStage2Heatmap abort and replace older
+   * requests, so at most one of each stays in flight.
+   */
+  function resumeDeferredSections(generation) {
+    const request = state.appliedRequest;
+    if (!request || !state.currentUsageData || !isCurrentUsageRequest(generation)
+      || !activeFilterMatches(request)) {
+      return;
+    }
+    loadDeferredSections(state.currentUsageData, generation, request)
+      .catch((err) => console.error('Error resuming deferred sections:', err));
+  }
+
+  /**
+   * Fetch usage data from /api/usage?tool=...&time_range=...[&start=...&end=...]
+   * @param {boolean} [isUserInitiated=false]
+   * @param {boolean} [allowInactiveRender=false]
+   * @param {boolean} [isPoll=false] scheduled auto-refresh: send allow_stale and the committed ETag
+   */
+  async function fetchUsageData(isUserInitiated = false, allowInactiveRender = false, isPoll = false) {
+    if (state.customPending) {
+      if (isUserInitiated) {
+        window.DashboardUtils.showToast('Apply a custom date range before refreshing.', 'info');
+      }
+      return;
+    }
+    if (isUserInitiated) {
+      state.pendingRender = null;
+      abortSecondaryUsageRequests();
+    }
+
+    // A skipped poll must not supersede the request whose result is still pending.
+    // Keep the guard through pricing and rendering, while user requests may abort it.
+    if (!isUserInitiated && state.activeUsageRequest !== null) return;
+
+    const generation = ++state.usageRequestGeneration;
+    state.activeUsageRequest = generation;
+    const request = {
+      tool: state.currentTool,
+      timeRange: state.appliedTimeRange,
+      start: state.customStart,
+      end: state.customEnd,
+    };
+    const requestKey = usageValidatorKey(request);
+    const hasCommitted = Boolean(committedUsage && committedUsage.key === requestKey);
+    const { requestDefer, requestEtag, allowStale } = selectUsageRequestFormat(request, isPoll, hasCommitted);
+
+    const refreshIcon = elements.refreshBtn ? elements.refreshBtn.querySelector('.refresh-icon') : null;
+    if (refreshIcon) {
+      refreshIcon.classList.remove('spin');
+      void refreshIcon.getBoundingClientRect(); // restart the rotation
+      refreshIcon.classList.add('spin');
+    }
+    setSyncState('loading');
+
+    try {
+      const result = await window.DashboardApi.requestUsage(
+        request.tool,
+        request.timeRange,
+        isUserInitiated,
+        { start: request.start, end: request.end },
+        {
+          allowStale,
+          etag: requestEtag,
+          view: USAGE_VIEW,
+          includeWindowBounds: false,
+          defer: requestDefer,
+        },
+      );
+      if (!isCurrentUsageRequest(generation)) return;
+      if (result.status === 'not-modified') {
+        // The committed render is still current: no decode, pricing or redraw.
+        state.lastFetchAt = Date.now();
+        state.pendingRender = null;
+        if (lastUsageRender && committedUsage) {
+          const data = lastUsageRender.data;
+          const calendarKey = usageCalendarKey(data.timezone);
+          if (lastUsageRender.calendarKey !== calendarKey) {
+            // The day rolled over: redraw the cached payload so date-based views refresh.
+            if (PageActivity.isActive() || allowInactiveRender) {
+              renderUsagePayload(
+                data, request, true, false, committedUsage.etag, committedUsage.stagingSupported,
+              );
+            }
+          } else {
+            markUsageSynced(data.timezone || '');
+          }
+          setupAutoRefresh();
+          loadDeferredSections(data, generation, request)
+            .catch((err) => console.error('Error fetching deferred usage sections:', err));
+        } else {
+          markUsageSynced('');
+          setupAutoRefresh();
+        }
+        return;
+      }
+      if (result.status !== 'ok') {
+        // 'skipped' (background poll while fetching) or 'aborted'
+        // (superseded by a newer user-initiated fetch): silently exit.
+        resumeDeferredSections(generation);
+        return;
+      }
+
+      const data = result.data;
+      const hasUsagePricing = applyUsagePricing(data, generation);
+      if (!hasUsagePricing) {
+        // Older servers still expose /api/pricing as a separate endpoint.
+        await fetchPricing(generation);
+      }
+
+      if (!isCurrentUsageRequest(generation)) return;
+
+      const requestedStagedDefer = Array.isArray(requestDefer) && requestDefer.length > 0;
+      const stagingSupported = requestedStagedDefer
+        ? deferredSections(data).length > 0
+        : Boolean(hasCommitted && committedUsage.stagingSupported);
+
+      state.lastFetchAt = Date.now();
+      if (!isUserInitiated && !allowInactiveRender && !PageActivity.isActive()) {
+        state.pendingRender = {
+          data, request, hasUsagePricing, isUserInitiated,
+          etag: result.etag || null, stagingSupported, generation,
+        };
+        return;
+      }
+      state.pendingRender = null;
+      renderUsagePayload(data, request, hasUsagePricing, isUserInitiated, result.etag || null, stagingSupported);
+      setupAutoRefresh();
+      refreshSessionsAfterUsage();
+
+      loadDeferredSections(data, generation, request)
+        .catch((err) => console.error('Error fetching deferred usage sections:', err));
+    } catch (err) {
+      if (!isCurrentUsageRequest(generation)) return;
+      console.warn('Failed to fetch usage metrics:', err);
+      // Keep the pricing badge useful on first launch if usage itself failed.
+      if (!state.pricingData) await fetchPricing(generation);
+      if (!isCurrentUsageRequest(generation)) return;
+      const errorMessage = err && typeof err.message === 'string' && err.message.trim()
+        ? err.message
+        : "Couldn't load usage data. Check that the server is running, then refresh.";
+      window.DashboardUtils.showToast(errorMessage, 'error');
+      setSyncState('error');
+      resumeDeferredSections(generation);
+    } finally {
+      if (state.activeUsageRequest === generation) state.activeUsageRequest = null;
+    }
+  }
+
+
+  function renderUsagePayload(
+    data,
+    request,
+    hasUsagePricing,
+    isUserInitiated,
+    etag = null,
+    stagingSupported = false,
+  ) {
+    const ctx = buildRenderContext(request, !hasRenderedOnce);
+    state.appliedRequest = request;
+    resetSessionsScopeIfChanged(request);
+    updateStoreHealth(data.store);
+    deferredErrors.heatmap = false;
+    deferredErrors.comparison = false;
+    // Keep badges and calendar labels current even when the data is unchanged.
+    const calendarKey = usageCalendarKey(data.timezone);
+    const committedDefer = committedDeferForData(data);
+    const resolvedStaging = Boolean(stagingSupported || committedDefer !== null);
+    if (!isUserInitiated && hasUsagePricing && lastUsageRender?.data === data
+      && lastUsageRender.queryKey === ctx.queryKey && lastUsageRender.calendarKey === calendarKey) {
+      markUsageSynced(data.timezone || '');
+      committedUsage = {
+        key: usageValidatorKey(request),
+        etag: etag || null,
+        defer: committedDefer,
+        stagingSupported: resolvedStaging,
+      };
+      return;
+    }
+
+    lastUsageRender = null;
+    committedUsage = null;
+    committedSnapshotId += 1;
+    state.currentUsageData = data;
+
+    // Update UI components
+    updateMeter(data.summary || {}, data.analytics || {}, request, ctx);
+    markUsageSynced(data.timezone || '');
+    window.DashboardAnalytics.updateAnalytics(
+      data.analytics || {},
+      data.summary || {},
+      buildAnalyticsContext(data, request),
+    );
     updateSessionsBadgeFromSummary(data.summary || {});
     window.DashboardTables.renderModelLedger(data.models || [], elements.modelLedger);
     window.DashboardTables.renderModelTable(data.models || [], {
@@ -423,8 +1089,9 @@
       pricingData: state.pricingData,
       unpricedBanner: elements.unpricedBanner,
     });
+    const hmCtx = heatmapCtx(ctx, data);
     try {
-      window.DashboardCharts.updateCharts(data, ctx);
+      window.DashboardCharts.updateCharts(data, hmCtx);
     } catch (chartErr) {
       // A chart failure must not take down the meter, ledger and tables.
       console.error('Failed to render charts:', chartErr);
@@ -450,7 +1117,7 @@
     }
     if (window.DashboardSkyline && typeof window.DashboardSkyline.update === 'function') {
       try {
-        window.DashboardSkyline.update(data, ctx);
+        window.DashboardSkyline.update(data, hmCtx);
       } catch (featureErr) {
         console.error('Failed to update skyline:', featureErr);
       }
@@ -465,7 +1132,12 @@
 
     hasRenderedOnce = true;
     lastUsageRender = { data, queryKey: ctx.queryKey, calendarKey };
-    committedUsage = etag ? { key: usageValidatorKey(request), etag } : null;
+    committedUsage = {
+      key: usageValidatorKey(request),
+      etag: etag || null,
+      defer: committedDefer,
+      stagingSupported: resolvedStaging,
+    };
   }
 
   /* -------------------------------------------------- meter and readout */
@@ -745,7 +1417,7 @@
     const sessionCount = num(totals.session_count);
     const callCount = num(totals.call_count);
     const unpricedCount = num(totals.unpriced_model_count);
-    const burn = num(details.projected_30d_usd ?? details.monthly_projection_usd);
+    const burn = projectionAmount(details);
     const hasUsage = totalTokens > 0 || callCount > 0;
     const storeUnavailable = elements.storeHealthBanner && !elements.storeHealthBanner.hidden;
     const emptyText = storeUnavailable ? '' : NO_USAGE;
@@ -910,7 +1582,14 @@
           pending.hasUsagePricing,
           pending.isUserInitiated,
           pending.etag || null,
+          Boolean(pending.stagingSupported),
         );
+        // Use the generation that produced this payload so a newer request discards stale follow-ups.
+        loadDeferredSections(
+          pending.data,
+          pending.generation ?? state.usageRequestGeneration,
+          pending.request,
+        ).catch((err) => console.error('Error fetching deferred usage sections:', err));
       } catch (err) {
         console.error('Error rendering deferred usage payload:', err);
       }
@@ -1436,10 +2115,13 @@
         const selected = item === tab;
         item.setAttribute('aria-selected', selected ? 'true' : 'false');
         item.tabIndex = selected ? 0 : -1;
-        const panel = document.getElementById(item.getAttribute('aria-controls'));
+        const panelId = item.getAttribute('aria-controls');
+        const panel = document.getElementById(panelId);
         if (panel) panel.hidden = !selected;
       });
-      setSessionsOpen(tab.getAttribute('aria-controls') === 'panel-sessions');
+      const selectedPanel = tab.getAttribute('aria-controls');
+      setSessionsOpen(selectedPanel === 'panel-sessions');
+      setInsightsOpen(selectedPanel === 'panel-insights');
     };
 
     tabs.forEach((tab, index) => {

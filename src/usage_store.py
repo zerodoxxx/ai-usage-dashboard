@@ -682,17 +682,26 @@ def read_usage_sessions(
             connection.close()
 
 
+_CANONICAL_UTC_TIMESTAMP_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*+00:00"
+_ISO_DATE_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"
+_SESSION_RECENCY_TIME_COLUMNS = ("timestamp", "created_at", "start_time", "end_time", "activity_at")
+
+
 def read_usage_session_markers(
     provider: str,
     *,
     db_path: str | Path | None = None,
-) -> list[tuple[str, str, tuple]] | None:
+    recent_since: tuple[str, str] | None = None,
+) -> list[tuple[str, str, tuple]] | list[tuple[str, str, tuple, bool]] | None:
     """Return ``(stored_id, original_id, marker)`` per session, in read order.
 
     The marker is ``(updated_at, event_count, max_event_id)`` from one query.
     Event ids are reassigned whenever a session's events are rewritten and
     folds can change events without touching ``updated_at``, so the pair is
-    needed to notice every change. Returns None when the database is missing
+    needed to notice every change. When ``recent_since`` ``(utc_iso, local_date)``
+    is provided, each tuple includes a fourth ``recent`` boolean indicating
+    whether the session or any of its events may fall on or after the bound
+    (never consulting ``updated_at``). Returns None when the database is missing
     or unreadable so callers can fall back to a full read.
     """
     canonical = _canonical_provider(provider)
@@ -704,23 +713,102 @@ def read_usage_session_markers(
     try:
         connection = _connect_read_only(path)
         connection.execute("BEGIN")
-        # One covering-index range per returned session. Pack both counters
-        # into a scalar to avoid a second range scan or a materialized join.
+        if recent_since is None:
+            # One covering-index range per returned session. Pack both counters
+            # into a scalar to avoid a second range scan or a materialized join.
+            rows = connection.execute(
+                "SELECT s.session_id, s.updated_at, ("
+                "  SELECT printf('%lld:%lld', COUNT(*), COALESCE(MAX(e.id), 0)) "
+                "  FROM token_events AS e WHERE e.provider = s.provider AND e.session_id = s.session_id"
+                ") AS event_marker FROM sessions AS s "
+                "WHERE s.provider = ? ORDER BY s.timestamp, s.session_id",
+                (canonical,),
+            )
+            markers: list[tuple[str, str, tuple]] = []
+            for row in rows:
+                stored_id = str(row["session_id"] or "")
+                event_count, _, max_event_id = row["event_marker"].partition(":")
+                marker = (row["updated_at"], int(event_count), int(max_event_id))
+                markers.append((stored_id, _original_id(canonical, stored_id), marker))
+            return markers
+
+        session_columns = _table_columns(connection, "sessions")
+        event_columns = _table_columns(connection, "token_events")
+        if not {"session_id", "updated_at", "provider"} <= session_columns:
+            return None
+        if not {"session_id", "provider", "id"} <= event_columns:
+            return None
+
+        instant_bound, date_bound = recent_since
+        recency_clauses: list[str] = []
+        recency_params: list[Any] = []
+
+        if "timestamp" in event_columns:
+            event_checks: list[str] = []
+            if "timestamp_missing" in event_columns:
+                event_checks.append("COALESCE(e.timestamp_missing, 0) != 0")
+            event_checks.extend([
+                "e.timestamp IS NULL",
+                "e.timestamp >= ?",
+                "e.timestamp < '2020-'",
+                f"e.timestamp NOT GLOB '{_CANONICAL_UTC_TIMESTAMP_GLOB}'",
+            ])
+            recency_params.append(instant_bound)
+            recency_clauses.append(
+                "EXISTS (SELECT 1 FROM token_events AS e "
+                "WHERE e.provider = s.provider AND e.session_id = s.session_id "
+                f"AND ({' OR '.join(event_checks)}))"
+            )
+        else:
+            recency_clauses.append("1")
+
+        time_cols = [col for col in _SESSION_RECENCY_TIME_COLUMNS if col in session_columns]
+        # Legacy schemas have no end_time column; the session reader then falls
+        # back to ``end_time = updated_at``, so updated_at is a real session time
+        # there and must count toward recency (never for normal schemas).
+        if "end_time" not in session_columns:
+            time_cols.append("updated_at")
+        if time_cols:
+            for col in time_cols:
+                recency_clauses.append(
+                    f"(s.{col} >= ? OR s.{col} NOT GLOB '{_CANONICAL_UTC_TIMESTAMP_GLOB}')"
+                )
+                recency_params.append(instant_bound)
+            recency_clauses.append("(" + " AND ".join(f"s.{col} IS NULL" for col in time_cols) + ")")
+        else:
+            recency_clauses.append("1")
+
+        if "date" in session_columns:
+            recency_clauses.append(
+                f"(s.date IS NULL OR s.date >= ? OR s.date NOT GLOB '{_ISO_DATE_GLOB}')"
+            )
+            recency_params.append(date_bound)
+        else:
+            recency_clauses.append("1")
+
+        order_by = "s.timestamp, s.session_id" if "timestamp" in session_columns else "s.session_id"
         rows = connection.execute(
             "SELECT s.session_id, s.updated_at, ("
             "  SELECT printf('%lld:%lld', COUNT(*), COALESCE(MAX(e.id), 0)) "
             "  FROM token_events AS e WHERE e.provider = s.provider AND e.session_id = s.session_id"
-            ") AS event_marker FROM sessions AS s "
-            "WHERE s.provider = ? ORDER BY s.timestamp, s.session_id",
-            (canonical,),
+            ") AS event_marker, "
+            f"CASE WHEN ({' OR '.join(recency_clauses)}) THEN 1 ELSE 0 END AS is_recent "
+            "FROM sessions AS s "
+            f"WHERE s.provider = ? ORDER BY {order_by}",
+            (*recency_params, canonical),
         )
-        markers: list[tuple[str, str, tuple]] = []
+        bounded_markers: list[tuple[str, str, tuple, bool]] = []
         for row in rows:
             stored_id = str(row["session_id"] or "")
             event_count, _, max_event_id = row["event_marker"].partition(":")
             marker = (row["updated_at"], int(event_count), int(max_event_id))
-            markers.append((stored_id, _original_id(canonical, stored_id), marker))
-        return markers
+            bounded_markers.append((
+                stored_id,
+                _original_id(canonical, stored_id),
+                marker,
+                bool(row["is_recent"]),
+            ))
+        return bounded_markers
     except sqlite3.Error:
         return None
     finally:

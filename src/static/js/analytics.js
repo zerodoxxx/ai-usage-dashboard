@@ -31,6 +31,20 @@
     return window.DashboardUtils.formatUsd(amount, currencyPrecision(amount));
   }
 
+  function formatChange(value) {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return 'n/a';
+    const numericValue = Number(value);
+    return `${numericValue > 0 ? '+' : ''}${numericValue.toFixed(1)}%`;
+  }
+
+  function changeClass(value, lowerIsBetter = false) {
+    if (value === null || value === undefined || !Number.isFinite(Number(value)) || Number(value) === 0) {
+      return 'comparison-neutral';
+    }
+    const improved = lowerIsBetter ? Number(value) < 0 : Number(value) > 0;
+    return improved ? 'comparison-positive' : 'comparison-negative';
+  }
+
   /**
    * Format the secondary analytics snapshot.
    * @param {object} analytics
@@ -46,18 +60,6 @@
       if (!match) return String(value || '');
       const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
       return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-    };
-    const formatChange = (value) => {
-      if (value === null || value === undefined || !Number.isFinite(Number(value))) return 'n/a';
-      const numericValue = Number(value);
-      return `${numericValue > 0 ? '+' : ''}${numericValue.toFixed(1)}%`;
-    };
-    const changeClass = (value, lowerIsBetter = false) => {
-      if (value === null || value === undefined || !Number.isFinite(Number(value)) || Number(value) === 0) {
-        return 'comparison-neutral';
-      }
-      const improved = lowerIsBetter ? Number(value) < 0 : Number(value) > 0;
-      return improved ? 'comparison-positive' : 'comparison-negative';
     };
 
     if (ctx.analyticsWindowBadge) {
@@ -101,16 +103,37 @@
       ctx.timezone,
     );
 
+    updateComparison(details, ctx);
+  }
+
+  /**
+   * Render only the period comparison and spend-drivers sections.
+   */
+  function updateComparison(analytics, ctx) {
+    const { formatCompactNumber } = window.DashboardUtils;
+    const details = analytics && typeof analytics === 'object' ? analytics : {};
     const comparison = details.comparison;
+    const comparisonState = ctx && ctx.comparisonState;
     renderSpendDrivers(comparison, ctx);
     if (ctx.comparisonSubtitle) {
-      ctx.comparisonSubtitle.textContent = comparison
-        ? `Compared with the ${comparison.label}`
-        : 'Select a preset range to compare usage';
+      if (comparison) {
+        ctx.comparisonSubtitle.textContent = `Compared with the ${comparison.label}`;
+      } else if (comparisonState === 'loading') {
+        ctx.comparisonSubtitle.textContent = 'Compared with the previous period';
+      } else if (comparisonState === 'error') {
+        ctx.comparisonSubtitle.textContent = "Couldn't load comparison";
+      } else {
+        ctx.comparisonSubtitle.textContent = 'Select a preset range to compare usage';
+      }
     }
     if (!ctx.comparisonContent) return;
     if (!comparison) {
-      ctx.comparisonContent.innerHTML = '<p class="comparison__empty">No comparison available for this range.</p>';
+      const message = comparisonState === 'loading'
+        ? 'Loading comparison…'
+        : comparisonState === 'error'
+          ? "Couldn't load comparison"
+          : 'No comparison available for this range.';
+      ctx.comparisonContent.innerHTML = `<p class="comparison__empty">${message}</p>`;
       return;
     }
 
@@ -226,13 +249,26 @@
   }
 
   function renderSpendDrivers(comparison, ctx) {
-    const { driversSubtitle: subtitle, driversContent: content } = ctx;
+    const { driversSubtitle: subtitle, driversContent: content, comparisonState } = ctx;
     if (!content) return;
-    if (subtitle) subtitle.textContent = comparison
-      ? `Change in estimated cost by model, compared with the ${comparison.label}`
-      : 'Select a preset range to compare spend by model';
+    if (subtitle) {
+      if (comparison) {
+        subtitle.textContent = `Change in estimated cost by model, compared with the ${comparison.label}`;
+      } else if (comparisonState === 'loading') {
+        subtitle.textContent = 'Comparing spend by model…';
+      } else if (comparisonState === 'error') {
+        subtitle.textContent = '';
+      } else {
+        subtitle.textContent = 'Select a preset range to compare spend by model';
+      }
+    }
     if (!comparison) {
-      content.innerHTML = '<p class="comparison__empty">All time has no previous period. Choose a preset or custom range to see what moved spend.</p>';
+      const message = comparisonState === 'loading'
+        ? 'Loading comparison…'
+        : comparisonState === 'error'
+          ? "Couldn't load comparison"
+          : 'All time has no previous period. Choose a preset or custom range to see what moved spend.';
+      content.innerHTML = `<p class="comparison__empty">${message}</p>`;
       return;
     }
 
@@ -393,5 +429,6 @@
 
   window.DashboardAnalytics = {
     updateAnalytics,
+    updateComparison,
   };
 })();

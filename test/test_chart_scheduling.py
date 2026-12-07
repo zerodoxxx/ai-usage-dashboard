@@ -15,7 +15,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(process.argv[1], 'utf8');
 
-function makeHarness({ initiallyActive = true, nativeIdle = true } = {}) {
+function makeHarness({ initiallyActive = true, nativeIdle = true, mountIds = ['chart-daily', 'chart-hourly-activity'] } = {}) {
   let active = initiallyActive;
   let onActivity;
   let intersectionObserver;
@@ -27,7 +27,7 @@ function makeHarness({ initiallyActive = true, nativeIdle = true } = {}) {
   const targets = {};
   const errors = [];
 
-  for (const id of ['chart-daily', 'chart-hourly-activity']) {
+  for (const id of mountIds) {
     const panel = { hidden: false };
     const target = targets[id] = {
       panel,
@@ -45,9 +45,18 @@ function makeHarness({ initiallyActive = true, nativeIdle = true } = {}) {
       id,
       isConnected: true,
       parentElement: target,
+      dataset: {},
+      innerHTML: '',
       closest(selector) { return selector.startsWith('section') ? target : null; },
       hasAttribute() { return true; },
       setAttribute() {},
+      addEventListener() {},
+      contains() { return false; },
+      querySelector(selector) {
+        return selector === '.heatmap-calendar' && this.innerHTML.includes('heatmap-calendar') ? this : null;
+      },
+      querySelectorAll() { return []; },
+      classList: { add() {}, remove() {}, contains() { return false; } },
     };
   }
 
@@ -102,8 +111,23 @@ function makeHarness({ initiallyActive = true, nativeIdle = true } = {}) {
   const document = {
     readyState: 'complete',
     documentElement: {},
+    body: { appendChild() {} },
     addEventListener() {},
     getElementById(id) { return mounts[id] || null; },
+    createElement() {
+      return {
+        isConnected: true,
+        hidden: false,
+        dataset: {},
+        innerHTML: '',
+        setAttribute() {},
+        removeAttribute() {},
+        addEventListener() {},
+        contains() { return false; },
+        querySelector() { return null; },
+        classList: { add() {}, remove() {}, contains() { return false; } },
+      };
+    },
   };
   vm.runInNewContext(source, {
     window, document, Chart, IntersectionObserver,
@@ -111,9 +135,9 @@ function makeHarness({ initiallyActive = true, nativeIdle = true } = {}) {
     getComputedStyle() { return { getPropertyValue() { return '#fff'; } }; },
   }, { filename: 'charts.js' });
 
-  assert.equal(intersectionObserver.targets.size, 2);
+  assert.equal(intersectionObserver.targets.size, mountIds.length);
   return {
-    charts: window.DashboardCharts, draws, idle, frames, timers, errors, targets,
+    charts: window.DashboardCharts, draws, idle, frames, timers, errors, targets, mounts,
     setActive(value, notify = true) {
       active = value;
       if (notify) onActivity(value);
@@ -225,7 +249,47 @@ function inactiveOrHidden() {
   assert.equal(fallback.draws[0].id, daily);
 }
 
-({ latestVisible, inactiveOrHidden })[process.argv[2]]();
+function heatmapReplacesPlaceholderWhileUnfocused() {
+  const heatmap = 'daily-usage-heatmap';
+  const h = makeHarness({ initiallyActive: false, mountIds: [heatmap] });
+  h.intersect({ [heatmap]: true });
+
+  h.charts.updateCharts({ deferred: ['heatmap'] }, { heatmapDeferred: true });
+  h.drawOne();
+  assert.match(h.mounts[heatmap].innerHTML, /Loading calendar…/);
+
+  // First completed calendar data must replace the placeholder even while unfocused.
+  h.charts.updateHeatmap(
+    { heatmap_daily: [row('2025-01-01', 1)] },
+    { heatmapDeferred: false },
+  );
+  assert.equal(h.idle.length, 1);
+  h.drawOne();
+  assert.match(h.mounts[heatmap].innerHTML, /heatmap-calendar/);
+  assert.match(h.mounts[heatmap].innerHTML, /data-date="2025-01-01"/);
+  assert.doesNotMatch(h.mounts[heatmap].innerHTML, /Loading calendar…/);
+
+  // Later heatmap updates remain throttled while unfocused until focus returns.
+  h.charts.updateHeatmap(
+    { heatmap_daily: [row('2025-01-02', 2)] },
+    { heatmapDeferred: false },
+  );
+  assert.equal(h.idle.length, 0);
+  h.setActive(true);
+  h.drawOne();
+  assert.match(h.mounts[heatmap].innerHTML, /data-date="2025-01-02"/);
+
+  // If the first payload already carried calendar data, later updates stay throttled while unfocused.
+  const full = makeHarness({ initiallyActive: false, mountIds: [heatmap] });
+  full.intersect({ [heatmap]: true });
+  full.charts.updateCharts({ heatmap_daily: [row('2025-01-01', 1)] }, {});
+  full.drawOne();
+  assert.match(full.mounts[heatmap].innerHTML, /data-date="2025-01-01"/);
+  full.charts.updateHeatmap({ heatmap_daily: [row('2025-01-02', 2)] }, {});
+  assert.equal(full.idle.length, 0);
+}
+
+({ latestVisible, inactiveOrHidden, heatmapReplacesPlaceholderWhileUnfocused })[process.argv[2]]();
 """
 
 
@@ -250,3 +314,7 @@ def test_charts_draw_latest_visible_payload() -> None:
 
 def test_charts_wait_while_inactive_or_hidden() -> None:
     _run_chart_harness("inactiveOrHidden")
+
+
+def test_heatmap_replaces_placeholder_while_unfocused() -> None:
+    _run_chart_harness("heatmapReplacesPlaceholderWhileUnfocused")

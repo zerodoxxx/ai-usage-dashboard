@@ -53,6 +53,22 @@ def changed_usage(cached_usage):
     return cached_usage
 
 
+@pytest.fixture
+def defer_store(monkeypatch):
+    monkeypatch.setattr(app_module, "refresh_pricing", lambda: None)
+    real_key = app_module.usage_cache_key
+
+    def fixed_minute(*args, **kwargs):
+        key = real_key(*args, **kwargs)
+        return key._replace(minute=1) if key is not None else None
+
+    monkeypatch.setattr(app_module, "usage_cache_key", fixed_minute)
+    with app_module._USAGE_RESPONSE_CACHE_LOCK:
+        app_module._USAGE_RESPONSE_CACHE.clear()
+    write_usage_sessions("codex", [_session("defer-1")])
+    return TestClient(app_module.app)
+
+
 def _poll(client) -> dict:
     return _usage(client, "tool=codex&time_range=all&allow_stale=true")
 
@@ -552,6 +568,79 @@ def test_changed_store_revision_discards_rebuild_before_publication(monkeypatch,
     assert not app_module._USAGE_RESPONSE_JOBS
 
 
+def test_prewarm_and_first_defer_request_share_one_build(monkeypatch, defer_store) -> None:
+    client = defer_store
+    build = Mock(wraps=app_module.get_tool_usage)
+    monkeypatch.setattr(app_module, "get_tool_usage", build)
+    dashboard_query = (
+        "tool=all&time_range=month&view=summary&include_window_bounds=false"
+        "&include_cost_breakdown=true&defer=heatmap,comparison"
+    )
+    with _count_result_waiters(monkeypatch) as (waiters, reached), _blocked_refresh(monkeypatch) as (started, release):
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            prewarm = workers.submit(app_module._prewarm_usage_caches)
+            assert started.wait(timeout=5)
+            first = workers.submit(_usage, client, dashboard_query)
+            assert reached.wait(timeout=5)
+            waiters.assert_called_once()
+            release.set()
+            prewarm.result(timeout=5)
+            response = first.result(timeout=5)
+    assert build.call_count == 1
+    assert [tuple(sorted(call.kwargs.get("defer", ()))) for call in build.call_args_list] == [("comparison", "heatmap")]
+    assert response.get("deferred") == ["comparison", "heatmap"]
+
+
+def test_revision_retry_keeps_defer_forwarded(monkeypatch, defer_store) -> None:
+    client = defer_store
+    write_usage_sessions("codex", [_session("defer-2")])
+    real_usage = app_module.get_tool_usage
+    computed, forwarded, hold, release = [], [], Event(), Event()
+
+    def usage_then_change(*args, **kwargs):
+        forwarded.append(tuple(sorted(kwargs.get("defer", ()))))
+        payload = real_usage(*args, **kwargs)
+        computed.append(len(payload["sessions"]))
+        if len(computed) == 1:
+            hold.set()
+            assert release.wait(timeout=5)
+        return payload
+
+    monkeypatch.setattr(app_module, "get_tool_usage", usage_then_change)
+    with ThreadPoolExecutor(max_workers=1) as clients:
+        fresh = clients.submit(_usage, client, "tool=codex&time_range=30d&defer=heatmap,comparison")
+        assert hold.wait(timeout=5)
+        write_usage_sessions("codex", [_session("defer-3")])
+        release.set()
+        after = fresh.result(timeout=5)
+
+    # The discarded build and its retry must both carry the requested defer tokens.
+    assert computed == [2, 3]
+    assert forwarded == [("comparison", "heatmap"), ("comparison", "heatmap")]
+    assert after.get("deferred") == ["comparison", "heatmap"]
+
+
+def test_defer_and_full_responses_do_not_share_a_cache_entry(defer_store) -> None:
+    client = defer_store
+    full_query = "tool=codex&time_range=30d"
+
+    assert "deferred" not in _usage(client, full_query)
+    deferred = _usage(client, f"{full_query}&defer=comparison,heatmap")
+    assert deferred.get("deferred") == ["comparison", "heatmap"]
+    assert "deferred" not in _usage(client, full_query)
+
+
+def test_defer_token_order_shares_one_build(monkeypatch, defer_store) -> None:
+    client = defer_store
+    build = Mock(wraps=app_module.get_tool_usage)
+    monkeypatch.setattr(app_module, "get_tool_usage", build)
+    first = _usage(client, "tool=codex&time_range=all&defer=heatmap,comparison")
+    second = _usage(client, "tool=codex&time_range=all&defer=comparison,heatmap")
+
+    assert second == first
+    assert build.call_count == 1
+
+
 def test_sustained_writes_return_last_snapshot_and_publish_it_under_its_start_key(monkeypatch, cached_usage) -> None:
     client, before = cached_usage
     write_usage_sessions("codex", [_session("changed-1")])
@@ -685,3 +774,36 @@ def test_etag_hash_computed_once_per_build(monkeypatch, changed_usage) -> None:
     assert client.get(USAGE_URL).headers["etag"] == etag
     assert client.get(USAGE_URL, headers={"If-None-Match": etag}).status_code == 304
     assert hashes.call_count == 1
+
+
+def test_request_after_local_midnight_does_not_join_previous_day_job(monkeypatch, aggregation_clock) -> None:
+    zone = ZoneInfo("Asia/Kolkata")
+    aggregation_clock.current = datetime(2026, 7, 31, 23, 59, 30, tzinfo=zone)
+    write_usage_sessions("codex", [_session_at("july", datetime(2026, 7, 20, 12, 0, tzinfo=zone))])
+    query = "tool=codex&time_range=month&view=summary&include_window_bounds=false"
+    started, release = Event(), Event()
+    real_usage = app_module.get_tool_usage
+
+    def hold_after_computing(*args, **kwargs):
+        data = real_usage(*args, **kwargs)
+        if not started.is_set():
+            started.set()
+            assert release.wait(timeout=5), "Timed out waiting to release the first build"
+        return data
+
+    monkeypatch.setattr(app_module, "get_tool_usage", hold_after_computing)
+    client = TestClient(app_module.app)
+    with _count_result_waiters(monkeypatch) as (_waiters, reached):
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            july = workers.submit(_usage, client, query)
+            assert started.wait(timeout=5)
+            aggregation_clock.current += timedelta(seconds=40)  # 00:00:10 on Aug 1
+            august = workers.submit(_usage, client, query)
+            assert reached.wait(timeout=5)
+            release.set()
+            july.result(timeout=5)
+            august_body = august.result(timeout=5)
+
+    # The July session is outside the August month view; joining the earlier job's
+    # July body would have reported its 1,100 tokens.
+    assert august_body["summary"]["total_tokens"] == 0
