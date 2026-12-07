@@ -63,6 +63,7 @@
   let stage2Controller = null;
   let insightsController = null;
   let insightsFetchState = null;
+  let committedSnapshotId = 0;
   const deferredErrors = { heatmap: false, comparison: false };
 
   function usageValidatorKey(request) {
@@ -154,7 +155,12 @@
   // The comparison is a deferred stage, and the projections are run-rate extrapolations
   // from the server clock: stages fetched seconds apart drift them with identical usage.
   // Usage changes still show up in the summary/timeline fields compared alongside.
-  const STAGE_VOLATILE_ANALYTICS = new Set(['comparison', 'projected_30d_usd', 'monthly_projection_usd']);
+  const STAGE_VOLATILE_ANALYTICS = new Set([
+    'comparison',
+    'projected_30d_usd',
+    'monthly_projection_usd',
+    'projection_basis',
+  ]);
 
   function analyticsWithoutVolatile(analytics) {
     if (!analytics || typeof analytics !== 'object') return analytics;
@@ -569,9 +575,77 @@
     }
   }
 
+  function projectionAmount(analytics) {
+    if (!analytics || typeof analytics !== 'object') return 0;
+    const parsed = Number(analytics.projected_30d_usd ?? analytics.monthly_projection_usd);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  // Mirrors PROJECTION_LABELS / projectionBasisLabel in analytics.js (not exported).
+  const ANALYTICS_PROJECTION_LABELS = {
+    all_run_rate: 'All-time daily average × 30',
+    current_month_run_rate: 'Current-month daily average × 30',
+    custom_run_rate: 'Selected-range daily average × 30',
+    '30d_run_rate': '30-day daily average × 30',
+    '7d_run_rate': '7-day daily average × 30',
+    '24h_run_rate': '24-hour daily average × 30',
+  };
+
+  function analyticsProjectionBasisLabel(basis) {
+    return ANALYTICS_PROJECTION_LABELS[basis] || 'Filter daily average × 30';
+  }
+
+  /** Apply follow-up run-rate projections to patched state and DOM before committing an ETag. */
+  function patchProjection(patched, nextData) {
+    const nextAnalytics = nextData && typeof nextData.analytics === 'object' ? nextData.analytics : null;
+    if (!nextAnalytics) return;
+    const hasProjected30d = Object.hasOwn(nextAnalytics, 'projected_30d_usd');
+    const hasMonthly = Object.hasOwn(nextAnalytics, 'monthly_projection_usd');
+    const hasBasis = Object.hasOwn(nextAnalytics, 'projection_basis');
+    if (!hasProjected30d && !hasMonthly && !hasBasis) return;
+
+    const currentAnalytics = patched.analytics && typeof patched.analytics === 'object' ? patched.analytics : {};
+    const updatedAnalytics = { ...currentAnalytics };
+    if (hasProjected30d || hasMonthly) {
+      if (hasProjected30d) updatedAnalytics.projected_30d_usd = nextAnalytics.projected_30d_usd;
+      else delete updatedAnalytics.projected_30d_usd;
+      if (hasMonthly) updatedAnalytics.monthly_projection_usd = nextAnalytics.monthly_projection_usd;
+      else delete updatedAnalytics.monthly_projection_usd;
+    }
+    if (hasBasis) {
+      updatedAnalytics.projection_basis = nextAnalytics.projection_basis;
+    }
+    patched.analytics = updatedAnalytics;
+
+    if (hasProjected30d || hasMonthly) {
+      const amount = projectionAmount(updatedAnalytics);
+      const { formatUsd } = window.DashboardUtils;
+      if (elements.readoutBurn) {
+        elements.readoutBurn.textContent = formatUsd(amount, 2);
+      }
+      if (elements.analyticsMonthlyProjection) {
+        const precision = Math.abs(amount) >= 1 ? 2 : 4;
+        elements.analyticsMonthlyProjection.textContent = formatUsd(amount, precision);
+      }
+    }
+    if (hasBasis) {
+      if (elements.cardBurnSubtext) {
+        const unpricedCount = Number(patched.summary && patched.summary.unpriced_model_count);
+        const burnSub = projectionSubtext(updatedAnalytics.projection_basis);
+        elements.cardBurnSubtext.textContent = (Number.isFinite(unpricedCount) && unpricedCount > 0)
+          ? `${burnSub}, partial cost`
+          : burnSub;
+      }
+      if (elements.analyticsProjectionBasis) {
+        elements.analyticsProjectionBasis.textContent = analyticsProjectionBasisLabel(updatedAnalytics.projection_basis);
+      }
+    }
+  }
+
   async function runStage2Heatmap(generation, request) {
     if (!isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
     if (!window.DashboardApi || typeof window.DashboardApi.requestUsageStage !== 'function') return;
+    const snapshotId = committedSnapshotId;
     if (deferredErrors.heatmap && state.currentUsageData) {
       deferredErrors.heatmap = false;
       patchHeatmapConsumers(state.currentUsageData, request);
@@ -582,12 +656,12 @@
     let lastError = null;
     try {
       for (let attempt = 0; attempt <= STAGE2_HEATMAP_MAX_RETRIES; attempt += 1) {
-        if (controller.signal.aborted || !isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
+        if (controller.signal.aborted || !isCurrentUsageRequest(generation) || !activeFilterMatches(request) || snapshotId !== committedSnapshotId) return;
         if (!state.currentUsageData || !deferredSections(state.currentUsageData).includes('heatmap')) return;
 
         try {
           const result = await requestStage2HeatmapAttempt(request, controller.signal);
-          if (controller.signal.aborted || !isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
+          if (controller.signal.aborted || !isCurrentUsageRequest(generation) || !activeFilterMatches(request) || snapshotId !== committedSnapshotId) return;
           if (result.status === 'aborted' || result.status !== 'ok') return;
           if (!state.currentUsageData || !deferredSections(state.currentUsageData).includes('heatmap')) return;
 
@@ -609,6 +683,7 @@
                 comparison: data.analytics.comparison,
               };
             }
+            patchProjection(patched, data);
             if (Array.isArray(data.deferred) && data.deferred.length > 0) {
               patched.deferred = data.deferred;
             } else {
@@ -638,6 +713,7 @@
             || controller.signal.aborted
             || !isCurrentUsageRequest(generation)
             || !activeFilterMatches(request)
+            || snapshotId !== committedSnapshotId
           ) {
             return;
           }
@@ -651,7 +727,7 @@
         }
       }
 
-      if (controller.signal.aborted || !isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
+      if (controller.signal.aborted || !isCurrentUsageRequest(generation) || !activeFilterMatches(request) || snapshotId !== committedSnapshotId) return;
       console.warn('Failed to fetch stage-2 heatmap:', lastError);
       deferredErrors.heatmap = true;
       if (state.currentUsageData) patchHeatmapConsumers(state.currentUsageData, request);
@@ -665,7 +741,13 @@
     if (!state.currentUsageData || !deferredSections(state.currentUsageData).includes('comparison')) return;
     if (!window.DashboardApi || typeof window.DashboardApi.requestUsageStage !== 'function') return;
     const requestKey = usageValidatorKey(request);
-    if (insightsFetchState && insightsFetchState.generation === generation && insightsFetchState.key === requestKey) {
+    const snapshotId = committedSnapshotId;
+    if (
+      insightsFetchState
+      && insightsFetchState.generation === generation
+      && insightsFetchState.key === requestKey
+      && insightsFetchState.snapshotId === snapshotId
+    ) {
       return;
     }
     if (deferredErrors.comparison) {
@@ -675,7 +757,7 @@
     if (insightsController) insightsController.abort();
     const controller = new AbortController();
     insightsController = controller;
-    insightsFetchState = { generation, key: requestKey };
+    insightsFetchState = { generation, key: requestKey, snapshotId };
     try {
       const result = await window.DashboardApi.requestUsageStage(
         request.tool,
@@ -688,7 +770,14 @@
           signal: controller.signal,
         },
       );
-      if (!insightsOpen || !isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
+      if (
+        !insightsOpen
+        || !isCurrentUsageRequest(generation)
+        || !activeFilterMatches(request)
+        || snapshotId !== committedSnapshotId
+      ) {
+        return;
+      }
       if (result.status !== 'ok') return;
 
       // Full comparison response supersedes an in-flight stage-2 heatmap fetch.
@@ -712,6 +801,7 @@
             comparison: data.analytics ? data.analytics.comparison : null,
           },
         };
+        patchProjection(patched, data);
         if (heatmapIncluded) {
           for (const field of HEATMAP_FIELDS) patched[field] = data[field];
         }
@@ -742,7 +832,12 @@
         await applyFullFallbackPayload(data, request, generation, result.etag || null);
       }
     } catch (err) {
-      if ((err && err.name === 'AbortError') || !isCurrentUsageRequest(generation) || !activeFilterMatches(request)) {
+      if (
+        (err && err.name === 'AbortError')
+        || !isCurrentUsageRequest(generation)
+        || !activeFilterMatches(request)
+        || snapshotId !== committedSnapshotId
+      ) {
         return;
       }
       console.warn('Failed to fetch Insights comparison:', err);
@@ -769,6 +864,8 @@
       return;
     }
     if (!state.appliedRequest || !state.currentUsageData) return;
+    // Defer comparison until an in-flight refresh or pending render commits its bill snapshot.
+    if (state.activeUsageRequest !== null || state.pendingRender) return;
     if (deferredSections(state.currentUsageData).includes('comparison')) {
       loadDeferredComparison(state.usageRequestGeneration, state.appliedRequest)
         .catch((err) => console.error('Error loading comparison:', err));
@@ -973,6 +1070,7 @@
 
     lastUsageRender = null;
     committedUsage = null;
+    committedSnapshotId += 1;
     state.currentUsageData = data;
 
     // Update UI components
@@ -1319,7 +1417,7 @@
     const sessionCount = num(totals.session_count);
     const callCount = num(totals.call_count);
     const unpricedCount = num(totals.unpriced_model_count);
-    const burn = num(details.projected_30d_usd ?? details.monthly_projection_usd);
+    const burn = projectionAmount(details);
     const hasUsage = totalTokens > 0 || callCount > 0;
     const storeUnavailable = elements.storeHealthBanner && !elements.storeHealthBanner.hidden;
     const emptyText = storeUnavailable ? '' : NO_USAGE;

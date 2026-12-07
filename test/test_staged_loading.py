@@ -1584,6 +1584,222 @@ async function scenarioPollAfterClosingInsightsRequiresFreshOnFormatSwitch() {
   assert.equal(h.fetchCalls[4].headers['If-None-Match'], '"hm-2"');
 }
 
+async function scenarioInsightsOpenedMidRefreshDefersUntilBillCommits() {
+  const h = createHarness();
+  await h.start();
+
+  // Initial $12.50 bill + calendar committed.
+  h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-1"' });
+  await h.flushMicrotasks();
+  h.fetchCalls[1].resolveJson(
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    { etag: '"hm-1"' },
+  );
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.deepEqual(h.odometerCalls.boot, [12.5]);
+
+  // Refresh starts ($19.75 pending); Insights opens mid-refresh.
+  h.manualRefresh();
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 3);
+
+  h.openTab(2);
+  await h.flushMicrotasks();
+  // Must not start comparison against the superseded $12.50 snapshot while refresh is in flight.
+  assert.equal(h.fetchCalls.length, 3);
+
+  // Refreshed $19.75 bill arrives -> calendar and comparison are requested against the $19.75 snapshot.
+  const refreshedBill = makeBillPayload({ deferred: ['comparison', 'heatmap'] });
+  refreshedBill.summary.cost_cached_usd = 19.75;
+  h.fetchCalls[2].resolveJson(refreshedBill, { etag: '"bill-2"' });
+  await h.flushMicrotasks();
+  h.flushIdle();
+
+  assert.deepEqual(h.odometerCalls.update, [19.75]);
+  assert.equal(h.fetchCalls.length, 5);
+  const compCall = h.fetchCalls.slice(3).find((c) => !c.url.includes('defer='));
+  const hmCall = h.fetchCalls.slice(3).find((c) => /defer=comparison$/.test(c.url));
+  assert.ok(compCall, 'Expected comparison fetch after refreshed bill commits');
+  assert.ok(hmCall, 'Expected calendar fetch after refreshed bill commits');
+  assert.equal(hmCall.aborted, false);
+
+  const hmPayload = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] });
+  hmPayload.summary.cost_cached_usd = 19.75;
+  hmCall.resolveJson(hmPayload, { etag: '"hm-2"' });
+  await h.flushMicrotasks();
+  h.flushIdle();
+
+  const fullPayload = makeFullPayload();
+  fullPayload.summary.cost_cached_usd = 19.75;
+  fullPayload.analytics.comparison.current.cost_cached_usd = 19.75;
+  compCall.resolveJson(fullPayload, { etag: '"full-2"' });
+  await h.flushMicrotasks();
+
+  assert.deepEqual(h.odometerCalls.update, [19.75]);
+  assert.match(h.elements['comparison-content'].innerHTML, /Est\. cost/);
+  assert.match(h.elements['daily-usage-heatmap'].innerHTML, /heatmap-calendar/);
+}
+
+async function scenarioInsightsOpenedMidPoll304StartsComparison() {
+  const h = createHarness();
+  await h.start();
+
+  h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-1"' });
+  await h.flushMicrotasks();
+  h.fetchCalls[1].resolveJson(
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    { etag: '"hm-1"' },
+  );
+  await h.flushMicrotasks();
+  h.flushIdle();
+
+  // Poll starts; Insights opens mid-poll, then poll gets 304.
+  await h.firePoll();
+  assert.equal(h.fetchCalls.length, 3);
+  h.openTab(2);
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 3);
+
+  h.fetchCalls[2].resolve304('"hm-1"');
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 4);
+  assert.doesNotMatch(h.fetchCalls[3].url, /defer=/);
+
+  h.fetchCalls[3].resolveJson(makeFullPayload(), { etag: '"full-1"' });
+  await h.flushMicrotasks();
+  assert.match(h.elements['comparison-content'].innerHTML, /Est\. cost/);
+}
+
+async function scenarioStage2HeatmapUpdatesProjectionBeforeSavingEtag() {
+  const h = createHarness();
+  await h.start();
+
+  h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-75"' });
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.equal(h.elements['readout-burn'].textContent, '$75.00');
+  assert.equal(h.elements['analytics-monthly-projection'].textContent, '$75.00');
+  assert.equal(h.elements['card-burn-subtext'].textContent, "Projected from this month's daily average");
+  assert.equal(h.elements['analytics-projection-basis'].textContent, 'Current-month daily average × 30');
+
+  // Stage 2 heatmap returns matching bill subset with updated $50 projection, basis, and new ETag.
+  const hm50 = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] });
+  hm50.analytics.projected_30d_usd = 50.0;
+  hm50.analytics.monthly_projection_usd = 50.0;
+  hm50.analytics.projection_basis = '30d_run_rate';
+  h.fetchCalls[1].resolveJson(hm50, { etag: '"hm-50"' });
+  await h.flushMicrotasks();
+  h.flushIdle();
+
+  // Next poll sends the new ETag and gets 304 Not Modified.
+  await h.firePoll();
+  assert.equal(h.fetchCalls.length, 3);
+  assert.equal(h.fetchCalls[2].headers['If-None-Match'], '"hm-50"');
+  h.fetchCalls[2].resolve304('"hm-50"');
+  await h.flushMicrotasks();
+
+  assert.equal(h.elements['readout-burn'].textContent, '$50.00');
+  assert.equal(h.elements['analytics-monthly-projection'].textContent, '$50.00');
+  assert.equal(h.elements['card-burn-subtext'].textContent, "Projected from the past 30 days' daily average");
+  assert.equal(h.elements['analytics-projection-basis'].textContent, '30-day daily average × 30');
+  assert.deepEqual(h.odometerCalls.update, []);
+  assert.equal(h.spyCounts.updateCharts, 1);
+  assert.equal(h.spyCounts.updateAnalytics, 1);
+  assert.equal(h.spyCounts.updateHeatmap, 1);
+}
+
+async function scenarioComparisonUpdatesProjectionBeforeSavingEtag() {
+  const h = createHarness();
+  await h.start();
+
+  h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-75"' });
+  await h.flushMicrotasks();
+  h.fetchCalls[1].resolveJson(
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    { etag: '"hm-75"' },
+  );
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.equal(h.elements['readout-burn'].textContent, '$75.00');
+  assert.equal(h.elements['analytics-monthly-projection'].textContent, '$75.00');
+
+  // Open Insights: comparison returns matching bill subset with $50 projection and new ETag.
+  h.openTab(2);
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 3);
+  const full50 = makeFullPayload();
+  full50.analytics.projected_30d_usd = 50.0;
+  full50.analytics.monthly_projection_usd = 50.0;
+  h.fetchCalls[2].resolveJson(full50, { etag: '"full-50"' });
+  await h.flushMicrotasks();
+
+  // Next poll sends the new ETag and gets 304 Not Modified.
+  await h.firePoll();
+  assert.equal(h.fetchCalls.length, 4);
+  assert.equal(h.fetchCalls[3].headers['If-None-Match'], '"full-50"');
+  h.fetchCalls[3].resolve304('"full-50"');
+  await h.flushMicrotasks();
+
+  assert.equal(h.elements['readout-burn'].textContent, '$50.00');
+  assert.equal(h.elements['analytics-monthly-projection'].textContent, '$50.00');
+  assert.deepEqual(h.odometerCalls.update, []);
+  assert.equal(h.spyCounts.updateCharts, 1);
+  assert.equal(h.spyCounts.updateAnalytics, 1);
+}
+
+async function scenarioStaleComparisonDroppedAfterPollCommitsNewerBill() {
+  const h = createHarness();
+  await h.start();
+
+  h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-1"' });
+  await h.flushMicrotasks();
+
+  // Open Insights: stage-2 heatmap (fetchCalls[1]) and comparison (fetchCalls[2])
+  // are both in flight for gen 1, snapshot 1 ($12.50).
+  h.openTab(2);
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 3);
+  assert.match(h.fetchCalls[1].url, /defer=comparison/);
+  assert.doesNotMatch(h.fetchCalls[2].url, /defer=/);
+
+  // Stage-2 heatmap resolves with a newer full payload ($19.75, snapshot 2, same gen 1)
+  // via fallback render, with comparison included.
+  const baseBill = makeBillPayload();
+  const bill2 = {
+    ...makeBillPayload({
+      summary: {
+        ...baseBill.summary,
+        cost_cached_usd: 19.75,
+        total_cost_usd: 19.75,
+      },
+      analytics: {
+        ...baseBill.analytics,
+        comparison: {
+          ...makeComparison(),
+          current: { cost_cached_usd: 19.75, total_tokens: 1500, call_count: 5 },
+        },
+      },
+    }),
+    ...makeHeatmapFields(),
+  };
+  delete bill2.deferred;
+  h.fetchCalls[1].resolveJson(bill2, { etag: '"bill-2"' });
+  await h.flushMicrotasks();
+  h.flushIdle();
+
+  assert.deepEqual(h.odometerCalls.update, [19.75]);
+  assert.equal(h.fetchCalls[2].aborted, false);
+
+  // Old comparison response ($12.50, gen 1, snapshot 1) resolves last and must be dropped.
+  h.fetchCalls[2].resolveJson(makeFullPayload(), { etag: '"full-1"' });
+  await h.flushMicrotasks();
+
+  assert.deepEqual(h.odometerCalls.update, [19.75]);
+  assert.match(h.elements['comparison-content'].innerHTML, /Est\. cost/);
+  assert.match(h.elements['daily-usage-heatmap'].innerHTML, /heatmap-calendar/);
+}
+
 const scenarios = {
   billThenStage2: scenarioBillThenStage2,
   filterChangeDiscardsStage2: scenarioFilterChangeDiscardsStage2,
@@ -1611,6 +1827,11 @@ const scenarios = {
   calendarTimeoutRetryAndError: scenarioCalendarTimeoutRetryAndError,
   pollAfterClosingInsightsDefersComparison: scenarioPollAfterClosingInsightsDefersComparison,
   pollAfterClosingInsightsRequiresFreshOnFormatSwitch: scenarioPollAfterClosingInsightsRequiresFreshOnFormatSwitch,
+  insightsOpenedMidRefreshDefersUntilBillCommits: scenarioInsightsOpenedMidRefreshDefersUntilBillCommits,
+  insightsOpenedMidPoll304StartsComparison: scenarioInsightsOpenedMidPoll304StartsComparison,
+  stage2HeatmapUpdatesProjectionBeforeSavingEtag: scenarioStage2HeatmapUpdatesProjectionBeforeSavingEtag,
+  comparisonUpdatesProjectionBeforeSavingEtag: scenarioComparisonUpdatesProjectionBeforeSavingEtag,
+  staleComparisonDroppedAfterPollCommitsNewerBill: scenarioStaleComparisonDroppedAfterPollCommitsNewerBill,
 };
 
 scenarios[scenario]().then(
@@ -1652,6 +1873,11 @@ scenarios[scenario]().then(
         "calendarTimeoutRetryAndError",
         "pollAfterClosingInsightsDefersComparison",
         "pollAfterClosingInsightsRequiresFreshOnFormatSwitch",
+        "insightsOpenedMidRefreshDefersUntilBillCommits",
+        "insightsOpenedMidPoll304StartsComparison",
+        "stage2HeatmapUpdatesProjectionBeforeSavingEtag",
+        "comparisonUpdatesProjectionBeforeSavingEtag",
+        "staleComparisonDroppedAfterPollCommitsNewerBill",
     ],
 )
 def test_staged_loading_scenario(scenario: str) -> None:
