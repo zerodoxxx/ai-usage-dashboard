@@ -63,7 +63,10 @@
     { mount: 'chart-hourly-activity', key: 'hourly', render: updateHourlyChart },
   ];
   const dailyState = { days: [], totals: { cost: 0, calls: 0, tokens: 0 }, multiYear: false };
-  const heatmapState = { cells: [], timezone: '', metric: 'cost', structureKey: '', emptyText: EMPTY_TEXT };
+  const heatmapState = {
+    cells: [], timezone: '', metric: 'cost', structureKey: '', emptyText: EMPTY_TEXT,
+    dataDrawn: false, placeholderDrawn: false,
+  };
   let latestFocus = null;
   let dailyFocus = null;
   let heatmapFocus = null;
@@ -2064,10 +2067,19 @@
     return `${label}${fmtDay(cell.date, true)}: ${heatmapMetricSummary(cell)}. Press Enter or Space to pin details.`;
   }
 
-  function updateDailyHeatmap(data, ctx, focus) {
-    const isDeferred = Array.isArray(data.deferred)
+  function isDeferredHeatmap(data) {
+    return Array.isArray(data.deferred)
       && data.deferred.includes('heatmap')
       && !Array.isArray(data.heatmap_daily);
+  }
+
+  function updateDailyHeatmap(data, ctx, focus) {
+    const isDeferred = isDeferredHeatmap(data);
+    if (isDeferred) {
+      if (!heatmapState.dataDrawn) heatmapState.placeholderDrawn = true;
+    } else {
+      heatmapState.dataDrawn = true;
+    }
     heatmapState.emptyText = isDeferred
       ? ((ctx && ctx.heatmapFailed) ? "Couldn't load calendar" : 'Loading calendar…')
       : EMPTY_TEXT;
@@ -2569,9 +2581,16 @@
     const payload = data && typeof data === 'object' ? data : {};
     for (const section of sections) {
       if (!section.target) continue;
+      // Let the first completed calendar payload replace a deferred loading placeholder even while unfocused.
+      const sectionAllowInactive = allowInactive
+        || (section.mount === 'daily-usage-heatmap'
+          && !active
+          && heatmapState.placeholderDrawn
+          && !heatmapState.dataDrawn
+          && !isDeferredHeatmap(payload));
       section.pending = {
         data: payload, ctx,
-        allowInactive: allowInactive && section.intersecting !== false,
+        allowInactive: sectionAllowInactive && section.intersecting !== false,
         animate: active && section.intersecting !== false,
       };
     }
@@ -2583,8 +2602,9 @@
     const section = sections.find((item) => item.mount === 'daily-usage-heatmap');
     if (!section || !section.target) return;
     const active = isPageActive();
-    const allowInactive = !active && !section.drawn;
     const payload = data && typeof data === 'object' ? data : {};
+    const isPlaceholder = isDeferredHeatmap(payload) && !(ctx && ctx.heatmapFailed);
+    const allowInactive = !active && (isPlaceholder ? !section.drawn : !heatmapState.dataDrawn);
     section.pending = {
       data: payload,
       ctx,
