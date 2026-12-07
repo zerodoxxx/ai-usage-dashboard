@@ -13,6 +13,37 @@
   let currentAbortController = null;
   let isFetching = false;
   let lastUsageResponse = null;
+  const secondaryControllers = new Set();
+
+  function abortSecondaryRequests() {
+    secondaryControllers.forEach((controller) => controller.abort());
+    secondaryControllers.clear();
+  }
+
+  function buildUsageParams(
+    tool,
+    timeRange,
+    customRange = {},
+    { allowStale = false, view = 'full', includeWindowBounds = true, defer = null } = {},
+  ) {
+    const query = new URLSearchParams({
+      tool,
+      time_range: timeRange,
+    });
+    if (view && view !== 'full') query.set('view', view);
+    if (!includeWindowBounds) query.set('include_window_bounds', 'false');
+    if (view === 'summary' && !includeWindowBounds) query.set('include_cost_breakdown', 'true');
+    if (allowStale) query.set('allow_stale', 'true');
+    const deferList = Array.isArray(defer)
+      ? defer.filter(Boolean)
+      : (typeof defer === 'string' && defer.trim() ? [defer.trim()] : []);
+    if (deferList.length > 0) query.set('defer', deferList.join(','));
+    if (timeRange === 'custom') {
+      if (customRange && customRange.start) query.set('start', customRange.start);
+      if (customRange && customRange.end) query.set('end', customRange.end);
+    }
+    return query;
+  }
 
   /**
    * Fetch reference pricing table from /api/pricing.
@@ -112,13 +143,14 @@
     timeRange,
     isUserInitiated = false,
     customRange = {},
-    { allowStale = false, etag = null, view = 'full', includeWindowBounds = true } = {},
+    { allowStale = false, etag = null, view = 'full', includeWindowBounds = true, defer = null } = {},
   ) {
     if (isUserInitiated) {
       if (currentAbortController) {
         currentAbortController.abort();
         currentAbortController = null;
       }
+      abortSecondaryRequests();
       isFetching = false;
     } else if (isFetching) {
       return { status: 'skipped' };
@@ -129,18 +161,9 @@
     currentAbortController = controller;
 
     try {
-      const query = new URLSearchParams({
-        tool,
-        time_range: timeRange,
+      const query = buildUsageParams(tool, timeRange, customRange, {
+        allowStale, view, includeWindowBounds, defer,
       });
-      if (view && view !== 'full') query.set('view', view);
-      if (!includeWindowBounds) query.set('include_window_bounds', 'false');
-      if (view === 'summary' && !includeWindowBounds) query.set('include_cost_breakdown', 'true');
-      if (allowStale) query.set('allow_stale', 'true');
-      if (timeRange === 'custom') {
-        if (customRange && customRange.start) query.set('start', customRange.start);
-        if (customRange && customRange.end) query.set('end', customRange.end);
-      }
       const init = { signal: controller.signal, cache: 'no-store' };
       if (etag) init.headers = { 'If-None-Match': etag };
       const res = await fetch(`/api/usage?${query.toString()}`, init);
@@ -171,6 +194,53 @@
         currentAbortController = null;
         isFetching = false;
       }
+    }
+  }
+
+  /**
+   * Fetch a follow-up usage representation (stage 2 heatmap or Insights comparison)
+   * without blocking or disturbing primary usage polling state.
+   */
+  async function requestUsageStage(
+    tool,
+    timeRange,
+    customRange = {},
+    { etag = null, view = 'full', includeWindowBounds = true, defer = null, signal = null } = {},
+  ) {
+    const controller = new AbortController();
+    secondaryControllers.add(controller);
+    const onExternalAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    try {
+      const query = buildUsageParams(tool, timeRange, customRange, {
+        allowStale: false, view, includeWindowBounds, defer,
+      });
+      const init = { signal: controller.signal, cache: 'no-store' };
+      if (etag) init.headers = { 'If-None-Match': etag };
+      const res = await fetch(`/api/usage?${query.toString()}`, init);
+      if (res.status === 304) {
+        return { status: 'not-modified' };
+      }
+      if (!res.ok) {
+        const errorText = await res.text();
+        throw new Error(`API error ${res.status}: ${errorText}`);
+      }
+      const body = await res.text();
+      const responseEtag = res.headers && typeof res.headers.get === 'function'
+        ? res.headers.get('ETag')
+        : null;
+      return { status: 'ok', data: JSON.parse(body), etag: responseEtag || null };
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return { status: 'aborted' };
+      }
+      throw err;
+    } finally {
+      if (signal) signal.removeEventListener('abort', onExternalAbort);
+      secondaryControllers.delete(controller);
     }
   }
 
@@ -222,6 +292,8 @@
     updatePricingStatus,
     getModelRates,
     requestUsage,
+    requestUsageStage,
+    abortSecondaryRequests,
     requestSessions,
   };
 })();

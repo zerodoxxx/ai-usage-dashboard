@@ -9,10 +9,10 @@ import os
 import re
 import sqlite3
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from threading import RLock
 from time import monotonic
@@ -24,10 +24,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import TypeAdapter
 from starlette.responses import Response
 
+from src.parsers import aggregator
 from src.parsers.aggregator import UsageCacheKey, get_tool_sessions, get_tool_usage, usage_cache_key
 from src.pricing import active_pricing_payload, pricing_metadata
 from src.pricing import schedule_pricing_refresh as refresh_pricing  # Existing app-level test hook.
 from src.t3_agy_usage import T3AntigravityCapture
+from src.timezones import local_timezone
 
 logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent
@@ -55,7 +57,8 @@ class _UsageResponse(NamedTuple):
     etag: str
 
 
-_UsageQuery = tuple[str, str, str | None, str | None, bool, bool, bool]
+_UsageQuery = tuple[str, str, str | None, str | None, bool, bool, bool, tuple[str, ...]]
+_ALLOWED_DEFER_TOKENS = frozenset({"heatmap", "comparison"})
 _USAGE_RESPONSE_CACHE: OrderedDict[tuple[Any, ...], _UsageResponse] = OrderedDict()
 _USAGE_RESPONSE_CACHE_LOCK = RLock()
 _USAGE_RESPONSE_CACHE_LIMIT = 16
@@ -130,19 +133,65 @@ def _same_revision(
     """Whether two snapshots describe the same store and pricing revision.
 
     The minute is excluded: time-dependent parts were computed during the build.
+    The local calendar day is included: a request after local midnight (or a month
+    boundary) must not reuse a body whose period was computed before it.
     A catalog version bump alone is the aggregation discovering models used
     locally, which it prices consistently. A change of pricing provenance (a
     refresh) or of the store signature (including the WAL) is a real revision change.
     """
-    return left.store == right.store and left_provenance == right_provenance
+    return (
+        left.store == right.store
+        and left_provenance == right_provenance
+        and _local_date(left) == _local_date(right)
+    )
+
+
+def _local_date(key: UsageCacheKey) -> date:
+    """Dashboard-local calendar day of a key; day and month rollovers change period bodies."""
+    return datetime.fromtimestamp(key.minute * 60, tz=local_timezone()).date()
+
+
+def _staging_enabled() -> bool:
+    return os.environ.get("AI_USAGE_STAGED", "1") != "0"
+
+
+def _normalize_defer_tokens(defer: Iterable[str]) -> tuple[str, ...]:
+    if isinstance(defer, (str, bytes)):
+        raise ValueError(f"Unsupported defer argument: {defer!r}. Expected an iterable of 'comparison', 'heatmap'.")
+    tokens = {str(item) for item in defer}
+    unknown = sorted(tokens - _ALLOWED_DEFER_TOKENS)
+    if unknown:
+        allowed = ", ".join(sorted(_ALLOWED_DEFER_TOKENS))
+        raise ValueError(f"Unsupported defer value: {unknown[0]!r}. Expected one of: {allowed}.")
+    return tuple(sorted(tokens))
+
+
+def _parse_defer_query(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, str) or not raw:
+        return ()
+    tokens = {part.strip() for part in raw.split(",") if part.strip()}
+    unknown = sorted(tokens - _ALLOWED_DEFER_TOKENS)
+    if unknown:
+        allowed = ", ".join(sorted(_ALLOWED_DEFER_TOKENS))
+        raise ValueError(f"Unsupported defer value: {unknown[0]!r}. Expected one of: {allowed}.")
+    return tuple(sorted(tokens))
 
 
 def _usage_response_key(query: _UsageQuery, *, check_health: bool = True) -> UsageCacheKey | None:
+    tool, time_range, start, end, include_sessions, include_window_bounds, include_cost_breakdown, defer = query
     key = usage_cache_key(
-        *query[:4], include_sessions=query[4], include_window_bounds=query[5], check_health=check_health,
+        tool, time_range, start, end, include_sessions=include_sessions,
+        include_window_bounds=include_window_bounds, check_health=check_health,
     )
-    if key is not None and query[6]:
-        return key._replace(view=(*key.view, "cost_breakdown"))
+    if key is None:
+        return None
+    extra: list[Any] = []
+    if include_cost_breakdown:
+        extra.append("cost_breakdown")
+    if defer:
+        extra.append(("defer", defer))
+    if extra:
+        return key._replace(view=(*key.view, *extra))
     return key
 
 
@@ -158,11 +207,12 @@ def _build_usage_response(
     start key, which no longer matches the current key (polls may serve it; the
     next fresh request rebuilds).
     """
-    tool, time_range, start, end, include_sessions, include_window_bounds, include_cost_breakdown = query
+    tool, time_range, start, end, include_sessions, include_window_bounds, include_cost_breakdown, defer = query
     breakdown_options = {"include_cost_breakdown": True} if include_cost_breakdown else {}
+    defer_options = {"defer": defer} if defer else {}
     payload = get_tool_usage(
         tool, time_range=time_range, start=start, end=end, include_sessions=include_sessions,
-        **breakdown_options,
+        **breakdown_options, **defer_options,
     )
     # Aggregation can discover models and update the active rates.
     payload["pricing"] = active_pricing_payload(refresh=False)
@@ -269,19 +319,20 @@ def _run_usage_response_job(
 def _get_usage_response(
     tool: str, time_range: str, start: str | None = None, end: str | None = None,
     *, allow_stale: bool = False, include_sessions: bool = True, include_window_bounds: bool = True,
-    include_cost_breakdown: bool = False,
+    include_cost_breakdown: bool = False, defer: Iterable[str] = (),
 ) -> bytes:
     """Return the serialized usage response; see ``_get_usage_body``."""
     return _get_usage_body(
         tool, time_range, start, end, allow_stale=allow_stale, include_sessions=include_sessions,
         include_window_bounds=include_window_bounds, include_cost_breakdown=include_cost_breakdown,
+        defer=defer,
     ).body
 
 
 def _get_usage_body(
     tool: str, time_range: str, start: str | None = None, end: str | None = None,
     *, allow_stale: bool = False, include_sessions: bool = True, include_window_bounds: bool = True,
-    include_cost_breakdown: bool = False,
+    include_cost_breakdown: bool = False, defer: Iterable[str] = (),
 ) -> _UsageBody:
     """Return the serialized usage response together with its ETag.
 
@@ -293,7 +344,11 @@ def _get_usage_body(
     The ETag always describes the returned body, including a stale one.
     """
     refresh_pricing()
-    query = (tool, time_range, start, end, include_sessions, include_window_bounds, include_cost_breakdown)
+    normalized_defer = _normalize_defer_tokens(defer) if _staging_enabled() else ()
+    query = (
+        tool, time_range, start, end, include_sessions, include_window_bounds,
+        include_cost_breakdown, normalized_defer,
+    )
     for waits_left in (1, 0):
         key = _usage_response_key(query)
         if key is None:
@@ -351,10 +406,11 @@ async def _sync_t3_agy(capture: T3AntigravityCapture, stop: asyncio.Event) -> No
 
 
 def _prewarm_usage_caches() -> None:
-    # The dashboard only requests the summary view; sessions are paged separately.
+    # Match the dashboard's initial month bill view; the API default is 30 days.
+    defer_options = {"defer": ("comparison", "heatmap")} if _staging_enabled() else {}
     _get_usage_response(
-        "all", _DEFAULT_USAGE_TIME_RANGE, include_sessions=False, include_window_bounds=False,
-        include_cost_breakdown=True,
+        "all", "month", include_sessions=False, include_window_bounds=False,
+        include_cost_breakdown=True, **defer_options,
     )
 
 
@@ -363,6 +419,22 @@ async def _prewarm_usage() -> None:
         await asyncio.to_thread(_prewarm_usage_caches)
     except Exception as exc:
         logger.warning("Usage cache prewarm failed: %s", exc)
+
+
+_CHECKPOINT_SHUTDOWN_FLUSH_SECONDS = 2.0
+
+
+async def _flush_entry_checkpoint_on_shutdown() -> None:
+    """Best effort: the checkpoint writer is a daemon thread, so persist its pending batch."""
+    try:
+        from src.entry_checkpoint import checkpoint_enabled
+
+        if checkpoint_enabled():
+            await asyncio.to_thread(
+                aggregator._flush_checkpoint_writer, timeout=_CHECKPOINT_SHUTDOWN_FLUSH_SECONDS,
+            )
+    except Exception:
+        logger.warning("Entry checkpoint flush on shutdown failed", exc_info=True)
 
 
 @asynccontextmanager
@@ -386,6 +458,7 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
             prewarm.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await prewarm
+        await _flush_entry_checkpoint_on_shutdown()
 
 
 app = FastAPI(
@@ -485,15 +558,18 @@ def api_usage(
         description="Include the exact analytics window_start and window_end timestamps.",
     ),
     include_cost_breakdown: bool = Query(default=False, include_in_schema=False),
+    defer: str = Query(default="", include_in_schema=False),
     if_none_match: Annotated[str | None, Header()] = None,
 ) -> Response:
     """Return real-time usage metrics, summaries, model breakdowns, timelines, and sessions."""
     try:
         breakdown_options = {"include_cost_breakdown": True} if include_cost_breakdown else {}
+        normalized_defer = _parse_defer_query(defer) if _staging_enabled() else ()
+        defer_options = {"defer": normalized_defer} if normalized_defer else {}
         usage = _get_usage_body(
             tool, time_range, start, end, allow_stale=allow_stale, include_sessions=view == "full",
             include_window_bounds=include_window_bounds,
-            **breakdown_options,
+            **breakdown_options, **defer_options,
         )
         if _etag_matches(if_none_match, usage.etag):
             return Response(status_code=304, headers={"ETag": usage.etag})

@@ -43,10 +43,16 @@ class StoreUsageSource:
         self.aliases = tuple(aliases)
         self.usage_db_path = usage_db_path
 
-    def extract_session_markers(self) -> list[tuple[str, str, tuple]] | None:
+    def extract_session_markers(
+        self,
+        *,
+        recent_since: tuple[str, str] | None = None,
+    ) -> list[tuple[str, str, tuple]] | list[tuple[str, str, tuple, bool]] | None:
         from src.usage_store import read_usage_session_markers
 
-        return read_usage_session_markers(self.store_provider, db_path=self.usage_db_path)
+        return read_usage_session_markers(
+            self.store_provider, db_path=self.usage_db_path, recent_since=recent_since,
+        )
 
     def extract_used_models(self) -> set[str] | None:
         from src.usage_store import read_usage_models

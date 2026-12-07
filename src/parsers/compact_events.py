@@ -41,6 +41,21 @@ def _int(value: Any) -> int:
     return int(value or 0)
 
 
+_MEMO_FLAG_MASK = _MEMO | _MEMO_REPORTED | _TIME_DEPENDENT | _MEMO_SPLIT
+
+
+def _clear_memo_columns(ints: array, floats: array, row_count: int) -> None:
+    """Clear pricing memo flag bits and memo float columns in place."""
+    nan = float("nan")
+    memo_reset = array("d", (nan, nan, nan, 0.0, 0.0, 0.0, 0.0))
+    for row_index in range(row_count):
+        flag_offset = row_index * _INT_STRIDE + (_INT_STRIDE - 1)
+        if ints[flag_offset] & _MEMO_FLAG_MASK:
+            ints[flag_offset] &= ~_MEMO_FLAG_MASK
+            float_offset = row_index * _FLOAT_STRIDE + 2
+            floats[float_offset:float_offset + 7] = memo_reset
+
+
 class CompactUsageEvents(Sequence):
     """Read-only sequence of per-call event dicts backed by packed arrays."""
 
@@ -251,6 +266,126 @@ class CompactUsageEvents(Sequence):
         if not 0 <= position < self._count:
             raise IndexError("event index out of range")
         return self._event_at(self._selection[position] if self._selection is not None else position)
+
+    def to_state(self) -> dict[str, Any]:
+        """Return a data-only state mapping without pricing catalog or memo refs."""
+        ints = array("q", self._ints)
+        floats = array("d", self._floats)
+        row_count = min(len(self._timestamps), len(ints) // _INT_STRIDE, len(floats) // _FLOAT_STRIDE)
+        _clear_memo_columns(ints, floats, row_count)
+        return {
+            "count": self._count,
+            "ints": ints,
+            "floats": floats,
+            "timestamps": list(self._timestamps),
+            "models": list(self._models),
+            "reported": dict(self._reported),
+            "fallback_time": self._fallback_time,
+            "selection": array("I", self._selection) if self._selection is not None else None,
+            "placed": dict(self._placed) if self._placed is not None else None,
+        }
+
+    @classmethod
+    def from_state(cls, state: Mapping[str, Any]) -> "CompactUsageEvents":
+        """Rebuild a CompactUsageEvents instance from ``to_state()`` without memo state."""
+        if not isinstance(state, Mapping):
+            raise TypeError("CompactUsageEvents state must be a mapping")
+        count = state["count"]
+        if type(count) is not int or count < 0:
+            raise ValueError("CompactUsageEvents state 'count' must be a non-negative int")
+        raw_timestamps = state["timestamps"]
+        raw_models = state["models"]
+        if isinstance(raw_timestamps, (str, bytes, bytearray, Mapping)) or not isinstance(raw_timestamps, Iterable):
+            raise ValueError("CompactUsageEvents timestamps must be a sequence")
+        if isinstance(raw_models, (str, bytes, bytearray, Mapping)) or not isinstance(raw_models, Iterable):
+            raise ValueError("CompactUsageEvents models must be a sequence")
+        timestamps = list(raw_timestamps)
+        models_raw = list(raw_models)
+        n_events = len(timestamps)
+        if len(models_raw) != n_events:
+            raise ValueError("CompactUsageEvents timestamps/models length mismatch")
+        for ts in timestamps:
+            if ts is not None and type(ts) is not str:
+                raise ValueError("CompactUsageEvents timestamps must be str or None")
+        models: list[str | None] = []
+        for model in models_raw:
+            if model is None:
+                models.append(None)
+            elif type(model) is str:
+                models.append(sys.intern(model))
+            else:
+                raise ValueError("CompactUsageEvents models must be str or None")
+
+        try:
+            ints = array("q", state["ints"])
+            floats = array("d", state["floats"])
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise ValueError(f"CompactUsageEvents numeric arrays invalid: {exc}") from exc
+        if len(ints) != n_events * _INT_STRIDE:
+            raise ValueError("CompactUsageEvents ints array length mismatch")
+        if len(floats) != n_events * _FLOAT_STRIDE:
+            raise ValueError("CompactUsageEvents floats array length mismatch")
+
+        # Never carry pricing memo flags/values into reconstructed instances.
+        _clear_memo_columns(ints, floats, n_events)
+
+        raw_selection = state.get("selection")
+        selection: array | None
+        if raw_selection is None:
+            if count != n_events:
+                raise ValueError("CompactUsageEvents count mismatch without selection")
+            selection = None
+        else:
+            if isinstance(raw_selection, (str, bytes, bytearray, Mapping)) or not isinstance(raw_selection, Iterable):
+                raise ValueError("CompactUsageEvents selection must be an iterable of ints")
+            validated_selection: list[int] = []
+            for pos in raw_selection:
+                if type(pos) is not int or not 0 <= pos < n_events:
+                    raise ValueError("CompactUsageEvents selection index out of range")
+                validated_selection.append(pos)
+            try:
+                selection = array("I", validated_selection)
+            except OverflowError as exc:
+                raise ValueError("CompactUsageEvents selection index out of range") from exc
+            if len(selection) != count:
+                raise ValueError("CompactUsageEvents selection length mismatch")
+
+        raw_reported = state.get("reported")
+        if raw_reported is None:
+            raw_reported = {}
+        if not isinstance(raw_reported, Mapping):
+            raise ValueError("CompactUsageEvents reported must be a mapping")
+        reported: dict[int, tuple[Any, Any, Any]] = {}
+        for idx, vals in raw_reported.items():
+            if type(idx) is not int or not 0 <= idx < n_events:
+                raise ValueError("CompactUsageEvents reported index out of range")
+            if not isinstance(vals, (tuple, list)) or len(vals) != 3:
+                raise ValueError("CompactUsageEvents reported entry must have 3 elements")
+            if type(vals[0]) not in (int, float) or any(
+                v is not None and type(v) not in (int, float) for v in vals[1:]
+            ):
+                raise ValueError("CompactUsageEvents reported values must be numbers or None")
+            reported[idx] = (vals[0], vals[1], vals[2])
+
+        fallback_time = state.get("fallback_time")
+        if fallback_time is not None and type(fallback_time) is not str:
+            raise ValueError("CompactUsageEvents fallback_time must be str or None")
+
+        raw_placed = state.get("placed")
+        placed: dict[int, str] | None = None
+        if raw_placed is not None:
+            if not isinstance(raw_placed, Mapping):
+                raise ValueError("CompactUsageEvents placed must be a mapping")
+            placed = {}
+            for idx, ts in raw_placed.items():
+                if type(idx) is not int or not 0 <= idx < n_events or type(ts) is not str:
+                    raise ValueError("CompactUsageEvents placed entry invalid")
+                placed[idx] = ts
+
+        return cls(
+            count, ints, floats, timestamps, models, reported,
+            None, None, fallback_time, selection, placed,
+        )
 
     def __repr__(self) -> str:
         return f"CompactUsageEvents({self._count} events)"

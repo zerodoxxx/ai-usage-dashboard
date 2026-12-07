@@ -118,19 +118,99 @@ def test_dashboard_lifespan_retries_t3_antigravity_sync(tmp_path, monkeypatch) -
 
 
 def test_prewarm_usage_caches_prioritizes_the_dashboard_default(monkeypatch) -> None:
-    calls: list[tuple[str, str, bool, bool, bool]] = []
+    calls: list[tuple[str, str, bool, bool, bool, tuple[str, ...]]] = []
 
     def get_usage_response(
         tool: str, time_range: str, *, include_sessions: bool = True, include_window_bounds: bool = True,
-        include_cost_breakdown: bool = False,
+        include_cost_breakdown: bool = False, defer: tuple[str, ...] = (),
     ) -> bytes:
-        calls.append((tool, time_range, include_sessions, include_window_bounds, include_cost_breakdown))
+        calls.append((
+            tool, time_range, include_sessions, include_window_bounds, include_cost_breakdown, tuple(sorted(defer)),
+        ))
         return b"{}"
 
     monkeypatch.setattr(app_module, "_get_usage_response", get_usage_response)
     app_module._prewarm_usage_caches()
 
-    assert calls == [("all", "30d", False, False, True)]
+    assert calls == [("all", "month", False, False, True, ("comparison", "heatmap"))]
+
+
+def _defer_usage_client(monkeypatch, calls: list[tuple[str, ...]]) -> TestClient:
+    monkeypatch.setattr(app_module, "refresh_pricing", lambda: None)
+    real_key = app_module.usage_cache_key
+    real_usage = app_module.get_tool_usage
+
+    def fixed_minute(*args, **kwargs):
+        key = real_key(*args, **kwargs)
+        return key._replace(minute=1) if key is not None else None
+
+    def get_tool_usage(tool, **kwargs):
+        calls.append(tuple(sorted(kwargs.get("defer", ()))))
+        return real_usage(tool, **kwargs)
+
+    monkeypatch.setattr(app_module, "usage_cache_key", fixed_minute)
+    monkeypatch.setattr(app_module, "get_tool_usage", get_tool_usage)
+    write_usage_sessions("codex", [_make_session(
+        "codex", "defer-1", "One", "gpt-6-luna",
+        input_tokens=1_000, cached_tokens=0, output_tokens=100, reported_cost=0.5,
+    )])
+    return TestClient(app_module.app)
+
+
+def test_usage_without_defer_has_no_deferred_key(monkeypatch) -> None:
+    calls: list[tuple[str, ...]] = []
+    client = _defer_usage_client(monkeypatch, calls)
+
+    response = client.get("/api/usage?tool=all&time_range=month")
+
+    assert response.status_code == 200
+    assert "deferred" not in response.json()
+    assert calls == [()]
+
+
+def test_usage_defer_tokens_are_normalised_and_forwarded(monkeypatch) -> None:
+    calls: list[tuple[str, ...]] = []
+    client = _defer_usage_client(monkeypatch, calls)
+
+    response = client.get("/api/usage?tool=all&time_range=month&defer= heatmap , , heatmap , comparison ")
+
+    assert response.status_code == 200
+    assert response.json().get("deferred") == ["comparison", "heatmap"]
+    assert calls == [("comparison", "heatmap")]
+
+
+def test_usage_rejects_unknown_defer_token(monkeypatch) -> None:
+    client = _defer_usage_client(monkeypatch, [])
+
+    response = client.get("/api/usage?tool=all&time_range=month&defer=comparison,bogus")
+
+    assert response.status_code == 400
+
+
+def test_usage_staging_off_ignores_defer(monkeypatch) -> None:
+    monkeypatch.setenv("AI_USAGE_STAGED", "0")
+    calls: list[tuple[str, ...]] = []
+    client = _defer_usage_client(monkeypatch, calls)
+
+    response = client.get("/api/usage?tool=all&time_range=month&defer=heatmap,comparison,bogus")
+
+    assert response.status_code == 200
+    assert "deferred" not in response.json()
+    assert calls == [()]
+
+
+def test_usage_defer_representation_has_its_own_etag(monkeypatch) -> None:
+    client = _defer_usage_client(monkeypatch, [])
+    month = "/api/usage?tool=all&time_range=month"
+    deferred_url = f"{month}&defer=heatmap,comparison"
+
+    plain = client.get(month)
+    deferred = client.get(deferred_url)
+
+    assert plain.status_code == deferred.status_code == 200
+    assert deferred.headers["etag"] != plain.headers["etag"]
+    assert client.get(deferred_url, headers={"If-None-Match": deferred.headers["etag"]}).status_code == 304
+    assert client.get(deferred_url, headers={"If-None-Match": plain.headers["etag"]}).status_code == 200
 
 
 def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
@@ -169,15 +249,15 @@ def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
     asyncio.run(run_lifespan())
     with TestClient(app_module.app) as client:
         dashboard_response = client.get(
-            "/api/usage?tool=all&time_range=30d&view=summary&include_window_bounds=false"
-            "&include_cost_breakdown=true"
+            "/api/usage?tool=all&time_range=month&view=summary&include_window_bounds=false"
+            "&include_cost_breakdown=true&defer=heatmap,comparison"
         )
-        assert [call[2]["time_range"] for call in calls if call[0] == "get_tool_usage"] == ["30d"]
+        assert [call[2]["time_range"] for call in calls if call[0] == "get_tool_usage"] == ["month"]
         response = client.get("/api/usage?view=summary&include_window_bounds=false")
         all_time_response = client.get("/api/usage?time_range=all&view=summary")
     assert dashboard_response.status_code == 200
     dashboard_usage = dashboard_response.json()
-    assert dashboard_usage["time_range"] == "30d"
+    assert dashboard_usage["time_range"] == "month"
     assert dashboard_usage["tool_costs"][0]["tool"] == "codex"
     assert response.status_code == 200
     usage = response.json()
@@ -185,13 +265,11 @@ def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
     assert usage["tool_costs"][0]["tool"] == "codex"
     assert "cost_split_usd" not in usage["summary"]
     assert "cost_split_usd" in dashboard_usage["summary"]
-    del dashboard_usage["summary"]["cost_split_usd"]
-    assert usage == dashboard_usage
     assert all_time_response.status_code == 200
     all_time_usage = all_time_response.json()
     assert all_time_usage["time_range"] == "all"
     assert all_time_usage["summary"]["session_count"] == 1
-    assert [call[2]["time_range"] for call in calls if call[0] == "get_tool_usage"] == ["30d", "30d", "all"]
+    assert [call[2]["time_range"] for call in calls if call[0] == "get_tool_usage"] == ["month", "30d", "all"]
 
 
 def test_dashboard_lifespan_skips_usage_prewarm_when_disabled(monkeypatch) -> None:
@@ -395,3 +473,49 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def _run_empty_lifespan(monkeypatch) -> None:
+    monkeypatch.setenv("AI_USAGE_PREWARM", "0")
+    monkeypatch.setattr(app_module, "refresh_pricing", lambda: None)
+
+    async def idle_sync(_capture, stop):
+        await stop.wait()
+
+    monkeypatch.setattr(app_module, "_sync_t3_agy", idle_sync)
+
+    async def run() -> None:
+        async with app_module.app.router.lifespan_context(app_module.app):
+            pass
+
+    asyncio.run(run())
+
+
+def test_lifespan_shutdown_flushes_checkpoint_writer_when_enabled(monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    from src.parsers import aggregator
+
+    flush = Mock(return_value=True)
+    monkeypatch.setattr(aggregator, "_flush_checkpoint_writer", flush)
+
+    monkeypatch.setenv("AI_USAGE_ENTRY_CHECKPOINT", "1")
+    _run_empty_lifespan(monkeypatch)
+    flush.assert_called_once()
+    assert 0 < flush.call_args.kwargs.get("timeout", flush.call_args.args[0] if flush.call_args.args else 0) <= 2.5
+
+    flush.reset_mock()
+    monkeypatch.setenv("AI_USAGE_ENTRY_CHECKPOINT", "0")
+    _run_empty_lifespan(monkeypatch)
+    flush.assert_not_called()
+
+
+def test_lifespan_shutdown_never_raises_when_checkpoint_flush_fails(monkeypatch) -> None:
+    from src.parsers import aggregator
+
+    def broken_flush(*_args, **_kwargs):
+        raise RuntimeError("flush exploded")
+
+    monkeypatch.setattr(aggregator, "_flush_checkpoint_writer", broken_flush)
+    monkeypatch.setenv("AI_USAGE_ENTRY_CHECKPOINT", "1")
+    _run_empty_lifespan(monkeypatch)  # must not raise

@@ -391,6 +391,7 @@
   let resizeRaf = 0;
   let hasPendingData = false;
   let pendingData = null;
+  let pendingCtx = null;
   let drag = null;
   let observedWidth = 0;
   let tooltipEl = null;
@@ -688,9 +689,11 @@
       if (resizePending) onResize();
       if (hasPendingData) {
         const data = pendingData;
+        const ctx = pendingCtx;
         pendingData = null;
+        pendingCtx = null;
         hasPendingData = false;
-        update(data);
+        update(data, ctx);
         return;
       }
       if (isVisible()) {
@@ -1358,6 +1361,7 @@
     dom.skyline.appendChild(legend);
     dom.stage = stage;
     dom.canvas = canvas;
+    dom.empty = empty;
     dom.legend = legend;
     ctx2d = canvas.getContext('2d');
   }
@@ -1459,16 +1463,20 @@
     return `3D city of the last ${cells.length} days. Tallest: ${fmtShortDay(tallest.date)}, ${fmtCompact(tallest.tokens)} tokens and ${fmtUsd(tallest.cost)} spent.`;
   }
 
-  function update(data) {
+  function update(data, ctx) {
     if (!state.ready) return;
     if (paused) {
       pendingData = data;
+      pendingCtx = ctx || null;
       hasPendingData = true;
       dirty = true;
       return;
     }
+    const isDeferred = Array.isArray(data && data.deferred)
+      && data.deferred.includes('heatmap')
+      && !Array.isArray(data && data.heatmap_daily);
     const cells = normalizeRows(data && data.heatmap_daily);
-    const empty = !cells.length || !hasUsage(cells);
+    const empty = isDeferred || !cells.length || !hasUsage(cells);
     const wasEmpty = state.empty;
     const structureKey = cells.map((cell) => cell.date).join(',');
     const structureChanged = structureKey !== state.structureKey;
@@ -1476,13 +1484,18 @@
     state.empty = empty;
     state.loaded = true;
 
+    const emptyMessage = isDeferred
+      ? ((ctx && ctx.heatmapFailed) ? "Couldn't load calendar" : 'Loading calendar…')
+      : EMPTY_TEXT;
+    if (dom.empty) dom.empty.textContent = emptyMessage;
+
     if (empty) {
       state.towers = [];
       state.structureKey = '';
       state.hover = -1;
       state.selected = -1;
       hideTooltip();
-      dom.canvas.setAttribute('aria-label', '3D city of the last 30 days. No usage in this period.');
+      dom.canvas.setAttribute('aria-label', `3D city of the last 30 days. ${emptyMessage}`);
     } else {
       dom.canvas.setAttribute('aria-label', describe(cells));
       if (structureChanged || wasEmpty || !state.towers.length) {
@@ -1535,8 +1548,8 @@
   }
 
   window.DashboardSkyline = {
-    update(data) {
-      update(data);
+    update(data, ctx) {
+      update(data, ctx);
     },
     setFocus(cells) {
       setFocus(cells);

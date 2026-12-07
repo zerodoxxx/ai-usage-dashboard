@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import logging
+import time
 from collections import OrderedDict, defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+_REAL_DATETIME = datetime
 from decimal import Decimal
 from pathlib import Path
 from statistics import median
-from threading import RLock
+from threading import Condition, Lock, RLock, Thread
 from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple
 
 from ..pricing import (
@@ -19,6 +22,7 @@ from ..pricing import (
     PRICING_CATALOG,
     apply_used_model_rates,
     calculate_cost_strict,
+    entry_pricing_fingerprint,
 )
 from ..timezones import local_timezone, timezone_name
 from .compact_events import CompactUsageEvents
@@ -35,9 +39,11 @@ _EVENT_SEQUENCES = (list, CompactUsageEvents)
 _WEEKDAY_LABELS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _SESSION_CACHE: OrderedDict[tuple[Any, ...], _PricedSessions] = OrderedDict()
 _SESSION_CACHE_LOCK = RLock()
-_SESSION_CACHE_LIMIT = 4
+_SESSION_CACHE_LIMIT = 6
 _FIXED_RANGE_CACHE_LIMIT = 2
 _ROLLING_RANGE_CACHE_LIMIT = 2
+_BOUNDED_READS = True
+_DEFER_VALUES = frozenset({"heatmap", "comparison"})
 _COST_SPLIT_KEYS = ("cache_read", "cache_write", "input", "output")
 _CostSplit = tuple[float, ...]
 
@@ -68,6 +74,32 @@ def _normalize_time_range(time_range: str | None) -> str:
             f"Unsupported time range: {time_range!r}. Expected one of: all, month, 30d, 7d, 24h, custom."
         )
     return normalized
+
+
+def _normalize_defer(defer: Iterable[str]) -> frozenset[str]:
+    """Validate and normalize requested deferred payload sections."""
+    if isinstance(defer, (str, bytes)):
+        raise ValueError(
+            f"Unsupported defer argument: {defer!r}. Expected an iterable of 'comparison', 'heatmap'."
+        )
+    normalized: set[str] = set()
+    for item in defer:
+        if not isinstance(item, str) or item not in _DEFER_VALUES:
+            raise ValueError(
+                f"Unsupported defer value: {item!r}. Expected one of: comparison, heatmap."
+            )
+        normalized.add(item)
+    return frozenset(normalized)
+
+
+def _resolve_now(now: datetime | None = None) -> datetime:
+    """Resolve an optional reference clock once in the dashboard timezone."""
+    dashboard_tz = local_timezone()
+    if now is None:
+        return datetime.now(dashboard_tz)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=dashboard_tz)
+    return now.astimezone(dashboard_tz)
 
 
 def _parse_custom_range(
@@ -121,7 +153,7 @@ def _coerce_timestamp(value: Any, local_tz) -> datetime | None:
             seconds = float(value)
             if seconds > 1e11:
                 seconds /= 1000.0
-            return datetime.fromtimestamp(seconds, timezone.utc).astimezone(local_tz)
+            return _REAL_DATETIME.fromtimestamp(seconds, timezone.utc).astimezone(local_tz)
         except (TypeError, ValueError, OSError, OverflowError):
             return None
 
@@ -134,13 +166,13 @@ def _coerce_timestamp(value: Any, local_tz) -> datetime | None:
         seconds = float(raw)
         if seconds > 1e11:
             seconds /= 1000.0
-        return datetime.fromtimestamp(seconds, timezone.utc).astimezone(local_tz)
+        return _REAL_DATETIME.fromtimestamp(seconds, timezone.utc).astimezone(local_tz)
     except (TypeError, ValueError, OSError, OverflowError):
         pass
 
     try:
         iso_value = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
-        parsed = datetime.fromisoformat(iso_value)
+        parsed = _REAL_DATETIME.fromisoformat(iso_value)
         if parsed.tzinfo is None:
             return parsed.replace(tzinfo=local_tz)
         return parsed.astimezone(local_tz)
@@ -1317,6 +1349,7 @@ class _HeatmapUsage(NamedTuple):
 @dataclass
 class _PricedSessions:
     sessions: list[dict[str, Any]]
+    coverage_start: datetime | None = None
     all_time: tuple[str, _UsageHistory, _UsageTimeBounds] | None = None
     fixed_ranges: OrderedDict[tuple[str, datetime, datetime], tuple[dict[str, Any], dict[str, Any]]] = field(
         default_factory=OrderedDict,
@@ -2090,6 +2123,7 @@ def _build_analytics(
     end: str | None = None,
     *,
     snapshot: _PricedSessions | None = None,
+    include_comparison: bool = True,
 ) -> dict[str, Any]:
     """Build secondary analytics from the already-filtered dashboard data."""
     normalized = _normalize_time_range(time_range)
@@ -2157,30 +2191,31 @@ def _build_analytics(
         projection_basis = f"{normalized}_run_rate"
 
     comparison = None
-    previous_start, previous_end = _previous_time_bounds(normalized, now, start, end)
-    if previous_start is not None and previous_end is not None:
-        tool = str(data.get("tool") or "all")
-        previous_summary = (
-            _previous_summary(source_sessions, previous_start, previous_end, tool)
-            if snapshot is None else _get_rolling_comparison(
-                snapshot, tool, normalized, start, previous_start, previous_end,
+    if include_comparison:
+        previous_start, previous_end = _previous_time_bounds(normalized, now, start, end)
+        if previous_start is not None and previous_end is not None:
+            tool = str(data.get("tool") or "all")
+            previous_summary = (
+                _previous_summary(source_sessions, previous_start, previous_end, tool)
+                if snapshot is None else _get_rolling_comparison(
+                    snapshot, tool, normalized, start, previous_start, previous_end,
+                )
             )
-        )
-        labels = {
-            "month": "previous calendar month",
-            "30d": "previous 30 days",
-            "7d": "previous 7 days",
-            "24h": "previous 24 hours",
-        }
-        if normalized == "custom":
-            inclusive_days = max((current.date() - cutoff.date()).days + 1, 1)
-            unit = "day" if inclusive_days == 1 else "days"
-            labels["custom"] = f"previous {inclusive_days} {unit}"
-        comparison = _build_comparison(
-            summary,
-            previous_summary,
-            labels[normalized],
-        )
+            labels = {
+                "month": "previous calendar month",
+                "30d": "previous 30 days",
+                "7d": "previous 7 days",
+                "24h": "previous 24 hours",
+            }
+            if normalized == "custom":
+                inclusive_days = max((current.date() - cutoff.date()).days + 1, 1)
+                unit = "day" if inclusive_days == 1 else "days"
+                labels["custom"] = f"previous {inclusive_days} {unit}"
+            comparison = _build_comparison(
+                summary,
+                previous_summary,
+                labels[normalized],
+            )
 
     return {
         "window_start": cutoff.isoformat() if cutoff is not None else None,
@@ -2469,9 +2504,13 @@ def _filter_usage_data(
     snapshot: _PricedSessions | None = None,
     include_sessions: bool = True,
     include_cost_breakdown: bool = False,
+    defer: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Apply a time range and rebuild all derived metrics."""
     normalized = _normalize_time_range(time_range)
+    normalized_defer = _normalize_defer(defer)
+    if normalized == "all" or (normalized == "custom" and start and end):
+        normalized_defer = frozenset()
     source_sessions = (
         snapshot.sessions if snapshot is not None
         else [s for s in (data.get("sessions") or []) if isinstance(s, dict)]
@@ -2483,12 +2522,7 @@ def _filter_usage_data(
     # Keep this reference separate from ``current`` below because custom
     # ranges can end on a historical date.
     heatmap_tz = local_timezone()
-    if now is None:
-        heatmap_now = datetime.now(heatmap_tz)
-    elif now.tzinfo is None:
-        heatmap_now = now.replace(tzinfo=heatmap_tz)
-    else:
-        heatmap_now = now.astimezone(heatmap_tz)
+    heatmap_now = _resolve_now(now)
     heatmap_end_day = heatmap_now.date()
     heatmap_start_day = heatmap_end_day - timedelta(days=29)
     cutoff, current = _time_range_cutoff(normalized, heatmap_now, start, end)
@@ -2518,32 +2552,33 @@ def _filter_usage_data(
         )
 
     heatmap_model_index: dict[str, dict[str, str]] = {}
-    if normalized == "all":
-        result["heatmap_daily"] = _heatmap_rows_from_timeline(
-            result["timeline"],
-            heatmap_start_day,
-            heatmap_end_day,
-        )
-        timeline_dates = {row["date"]: index for index, row in enumerate(result["timeline"])}
-        result["heatmap_by_model"] = _heatmap_series_from_timeline(
-            result["heatmap_daily"], timeline_dates, result["timeline_by_model"], _blank_model_day,
-        )
-        result["heatmap_by_tool"] = _heatmap_series_from_timeline(
-            result["heatmap_daily"], timeline_dates, result["timeline_by_tool"], _blank_tool_day,
-        )
-    else:
-        heatmap = _get_heatmap_usage(
-            source_sessions, tool, heatmap_start_day, heatmap_end_day, heatmap_now, snapshot,
-        )
-        result["heatmap_daily"] = heatmap.daily
-        heatmap_model_index = heatmap.model_index
-        keys = list(dict.fromkeys([model["key"] for model in result["models"]] + list(heatmap.model_days)))
-        result["heatmap_by_model"] = _aligned_series_days(
-            result["heatmap_daily"], heatmap.model_days, keys, _blank_model_day,
-        )
-        result["heatmap_by_tool"] = _aligned_series_days(
-            result["heatmap_daily"], heatmap.tool_days, heatmap.tool_days.keys(), _blank_tool_day,
-        )
+    if "heatmap" not in normalized_defer:
+        if normalized == "all":
+            result["heatmap_daily"] = _heatmap_rows_from_timeline(
+                result["timeline"],
+                heatmap_start_day,
+                heatmap_end_day,
+            )
+            timeline_dates = {row["date"]: index for index, row in enumerate(result["timeline"])}
+            result["heatmap_by_model"] = _heatmap_series_from_timeline(
+                result["heatmap_daily"], timeline_dates, result["timeline_by_model"], _blank_model_day,
+            )
+            result["heatmap_by_tool"] = _heatmap_series_from_timeline(
+                result["heatmap_daily"], timeline_dates, result["timeline_by_tool"], _blank_tool_day,
+            )
+        else:
+            heatmap = _get_heatmap_usage(
+                source_sessions, tool, heatmap_start_day, heatmap_end_day, heatmap_now, snapshot,
+            )
+            result["heatmap_daily"] = heatmap.daily
+            heatmap_model_index = heatmap.model_index
+            keys = list(dict.fromkeys([model["key"] for model in result["models"]] + list(heatmap.model_days)))
+            result["heatmap_by_model"] = _aligned_series_days(
+                result["heatmap_daily"], heatmap.model_days, keys, _blank_model_day,
+            )
+            result["heatmap_by_tool"] = _aligned_series_days(
+                result["heatmap_daily"], heatmap.tool_days, heatmap.tool_days.keys(), _blank_tool_day,
+            )
     # Selected model rows take precedence over metadata from the wider
     # heatmap window, which can contain additional tools for the same key.
     result["model_index"] = {
@@ -2552,8 +2587,17 @@ def _filter_usage_data(
     }
     result["time_range"] = normalized
     result["analytics"] = analytics if analytics is not None else _build_analytics(
-        result, normalized, source_sessions, heatmap_now, start, end, snapshot=snapshot,
+        result,
+        normalized,
+        source_sessions,
+        heatmap_now,
+        start,
+        end,
+        snapshot=snapshot,
+        include_comparison="comparison" not in normalized_defer,
     )
+    if normalized_defer:
+        result["deferred"] = sorted(normalized_defer)
     if not include_sessions:
         result["tool_costs"] = _project_tool_costs(result.pop("sessions"))
     cost_split = result.pop("_cost_split_usd")
@@ -3161,10 +3205,19 @@ def _session_used_models(session: UsageSession) -> set[tuple[str | None, str]]:
     return used_models
 
 
-def _read_priced_sessions(sources, roots, *, incremental: bool = False) -> list[dict[str, Any]]:
+def _read_priced_sessions(
+    sources,
+    roots,
+    *,
+    incremental: bool = False,
+    coverage_start: datetime | None = None,
+    achieved_coverage: list[datetime | None] | None = None,
+) -> list[dict[str, Any]]:
     if incremental:
-        sessions = _read_priced_sessions_incremental(sources)
+        sessions = _read_priced_sessions_incremental(sources, coverage_start=coverage_start)
         if sessions is not None:
+            if achieved_coverage is not None:
+                achieved_coverage.append(coverage_start)
             return sessions
     extracted_sessions: list[UsageSession] = []
     # SQLite reads are faster sequentially on the real store (564ms vs 684ms
@@ -3184,6 +3237,8 @@ def _read_priced_sessions(sources, roots, *, incremental: bool = False) -> list[
     for session in [*extracted_sessions, *merged_sessions]:
         used_models.update(_session_used_models(session))
     apply_used_model_rates(used_models)
+    if achieved_coverage is not None:
+        achieved_coverage.append(None)
     return [_serialize_extracted_session(session) for session in merged_sessions]
 
 
@@ -3208,20 +3263,322 @@ def _fetch_stale_sessions(
 _STALE_FETCH_CHUNK = 200
 _MAX_PRICING_PASSES = 4
 
+_CHECKPOINT_FORMAT_VERSION = 1
+_CHECKPOINT_CODE_FINGERPRINT: str | None = None
+_CHECKPOINT_CODE_FILES = (
+    "src/parsers/aggregator.py",
+    "src/parsers/compact_events.py",
+    "src/parsers/entry_codec.py",
+    "src/pricing.py",
+    "src/parsers/contracts.py",
+    "src/parsers/source_registry.py",
+    "src/timezones.py",
+    "src/litellm_pricing.py",
+    "src/entry_checkpoint.py",
+    "src/usage_store.py",
+    "src/parsers/store_source.py",
+)
+_CHECKPOINT_DEBOUNCE_SECONDS = 1.0
+_CHECKPOINT_MAX_DEBOUNCE_SECONDS = 2.0
+_CHECKPOINT_MAX_RETRIES = 8
+_CHECKPOINT_RETRY_BASE_SECONDS = 1.0
+_CHECKPOINT_RETRY_MAX_SECONDS = 30.0
+_CHECKPOINT_WRITER_LOCK = Lock()
+_CHECKPOINT_WRITER_COND = Condition(_CHECKPOINT_WRITER_LOCK)
+_CHECKPOINT_WORKER_ACTIVE = False
+_CHECKPOINT_PENDING: dict[str, dict[str, Any]] = {}
+_CHECKPOINT_IN_FLIGHT = False
+_CHECKPOINT_FLUSH_REQUESTED = False
+_CHECKPOINT_PERSISTED: dict[tuple[str, str, int, int, str, str, str], tuple[tuple, str, str]] = {}
+_CHECKPOINT_LIVE_KEYS: dict[tuple[str, str, int, int, str], dict[str, set[str]]] = {}
+_CHECKPOINT_ERROR_LOGGED = False
 
-def _read_priced_sessions_incremental(sources) -> list[dict[str, Any]] | None:
+
+def _compute_checkpoint_code_fingerprint() -> str:
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    digest = hashlib.sha256()
+    digest.update(f"checkpoint-format:{_CHECKPOINT_FORMAT_VERSION}\n".encode("utf-8"))
+    for rel_path in _CHECKPOINT_CODE_FILES:
+        file_path = repo_root / rel_path
+        if not file_path.is_file():
+            continue
+        data = file_path.read_bytes()
+        digest.update(f"{rel_path}:{len(data)}\n".encode("utf-8"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def _checkpoint_code_fingerprint() -> str:
+    global _CHECKPOINT_CODE_FINGERPRINT
+    if _CHECKPOINT_CODE_FINGERPRINT is None:
+        _CHECKPOINT_CODE_FINGERPRINT = _compute_checkpoint_code_fingerprint()
+    return _CHECKPOINT_CODE_FINGERPRINT
+
+
+def _cp_signature(checkpoint: Any) -> tuple[str, str, int, int, str]:
+    return (str(checkpoint.path), *checkpoint.db_identity, checkpoint.code_fingerprint)
+
+
+def _log_checkpoint_error_once(exc: BaseException) -> None:
+    global _CHECKPOINT_ERROR_LOGGED
+    if not _CHECKPOINT_ERROR_LOGGED:
+        _CHECKPOINT_ERROR_LOGGED = True
+        _LOGGER.warning("Entry checkpoint background operation failed: %s", exc)
+
+
+def _checkpoint_flushable_locked() -> bool:
+    """True when a pending batch is not waiting out a retry backoff."""
+    return any(not item.get("backoff") for item in _CHECKPOINT_PENDING.values())
+
+
+def _requeue_failed_checkpoint_batch_locked(batch: dict[str, Any]) -> None:
+    """Merge a batch whose publish failed back into the pending queue (bounded retries)."""
+    retries = int(batch.get("retries", 0)) + 1
+    if retries > _CHECKPOINT_MAX_RETRIES:
+        return
+    batch_key = str(batch["checkpoint"].path)
+    existing = _CHECKPOINT_PENDING.get(batch_key)
+    if existing is not None:
+        if existing["sig"] == batch["sig"]:
+            # Newer queued data wins over the failed attempt's data.
+            merged = dict(batch["upserts"])
+            merged.update(existing["upserts"])
+            existing["upserts"] = merged
+            existing["retries"] = max(int(existing.get("retries", 0)), retries)
+        return
+    now = time.monotonic()
+    delay = min(
+        _CHECKPOINT_RETRY_BASE_SECONDS * (2 ** (retries - 1)), _CHECKPOINT_RETRY_MAX_SECONDS,
+    )
+    _CHECKPOINT_PENDING[batch_key] = {
+        "sig": batch["sig"],
+        "checkpoint": batch["checkpoint"],
+        "upserts": dict(batch["upserts"]),
+        "live_keys": {src_key: set(ids) for src_key, ids in batch["live_keys"].items()},
+        "first_at": now,
+        "ready_at": now + delay,
+        "retries": retries,
+        "backoff": True,
+    }
+
+
+def _checkpoint_writer_loop() -> None:
+    global _CHECKPOINT_IN_FLIGHT, _CHECKPOINT_FLUSH_REQUESTED, _CHECKPOINT_WORKER_ACTIVE
+    while True:
+        batch: dict[str, Any] | None = None
+        with _CHECKPOINT_WRITER_LOCK:
+            while True:
+                if not _CHECKPOINT_PENDING:
+                    _CHECKPOINT_FLUSH_REQUESTED = False
+                    _CHECKPOINT_WORKER_ACTIVE = False
+                    _CHECKPOINT_WRITER_COND.notify_all()
+                    return
+                now = time.monotonic()
+                ready_key: str | None = None
+                next_ready = float("inf")
+                for key, item in _CHECKPOINT_PENDING.items():
+                    if item["ready_at"] <= now or (
+                        _CHECKPOINT_FLUSH_REQUESTED and not item.get("backoff")
+                    ):
+                        ready_key = key
+                        break
+                    if item["ready_at"] < next_ready:
+                        next_ready = item["ready_at"]
+                if ready_key is not None:
+                    batch = _CHECKPOINT_PENDING.pop(ready_key)
+                    _CHECKPOINT_IN_FLIGHT = True
+                    break
+                wait_seconds = max(0.01, next_ready - now)
+                _CHECKPOINT_WRITER_COND.wait(timeout=wait_seconds)
+
+        failed = False
+        try:
+            checkpoint = batch["checkpoint"]
+            cp_sig: tuple[str, str, int, int, str] = batch["sig"]
+            upserts: dict[tuple[str, str], tuple[tuple, str, str, dict[str, Any], Any, Any]] = batch["upserts"]
+            live_keys: dict[str, set[str]] = batch["live_keys"]
+
+            try:
+                file_exists = checkpoint.path.is_file()
+            except OSError:
+                file_exists = False
+
+            with _CHECKPOINT_WRITER_LOCK:
+                if not file_exists:
+                    for pkey in [k for k in _CHECKPOINT_PERSISTED if k[:5] == cp_sig]:
+                        del _CHECKPOINT_PERSISTED[pkey]
+                    _CHECKPOINT_LIVE_KEYS.pop(cp_sig, None)
+                filtered_upserts = {
+                    item_key: item_val
+                    for item_key, item_val in upserts.items()
+                    if _CHECKPOINT_PERSISTED.get((*cp_sig, *item_key))
+                    != (item_val[0], item_val[1], item_val[2])
+                }
+
+            if not filtered_upserts:
+                if not file_exists or not checkpoint.has_non_live(live_keys):
+                    with _CHECKPOINT_WRITER_LOCK:
+                        live_map = _CHECKPOINT_LIVE_KEYS.setdefault(cp_sig, {})
+                        for src_key, ids in live_keys.items():
+                            live_map[src_key] = set(ids)
+                    continue
+
+            if checkpoint.publish(filtered_upserts, live_keys):
+                with _CHECKPOINT_WRITER_LOCK:
+                    for (src_key, oid), item_val in filtered_upserts.items():
+                        _CHECKPOINT_PERSISTED[(*cp_sig, src_key, oid)] = (
+                            item_val[0], item_val[1], item_val[2]
+                        )
+                    for src_key, live_ids in live_keys.items():
+                        for pkey in [
+                            k for k in _CHECKPOINT_PERSISTED
+                            if k[:5] == cp_sig and k[5] == src_key and k[6] not in live_ids
+                        ]:
+                            del _CHECKPOINT_PERSISTED[pkey]
+                    live_map = _CHECKPOINT_LIVE_KEYS.setdefault(cp_sig, {})
+                    for src_key, ids in live_keys.items():
+                        live_map[src_key] = set(ids)
+            else:
+                # flock timeout / SQLITE_BUSY / disk error: later reads cache-hit and
+                # would never re-enqueue these entries, so retry them here.
+                failed = True
+        except Exception as exc:
+            failed = True
+            _log_checkpoint_error_once(exc)
+        finally:
+            with _CHECKPOINT_WRITER_LOCK:
+                _CHECKPOINT_IN_FLIGHT = False
+                if failed and batch is not None:
+                    _requeue_failed_checkpoint_batch_locked(batch)
+                if not _checkpoint_flushable_locked():
+                    _CHECKPOINT_FLUSH_REQUESTED = False
+                _CHECKPOINT_WRITER_COND.notify_all()
+
+
+def _maybe_enqueue_checkpoint_publish(
+    checkpoint: Any,
+    upserts: dict[tuple[str, str], tuple[tuple, str, str, dict[str, Any], Any, Any]],
+    live_keys: dict[str, set[str]],
+) -> None:
+    global _CHECKPOINT_WORKER_ACTIVE
+    cp_sig = _cp_signature(checkpoint)
+    try:
+        file_exists = checkpoint.path.is_file()
+    except OSError:
+        file_exists = False
+
+    now = time.monotonic()
+    batch_key = str(checkpoint.path)
+    with _CHECKPOINT_WRITER_LOCK:
+        if not file_exists:
+            for pkey in [k for k in _CHECKPOINT_PERSISTED if k[:5] == cp_sig]:
+                del _CHECKPOINT_PERSISTED[pkey]
+            _CHECKPOINT_LIVE_KEYS.pop(cp_sig, None)
+        filtered_upserts = {
+            item_key: item_val
+            for item_key, item_val in upserts.items()
+            if _CHECKPOINT_PERSISTED.get((*cp_sig, *item_key))
+            != (item_val[0], item_val[1], item_val[2])
+        }
+        needs_prune_check = False
+        if not filtered_upserts and file_exists:
+            prev_live = _CHECKPOINT_LIVE_KEYS.get(cp_sig)
+            if prev_live is None:
+                needs_prune_check = True
+            else:
+                for src_key, ids in live_keys.items():
+                    prev_ids = prev_live.get(src_key)
+                    if prev_ids is None or (prev_ids - ids):
+                        needs_prune_check = True
+                        break
+
+        if not filtered_upserts and not needs_prune_check:
+            return
+
+        existing = _CHECKPOINT_PENDING.get(batch_key)
+        if existing is not None and existing["sig"] == cp_sig:
+            existing["upserts"].update(filtered_upserts)
+            for src_key, ids in live_keys.items():
+                existing["live_keys"][src_key] = set(ids)
+            existing["ready_at"] = min(
+                existing["first_at"] + _CHECKPOINT_MAX_DEBOUNCE_SECONDS,
+                now + _CHECKPOINT_DEBOUNCE_SECONDS,
+            )
+            if existing.get("backoff"):
+                # Fresh data: restart the debounce window instead of the retry wait.
+                existing["backoff"] = False
+                existing["first_at"] = now
+                existing["ready_at"] = now + _CHECKPOINT_DEBOUNCE_SECONDS
+        else:
+            _CHECKPOINT_PENDING[batch_key] = {
+                "sig": cp_sig,
+                "checkpoint": checkpoint,
+                "upserts": dict(filtered_upserts),
+                "live_keys": {src_key: set(ids) for src_key, ids in live_keys.items()},
+                "first_at": now,
+                "ready_at": now + _CHECKPOINT_DEBOUNCE_SECONDS,
+            }
+        if not _CHECKPOINT_WORKER_ACTIVE:
+            _CHECKPOINT_WORKER_ACTIVE = True
+            worker = Thread(
+                target=_checkpoint_writer_loop,
+                name="entry-checkpoint-writer",
+                daemon=True,
+            )
+            worker.start()
+        _CHECKPOINT_WRITER_COND.notify_all()
+
+
+def _flush_checkpoint_writer(timeout: float = 5.0) -> bool:
+    """Synchronously flush queued background checkpoint writes.
+
+    Batches waiting out a retry backoff after a failed publish are not forced;
+    they stay queued for the writer thread and do not block the flush.
+    """
+    global _CHECKPOINT_FLUSH_REQUESTED
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with _CHECKPOINT_WRITER_LOCK:
+        if not _CHECKPOINT_PENDING and not _CHECKPOINT_IN_FLIGHT:
+            return True
+        _CHECKPOINT_FLUSH_REQUESTED = True
+        _CHECKPOINT_WRITER_COND.notify_all()
+        while _checkpoint_flushable_locked() or _CHECKPOINT_IN_FLIGHT:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _CHECKPOINT_WRITER_COND.wait(timeout=remaining)
+        return True
+
+
+def _read_priced_sessions_incremental(
+    sources,
+    *,
+    coverage_start: datetime | None = None,
+) -> list[dict[str, Any]] | None:
     """Serialize only sessions whose store marker or pricing context changed.
 
-    Stale sessions are fetched and compacted in chunks so that only one chunk of
-    full sessions is alive at a time. Returns None when the result cannot be
-    keyed safely; the caller then runs the full read.
+    When ``coverage_start`` is set, only sessions that may contribute on or after
+    that instant (with a 1-day DST/timezone safety margin at the store query)
+    are fetched, priced, and returned; all-time used models are still applied
+    up front and out-of-window entries already in ``_SESSION_ENTRY_CACHE`` are
+    preserved. Returns None when the result cannot be keyed safely; the caller
+    then runs the full read.
     """
     from src.usage_store import resolve_db_path
 
     if any(type(source) is not StoreUsageSource for source in sources):
         return None
+    recent_since: tuple[str, str] | None = None
+    if coverage_start is not None:
+        dashboard_tz = local_timezone()
+        # Shift both bounds 1 day earlier as a safety margin for DST transitions
+        # and local-vs-UTC calendar boundaries before exact Python slicing.
+        utc_bound = (coverage_start.astimezone(timezone.utc) - timedelta(days=1)).isoformat()
+        local_date_bound = (_local_calendar_date(coverage_start, dashboard_tz) - timedelta(days=1)).isoformat()
+        recent_since = (utc_bound, local_date_bound)
+
     ctx = _session_entry_context()
-    plans: list[tuple[StoreUsageSource, str, list[tuple[str, str, str]]]] = []
+    plans: list[tuple[StoreUsageSource, str, list[tuple[str, str, str]], list[tuple[str, str, str]]]] = []
     merge_keys: set[tuple[str, str]] = set()
     stored_ids: dict[tuple[str, str, str], str] = {}
     markers: dict[tuple[str, str, str], tuple] = {}
@@ -3229,19 +3586,32 @@ def _read_priced_sessions_incremental(sources) -> list[dict[str, Any]] | None:
     entries: dict[tuple[str, str, str], _SessionEntry] = {}
     stale: list[tuple[tuple[str, str, str], str]] = []
     for source in sources:
-        source_markers = source.extract_session_markers()
+        source_markers = (
+            source.extract_session_markers()
+            if recent_since is None
+            else source.extract_session_markers(recent_since=recent_since)
+        )
         if source_markers is None:
             return None
         db_path = str(resolve_db_path(source.usage_db_path).resolve())
-        keys: list[tuple[str, str, str]] = []
-        for stored_id, original_id, marker in source_markers:
+        all_keys: list[tuple[str, str, str]] = []
+        recent_keys: list[tuple[str, str, str]] = []
+        for item in source_markers:
+            if recent_since is None:
+                stored_id, original_id, marker = item  # type: ignore[misc]
+                is_recent = True
+            else:
+                stored_id, original_id, marker, is_recent = item  # type: ignore[misc]
             # Colliding merge keys would make per-session entries disagree with the merged output.
             merge_key = (normalize_source_key(source.session_tool), original_id)
             if merge_key in merge_keys:
                 return None
             merge_keys.add(merge_key)
             key = (db_path, source.key, original_id)
-            keys.append(key)
+            all_keys.append(key)
+            if not is_recent:
+                continue
+            recent_keys.append(key)
             stored_ids[key] = stored_id
             markers[key] = marker
             sources_by_key[key] = source
@@ -3250,20 +3620,71 @@ def _read_priced_sessions_incremental(sources) -> list[dict[str, Any]] | None:
                 entries[key] = entry
             else:
                 stale.append((key, stored_id))
-        plans.append((source, db_path, keys))
+        plans.append((source, db_path, all_keys, recent_keys))
 
     # Cached entries priced the models they hold; apply those rates up front.
     apply_used_model_rates({model for entry in entries.values() for model in entry.used_models})
 
-    if len(stale) > _STALE_FETCH_CHUNK or len({id(sources_by_key[key]) for key, _ in stale}) > 1:
-        # Chunks are formed per source, so this is more than one chunk. Learn every
-        # model before the first chunk so one rate application covers the whole
-        # read instead of repricing finished chunks after each discovery.
+    from ..entry_checkpoint import (
+        EntryCheckpoint,
+        checkpoint_enabled,
+        db_identity_for,
+        default_checkpoint_path,
+    )
+
+    use_checkpoint = False
+    checkpoint: EntryCheckpoint | None = None
+    try:
+        if checkpoint_enabled() and plans:
+            db_paths = {db_path for _, db_path, _, _ in plans}
+            if len(db_paths) == 1:
+                checkpoint_db_path = next(iter(db_paths))
+                checkpoint = EntryCheckpoint(
+                    default_checkpoint_path(),
+                    db_identity=db_identity_for(checkpoint_db_path),
+                    code_fingerprint=_checkpoint_code_fingerprint(),
+                )
+                use_checkpoint = True
+    except Exception as exc:
+        _log_checkpoint_error_once(exc)
+        use_checkpoint = False
+        checkpoint = None
+
+    if (
+        use_checkpoint
+        or coverage_start is not None
+        or len(stale) > _STALE_FETCH_CHUNK
+        or len({id(sources_by_key[key]) for key, _ in stale}) > 1
+    ):
+        # On bounded reads or checkpointed reads, out-of-window sessions are not
+        # fetched, so apply all-time model rates up front to finalize the catalog.
         for source in sources:
             models = source.extract_used_models()
             if models:
                 provider = str(source.provider or source.session_tool or "") or None
                 apply_used_model_rates({(_model_provider(model, provider), model) for model in models})
+
+    if use_checkpoint and checkpoint is not None and stale:
+        try:
+            load_ctx = _session_entry_context()
+            cp_tz = str(load_ctx[2])
+            stale_by_cp_key = {(key[1], key[2]): (key, stored_id) for key, stored_id in stale}
+            cp_markers = {cp_key: markers[key] for cp_key, (key, _stored_id) in stale_by_cp_key.items()}
+            loaded = checkpoint.load(
+                stale_by_cp_key.keys(),
+                markers=cp_markers,
+                tz=cp_tz,
+                pricing_fp=entry_pricing_fingerprint,
+            )
+            if loaded:
+                for cp_key, (serialized, used_models, sort_key) in loaded.items():
+                    key, _stored_id = stale_by_cp_key[cp_key]
+                    entries[key] = _SessionEntry(markers[key], load_ctx, serialized, used_models, sort_key)
+                stale = [(key, stored_id) for key, stored_id in stale if (key[1], key[2]) not in loaded]
+        except Exception as exc:
+            _log_checkpoint_error_once(exc)
+
+    newly_priced_keys: set[tuple[str, str, str]] = set()
 
     def price_chunk(source: StoreUsageSource, chunk: list[tuple[tuple[str, str, str], str]]) -> bool:
         fetched = _fetch_stale_sessions(source, chunk)
@@ -3282,6 +3703,7 @@ def _read_priced_sessions_incremental(sources) -> list[dict[str, Any]] | None:
                 markers[key], chunk_ctx, _serialize_extracted_session(session),
                 frozenset(_session_used_models(session)), sort_keys[key],
             )
+            newly_priced_keys.add(key)
         return True
 
     def price_all(pending: list[tuple[tuple[str, str, str], str]]) -> bool:
@@ -3315,15 +3737,53 @@ def _read_priced_sessions_incremental(sources) -> list[dict[str, Any]] | None:
             return None
 
     if _session_entry_context() == ctx_applied:
-        for source, db_path, _keys in plans:
+        for source, db_path, all_keys, _recent_keys in plans:
             prefix = (db_path, source.key)
-            for stale_key in [item for item in _SESSION_ENTRY_CACHE if item[:2] == prefix]:
-                del _SESSION_ENTRY_CACHE[stale_key]
+            valid_keys = set(all_keys)
+            for cached_key in [
+                item for item in _SESSION_ENTRY_CACHE
+                if item[:2] == prefix and item not in valid_keys
+            ]:
+                del _SESSION_ENTRY_CACHE[cached_key]
         _SESSION_ENTRY_CACHE.update(entries)
 
+        if use_checkpoint and checkpoint is not None:
+            try:
+                final_tz = str(ctx_applied[2])
+                fp_memo: dict[frozenset[tuple[str | None, str]], str] = {}
+                upserts: dict[tuple[str, str], tuple[tuple, str, str, dict[str, Any], Any, Any]] = {}
+                for key in newly_priced_keys:
+                    entry = entries.get(key)
+                    if entry is None:
+                        continue
+                    pricing_fp = fp_memo.get(entry.used_models)
+                    if pricing_fp is None:
+                        pricing_fp = entry_pricing_fingerprint(entry.used_models)
+                        fp_memo[entry.used_models] = pricing_fp
+                    upserts[(key[1], key[2])] = (
+                        entry.marker,
+                        final_tz,
+                        pricing_fp,
+                        entry.serialized,
+                        entry.used_models,
+                        entry.sort_key,
+                    )
+                live_keys = {
+                    source.key: {item[2] for item in all_keys}
+                    for source, _db_path, all_keys, _recent_keys in plans
+                }
+                # A catalog update between pricing and fingerprinting would store
+                # old-rate entries under the new-rate fingerprint. Publish only if
+                # the catalog state is still the one the entries were priced under;
+                # the next read re-prices and publishes.
+                if _session_entry_context() == ctx_applied:
+                    _maybe_enqueue_checkpoint_publish(checkpoint, upserts, live_keys)
+            except Exception as exc:
+                _log_checkpoint_error_once(exc)
+
     result: list[dict[str, Any]] = []
-    for _source, _db_path, keys in plans:
-        for key in sorted(keys, key=lambda item: entries[item].sort_key, reverse=True):
+    for _source, _db_path, _all_keys, recent_keys in plans:
+        for key in sorted(recent_keys, key=lambda item: entries[item].sort_key, reverse=True):
             result.append(entries[key].serialized)
     return result
 
@@ -3332,8 +3792,9 @@ def _discard_superseded_snapshots(key: tuple[Any, ...]) -> None:
     """Evict snapshots of replaced store or pricing revisions across views."""
     revisions = {path: stats for _, path, *stats in key[0]}
     sources = {source: path for source, path, *_ in key[0]}
+    revision_meta = key[1:4]
     for cached in tuple(_SESSION_CACHE):
-        if cached[1:] != key[1:] or any(
+        if cached[1:4] != revision_meta or any(
             (path in revisions and revisions[path] != stats)
             or (source in sources and sources[source] != path)
             for source, path, *stats in cached[0]
@@ -3341,34 +3802,117 @@ def _discard_superseded_snapshots(key: tuple[Any, ...]) -> None:
             del _SESSION_CACHE[cached]
 
 
+def _find_matching_snapshot(
+    revision: tuple[Any, ...],
+    coverage_start: datetime | None,
+) -> tuple[tuple[Any, ...], _PricedSessions] | None:
+    """Return an exact or wider-coverage snapshot for ``revision``, preferring complete."""
+    exact_key = (*revision, coverage_start)
+    snapshot = _SESSION_CACHE.get(exact_key)
+    if snapshot is not None:
+        return exact_key, snapshot
+    if coverage_start is None:
+        return None
+    best_key: tuple[Any, ...] | None = None
+    best_snapshot: _PricedSessions | None = None
+    for cached_key, cached_snapshot in _SESSION_CACHE.items():
+        if cached_key[:4] != revision:
+            continue
+        cached_coverage = cached_snapshot.coverage_start
+        if cached_coverage is None:
+            return cached_key, cached_snapshot
+        if cached_coverage <= coverage_start:
+            best_key = cached_key
+            best_snapshot = cached_snapshot
+    if best_key is not None and best_snapshot is not None:
+        return best_key, best_snapshot
+    return None
+
+
 def _read_cached_priced_sessions(
-    sources, roots, *, store_readable: bool,
+    sources,
+    roots,
+    *,
+    store_readable: bool,
+    coverage_start: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], _PricedSessions | None]:
+    if not _BOUNDED_READS:
+        coverage_start = None
     if not store_readable:
         return _read_priced_sessions(sources, roots), None
 
     with _SESSION_CACHE_LOCK:
         signature = _store_signature(sources)
         if signature is not None:
-            key = (signature, PRICING_CATALOG, PRICING_CATALOG.version, timezone_name(local_timezone()))
-            snapshot = _SESSION_CACHE.get(key)
-            if snapshot is not None:
-                _SESSION_CACHE.move_to_end(key)
+            tz_name = timezone_name(local_timezone())
+            revision = (signature, PRICING_CATALOG, PRICING_CATALOG.version, tz_name)
+            matched = _find_matching_snapshot(revision, coverage_start)
+            if matched is not None:
+                matched_key, snapshot = matched
+                _SESSION_CACHE.move_to_end(matched_key)
                 return snapshot.sessions, snapshot
 
+            key = (*revision, coverage_start)
             _discard_superseded_snapshots(key)
-            sessions = _read_priced_sessions(sources, roots, incremental=True)
+            achieved: list[datetime | None] = []
+            sessions = _read_priced_sessions(
+                sources,
+                roots,
+                incremental=True,
+                coverage_start=coverage_start,
+                achieved_coverage=achieved,
+            )
+            actual_coverage = achieved[0] if achieved else None
+            snapshot = None
             # Discovery can update pricing. Cache under the resulting revision
             # only if the database stayed at the starting revision.
             if _store_signature(sources) == signature:
-                key = (signature, PRICING_CATALOG, PRICING_CATALOG.version, timezone_name(local_timezone()))
+                key = (signature, PRICING_CATALOG, PRICING_CATALOG.version, tz_name, actual_coverage)
                 _discard_superseded_snapshots(key)
-                snapshot = _SESSION_CACHE[key] = _PricedSessions(sessions)
+                snapshot = _SESSION_CACHE[key] = _PricedSessions(sessions, coverage_start=actual_coverage)
                 if len(_SESSION_CACHE) > _SESSION_CACHE_LIMIT:
                     _SESSION_CACHE.popitem(last=False)
             return sessions, snapshot
 
     return _read_priced_sessions(sources, roots), None
+
+
+def _required_coverage_start(
+    normalized: str,
+    now: datetime | None,
+    start: str | None = None,
+    end: str | None = None,
+    defer: Iterable[str] = (),
+) -> datetime | None:
+    """Earliest timestamp needed to answer a range, or None for complete reads."""
+    if not _BOUNDED_READS or normalized == "all":
+        return None
+    current_now = _resolve_now(now)
+    cutoff, _ = _time_range_cutoff(normalized, current_now, start, end)
+    if cutoff is None:
+        return None
+    effective_defer = (
+        frozenset()
+        if normalized == "all" or (normalized == "custom" and start and end)
+        else _normalize_defer(defer)
+    )
+    candidates = [cutoff]
+    if "comparison" not in effective_defer:
+        prev_start, _ = _previous_time_bounds(normalized, current_now, start, end)
+        if prev_start is not None:
+            candidates.append(prev_start)
+    if "heatmap" not in effective_defer:
+        heatmap_tz = local_timezone()
+        heatmap_start_day = current_now.date() - timedelta(days=29)
+        candidates.append(
+            datetime(
+                heatmap_start_day.year,
+                heatmap_start_day.month,
+                heatmap_start_day.day,
+                tzinfo=heatmap_tz,
+            )
+        )
+    return min(candidates)
 
 
 def get_tool_usage(
@@ -3384,6 +3928,8 @@ def get_tool_usage(
     end: str | None = None,
     include_sessions: bool = True,
     include_cost_breakdown: bool = False,
+    defer: Iterable[str] = (),
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Extract and aggregate usage through registered provider adapters.
 
@@ -3395,27 +3941,40 @@ def get_tool_usage(
     Set ``include_sessions=False`` to return per-tool costs in place of session
     rows while keeping the full analytics.
     Set ``include_cost_breakdown=True`` to include attributable cost by token type.
+    Set ``defer`` to any subset of ``("heatmap", "comparison")`` to omit those
+    sections on bounded ranges; ignored for ``all`` and closed ``custom`` ranges.
     """
     from ..usage_store import read_store_health
 
     time_range_normalized = _normalize_time_range(time_range)
+    normalized_defer = _normalize_defer(defer)
+    if time_range_normalized == "all" or (time_range_normalized == "custom" and start and end):
+        normalized_defer = frozenset()
+    current_now = _resolve_now(now)
     if time_range_normalized == "custom":
         # Validate early so callers get a 400 before expensive parsing.
-        _parse_custom_range(start, end)
+        _parse_custom_range(start, end, now=current_now, local_tz=current_now.tzinfo)
     active_registry = registry or DEFAULT_SOURCE_REGISTRY
     result_tool, sources = _resolve_usage_sources(tool, active_registry)
     roots = _source_roots(codex_dir, agy_dir, claude_dir, source_dirs, active_registry)
     health = read_store_health()
-    sessions, snapshot = _read_cached_priced_sessions(sources, roots, store_readable=health["readable"])
+    coverage_start = _required_coverage_start(
+        time_range_normalized, current_now, start, end, normalized_defer,
+    )
+    sessions, snapshot = _read_cached_priced_sessions(
+        sources, roots, store_readable=health["readable"], coverage_start=coverage_start,
+    )
 
     result = _filter_usage_data(
         {"tool": result_tool, "sessions": sessions},
         time_range_normalized,
+        now=current_now,
         start=start,
         end=end,
         snapshot=snapshot,
         include_sessions=include_sessions,
         include_cost_breakdown=include_cost_breakdown,
+        defer=normalized_defer,
     )
     result["store"] = _dashboard_store_status(health)
     return result
@@ -3435,20 +3994,27 @@ def get_tool_sessions(
     from ..usage_store import read_store_health
 
     normalized = _normalize_time_range(time_range)
+    current_now = _resolve_now()
     if normalized == "custom":
-        _parse_custom_range(start, end)
+        _parse_custom_range(start, end, now=current_now, local_tz=current_now.tzinfo)
     if offset < 0 or limit < 0:
         raise ValueError("Session offset and limit must be non-negative.")
 
+    coverage_start: datetime | None = None
+    if _BOUNDED_READS and normalized != "all":
+        coverage_start, _ = _time_range_cutoff(normalized, current_now, start, end)
+
     result_tool, sources = _resolve_usage_sources(tool, DEFAULT_SOURCE_REGISTRY)
-    sessions, _ = _read_cached_priced_sessions(sources, {}, store_readable=read_store_health()["readable"])
+    sessions, _ = _read_cached_priced_sessions(
+        sources, {}, store_readable=read_store_health()["readable"], coverage_start=coverage_start,
+    )
     query = q.strip().lower()
     if query:
         sessions = [
             session for session in sessions
             if any(query in str(session.get(field) or "").lower() for field in ("title", "model", "tool", "id"))
         ]
-    selected = _filter_sessions(sessions, normalized, start=start, end=end)
+    selected = _filter_sessions(sessions, normalized, now=current_now, start=start, end=end)
     selected.sort(key=_session_response_sort_key, reverse=True)
     return {
         "tool": result_tool,
