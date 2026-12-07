@@ -588,3 +588,26 @@ def test_legacy_schema_without_end_time_bounded_equals_full(monkeypatch: pytest.
     full = month_tokens()
     assert full == 1_000_000
     assert bounded == full
+
+
+def test_get_tool_sessions_earliest_custom_date_falls_back_to_unbounded(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    clock_dt = datetime(2026, 3, 15, 12, 0, tzinfo=timezone.utc)
+    db_path = tmp_path / "earliest-custom.db"
+    monkeypatch.setenv("AI_USAGE_DB_PATH", str(db_path))
+    _seed_parity_fixture(db_path, clock_dt)
+    _freeze_clock(monkeypatch, clock_dt, "UTC")
+
+    monkeypatch.setattr(aggregator, "_BOUNDED_READS", True)
+    bounded = aggregator.get_tool_sessions("all", time_range="custom", start="0001-01-01")
+
+    aggregator._SESSION_CACHE.clear()
+    aggregator._SESSION_ENTRY_CACHE.clear()
+    monkeypatch.setattr(aggregator, "_BOUNDED_READS", False)
+    unbounded = aggregator.get_tool_sessions("all", time_range="custom", start="0001-01-01")
+
+    assert bounded["total"] > 0
+    assert len(bounded["sessions"]) > 0
+    assert json.dumps(bounded, sort_keys=True) == json.dumps(unbounded, sort_keys=True)

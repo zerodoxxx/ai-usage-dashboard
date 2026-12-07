@@ -3284,9 +3284,15 @@ def _read_priced_sessions_incremental(
         dashboard_tz = local_timezone()
         # Shift both bounds 1 day earlier as a safety margin for DST transitions
         # and local-vs-UTC calendar boundaries before exact Python slicing.
-        utc_bound = (coverage_start.astimezone(timezone.utc) - timedelta(days=1)).isoformat()
-        local_date_bound = (_local_calendar_date(coverage_start, dashboard_tz) - timedelta(days=1)).isoformat()
-        recent_since = (utc_bound, local_date_bound)
+        try:
+            utc_bound = (coverage_start.astimezone(timezone.utc) - timedelta(days=1)).isoformat()
+            local_date_bound = (_local_calendar_date(coverage_start, dashboard_tz) - timedelta(days=1)).isoformat()
+        except (OverflowError, ValueError):
+            # Earliest representable dates (e.g., 0001-01-01) underflow when padded;
+            # fall back to an unbounded store read.
+            coverage_start = None
+        else:
+            recent_since = (utc_bound, local_date_bound)
 
     ctx = _session_entry_context()
     plans: list[tuple[StoreUsageSource, str, list[tuple[str, str, str]], list[tuple[str, str, str]]]] = []
