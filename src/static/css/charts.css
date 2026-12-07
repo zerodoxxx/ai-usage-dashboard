@@ -5,52 +5,36 @@
 /* ------------------------------------------------- chart-local theme helpers */
 
 :root {
-  --cx-tooltip-bg: var(--surface);
+  --cx-tooltip-bg: var(--surface-3);
 
   /* Heatmap day-number ink per ramp step. k = money / tokens ramps, c = neutral calls ramp. */
   --hm-k-0: var(--ink-3);
   --hm-k-1: var(--ink-2);
   --hm-k-2: var(--ink-2);
   --hm-k-3: var(--ink);
-  --hm-k-4: var(--ink);
-  --hm-k-5: var(--surface);
-  --hm-k-6: var(--surface);
-  --hm-c-1: var(--ink-2);
-  --hm-c-2: var(--ink);
-  --hm-c-3: var(--ink);
-  --hm-c-4: var(--surface);
-  --hm-c-5: var(--surface);
-  --hm-c-6: var(--surface);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --cx-tooltip-bg: var(--surface-3);
-
-    --hm-k-3: var(--ink);
-    --hm-k-4: var(--bg);
-    --hm-k-5: var(--bg);
-    --hm-k-6: var(--bg);
-    --hm-c-2: var(--ink);
-    --hm-c-3: var(--bg);
-    --hm-c-4: var(--bg);
-    --hm-c-5: var(--bg);
-    --hm-c-6: var(--bg);
-  }
-}
-
-:root[data-theme="dark"] {
-  --cx-tooltip-bg: var(--surface-3);
-
-  --hm-k-3: var(--ink);
   --hm-k-4: var(--bg);
   --hm-k-5: var(--bg);
   --hm-k-6: var(--bg);
+  --hm-c-1: var(--ink-2);
   --hm-c-2: var(--ink);
   --hm-c-3: var(--bg);
   --hm-c-4: var(--bg);
   --hm-c-5: var(--bg);
   --hm-c-6: var(--bg);
+}
+
+:root[data-theme="light"] {
+  --cx-tooltip-bg: var(--surface);
+
+  --hm-k-3: var(--ink);
+  --hm-k-4: var(--ink);
+  --hm-k-5: var(--surface);
+  --hm-k-6: var(--surface);
+  --hm-c-2: var(--ink);
+  --hm-c-3: var(--ink);
+  --hm-c-4: var(--surface);
+  --hm-c-5: var(--surface);
+  --hm-c-6: var(--surface);
 }
 
 /* ------------------------------------------------------------ chart frames */

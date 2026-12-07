@@ -3,7 +3,7 @@
  *
  * Encoding: amber (--money) = dollars, steel (--tokens) = tokens, ink (--count) = counts,
  * tool hues = identity only. Every color is read from the CSS custom properties defined in
- * dashboard.css (see readPalette) and re-read on `themechange` and OS scheme changes.
+ * dashboard.css (see readPalette) and re-read on `themechange`.
  *
  * Public API: window.DashboardCharts = { updateCharts(data, ctx), setFocus(focus) }
  * updateCharts queues the latest data for each section and draws visible sections during idle time.
@@ -2551,13 +2551,6 @@
     haikuBasis = loadChartChoice(HAIKU_BASIS_STORAGE_KEY, HAIKU_BASES, 'include');
     bindSegmentedControl(byId('haiku-basis'), 'basis', haikuBasis, setHaikuBasis);
     document.addEventListener('themechange', refreshTheme);
-    try {
-      const scheme = window.matchMedia('(prefers-color-scheme: dark)');
-      if (scheme.addEventListener) scheme.addEventListener('change', refreshTheme);
-      else if (scheme.addListener) scheme.addListener(refreshTheme);
-    } catch {
-      /* matchMedia unavailable */
-    }
     watchDevicePixelRatio();
     window.addEventListener('scroll', () => hideTooltip(), { passive: true });
     if (document.fonts && document.fonts.ready) {

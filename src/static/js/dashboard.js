@@ -258,12 +258,9 @@
   /* ------------------------------------------------------------- theme */
 
   function effectiveTheme() {
-    const forced = document.documentElement.getAttribute('data-theme');
-    if (forced === 'light' || forced === 'dark') return forced;
-    return typeof window.matchMedia === 'function'
-      && window.matchMedia('(prefers-color-scheme: dark)').matches
-      ? 'dark'
-      : 'light';
+    return document.documentElement.getAttribute('data-theme') === 'light'
+      ? 'light'
+      : 'dark';
   }
 
   function syncThemeButton() {
@@ -289,12 +286,6 @@
   function setupTheme() {
     syncThemeButton();
     if (elements.themeToggle) elements.themeToggle.addEventListener('click', toggleTheme);
-    if (typeof window.matchMedia === 'function') {
-      const query = window.matchMedia('(prefers-color-scheme: dark)');
-      const onChange = () => syncThemeButton();
-      if (query.addEventListener) query.addEventListener('change', onChange);
-      else if (query.addListener) query.addListener(onChange);
-    }
   }
 
   /* -------------------------------------------------------- range text */

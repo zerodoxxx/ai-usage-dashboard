@@ -88,13 +88,9 @@
       && global.matchMedia('(prefers-reduced-motion: reduce)').matches;
   }
 
-  /** Effective dark theme: data-theme="dark", or no data-theme="light" while the OS is dark. */
+  /** Effective dark theme: active by default unless data-theme="light" is set. */
   function effectiveDark() {
-    const forced = global.document.documentElement.getAttribute('data-theme');
-    if (forced === 'dark') return true;
-    if (forced === 'light') return false;
-    return typeof global.matchMedia === 'function'
-      && global.matchMedia('(prefers-color-scheme: dark)').matches;
+    return global.document.documentElement.getAttribute('data-theme') !== 'light';
   }
 
   function now() {
@@ -171,14 +167,6 @@
       this._onThemeChange = () => this._syncMode();
       document.addEventListener('themechange', this._onThemeChange);
       global.addEventListener('themechange', this._onThemeChange);
-      if (typeof global.matchMedia === 'function') {
-        this._mql = global.matchMedia('(prefers-color-scheme: dark)');
-        if (typeof this._mql.addEventListener === 'function') {
-          this._mql.addEventListener('change', this._onThemeChange);
-        } else if (typeof this._mql.addListener === 'function') {
-          this._mql.addListener(this._onThemeChange);
-        }
-      }
     }
 
     /** Convert between drums and tubes instantly, keeping the value. */

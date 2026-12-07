@@ -1,35 +1,5 @@
 /* Receipt tape tokens */
 :root {
-  --receipt-paper: #FCFCFA;
-  --receipt-ink: #2B2B30;
-  --receipt-ink-2: #75757C;
-  --receipt-slot: #0C0D0F;
-  --receipt-slot-highlight: rgba(255, 255, 255, .2);
-  --receipt-slot-edge: transparent;
-  --receipt-slot-height: 8px;
-  --receipt-slot-overlap: -4px;
-  --receipt-slot-shadow: inset 0 1px 2px rgba(0, 0, 0, .75);
-  --receipt-paper-glow: none;
-  --receipt-shadow: 0 1px 0 rgba(0, 0, 0, .04), 0 8px 16px -8px rgba(0, 0, 0, .28);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --receipt-paper: #E6E5E1;
-    --receipt-ink: #242428;
-    --receipt-ink-2: #66666D;
-    --receipt-slot: var(--nixie-housing);
-    --receipt-slot-highlight: rgba(255, 255, 255, .1);
-    --receipt-slot-edge: rgba(255, 255, 255, .1);
-    --receipt-slot-height: 10px;
-    --receipt-slot-overlap: -6px;
-    --receipt-slot-shadow: inset 0 1px 2px rgba(0, 0, 0, .75), 0 2px 6px rgba(0, 0, 0, .5);
-    --receipt-paper-glow: linear-gradient(180deg, rgba(255, 150, 60, .06), transparent 45%);
-    --receipt-shadow: 0 1px 0 rgba(0, 0, 0, .04), 0 8px 16px -8px rgba(0, 0, 0, .45);
-  }
-}
-
-:root[data-theme="dark"] {
   --receipt-paper: #E6E5E1;
   --receipt-ink: #242428;
   --receipt-ink-2: #66666D;
@@ -41,6 +11,20 @@
   --receipt-slot-shadow: inset 0 1px 2px rgba(0, 0, 0, .75), 0 2px 6px rgba(0, 0, 0, .5);
   --receipt-paper-glow: linear-gradient(180deg, rgba(255, 150, 60, .06), transparent 45%);
   --receipt-shadow: 0 1px 0 rgba(0, 0, 0, .04), 0 8px 16px -8px rgba(0, 0, 0, .45);
+}
+
+:root[data-theme="light"] {
+  --receipt-paper: #FCFCFA;
+  --receipt-ink: #2B2B30;
+  --receipt-ink-2: #75757C;
+  --receipt-slot: #0C0D0F;
+  --receipt-slot-highlight: rgba(255, 255, 255, .2);
+  --receipt-slot-edge: transparent;
+  --receipt-slot-height: 8px;
+  --receipt-slot-overlap: -4px;
+  --receipt-slot-shadow: inset 0 1px 2px rgba(0, 0, 0, .75);
+  --receipt-paper-glow: none;
+  --receipt-shadow: 0 1px 0 rgba(0, 0, 0, .04), 0 8px 16px -8px rgba(0, 0, 0, .28);
 }
 
 /* The tape occupies the middle meter column on wide screens. */

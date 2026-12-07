@@ -14,31 +14,8 @@
   --brass-sheen-hot: rgba(255, 226, 160, .62);
 }
 
-/* Nixie tokens live in the dark selectors only: the tubes exist only in dark. */
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --nixie-housing: linear-gradient(180deg, #131110 0%, #080707 100%);
-    --nixie-housing-edge: rgba(255, 255, 255, .06);
-    --nixie-housing-deep: rgba(0, 0, 0, .85);
-    --nixie-glass: #15100D;
-    --nixie-glass-edge: rgba(255, 255, 255, .07);
-    --nixie-sheen: rgba(255, 255, 255, .06);
-    --nixie-streak: rgba(255, 255, 255, .10);
-    --nixie-mesh: rgba(255, 255, 255, .035);
-    --nixie-socket: #060403;
-    --nixie-socket-edge: rgba(255, 255, 255, .05);
-    --nixie-off: rgb(222, 196, 176);
-    --nixie-off-level: .05;
-    --nixie-core: #FFC27A;
-    --nixie-body: rgba(255, 128, 36, .62);
-    --nixie-glow-1: #FF9B45;
-    --nixie-glow-2: rgba(255, 122, 26, .75);
-    --nixie-glow-3: rgba(255, 90, 10, .4);
-    --nixie-bloom: rgba(255, 122, 26, .5);
-  }
-}
-
-:root[data-theme="dark"] {
+/* Nixie tokens live in the dark selector only: the tubes exist only in dark. */
+:root:not([data-theme="light"]) {
   --nixie-housing: linear-gradient(180deg, #131110 0%, #080707 100%);
   --nixie-housing-edge: rgba(255, 255, 255, .06);
   --nixie-housing-deep: rgba(0, 0, 0, .85);

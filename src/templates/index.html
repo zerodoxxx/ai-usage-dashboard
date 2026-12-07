@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -7,16 +7,18 @@
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
   <title>AI Usage & Cost Visualizer</title>
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="dark light">
   <script>
-    /* Apply a stored theme before first paint so the page never flashes the wrong one. */
+    /* Apply a stored theme before first paint, defaulting to dark. */
     (function () {
+      var theme = 'dark';
       try {
         var stored = localStorage.getItem('aiud.theme');
         if (stored === 'light' || stored === 'dark') {
-          document.documentElement.setAttribute('data-theme', stored);
+          theme = stored;
         }
-      } catch (e) { /* storage unavailable: follow the OS */ }
+      } catch (e) { /* storage unavailable: keep default dark */ }
+      document.documentElement.setAttribute('data-theme', theme);
     })();
   </script>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><style>rect%7Bfill:%2317191C%7D@media (prefers-color-scheme:dark)%7Brect%7Bfill:%23EDEAE3%7D%7D</style><rect x='1' y='7' width='3.5' height='8' rx='1'/><rect x='6.25' y='1' width='3.5' height='14' rx='1'/><rect x='11.5' y='4.5' width='3.5' height='10.5' rx='1'/></svg>">

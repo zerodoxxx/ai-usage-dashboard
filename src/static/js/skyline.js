@@ -7,7 +7,7 @@
  *
  * Rendering is Canvas 2D with an orthographic projection (fixed 32 degree elevation) and a
  * painter's algorithm. Every colour is read from the CSS custom properties at draw time and
- * re-read on `themechange` and OS colour scheme changes.
+ * re-read on `themechange`.
  *
  * Public API: window.DashboardSkyline = { update(data, ctx), setFocus(cells | null) }
  * - update(data, ctx): called by dashboard.js after every successful render.
@@ -1422,13 +1422,6 @@
     }
 
     document.addEventListener('themechange', onThemeChange);
-    try {
-      const scheme = window.matchMedia('(prefers-color-scheme: dark)');
-      if (scheme.addEventListener) scheme.addEventListener('change', onThemeChange);
-      else if (scheme.addListener) scheme.addListener(onThemeChange);
-    } catch {
-      /* matchMedia unavailable */
-    }
     if (typeof ResizeObserver === 'function') {
       const observer = new ResizeObserver(() => {
         if (paused || resizeRaf) {
