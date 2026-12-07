@@ -106,10 +106,6 @@ The first request for a view waits for aggregation if it has not been cached. Wh
 
 On a copied store with 133,405 events, the median all-tools, all-time response took 5.21 seconds on the first request after startup, 5.1 milliseconds when warm, and 3.8 milliseconds on the first request after a write. The refreshed response was available about 1.4 seconds later. Transcript parser caches in `src/parsers/file_cache.py` are used by writers and backfills.
 
-### Restart checkpoint
-
-An optional SQLite sidecar checkpoint (`src/entry_checkpoint.py`) can persist serialized, priced per-session entries across restarts (data-only JSON + little-endian numeric arrays; no `pickle`, no changes to `usage.db`, and no persisted aggregates). It is **off by default** and enabled only when `AI_USAGE_ENTRY_CHECKPOINT=1` is set. The sidecar lives at `~/Library/Caches/ai-usage/entry-checkpoint.sqlite3` (overridden by `AI_USAGE_ENTRY_CHECKPOINT_PATH`) and is updated in the background after reads complete. It is disposable and safe to delete at any time: entries are never trusted blindly because each session row is validated on load against the database identity, code/format fingerprint, active timezone, store session marker, and per-session resolved pricing fingerprint, falling back silently to reading from `usage.db` on any mismatch or error.
-
 ## Capture health
 
 `/api/usage` includes a `store` block with `path`, `database_exists`, `readable`, `error`, and provider summaries containing `last_write_at` and `sessions`. The frontend shows chips for providers with stored sessions. A last write older than 24 hours is marked stale; a missing timestamp has a capture-time-unavailable tooltip. This measures writes to SQLite, not hook approval or tool activity.

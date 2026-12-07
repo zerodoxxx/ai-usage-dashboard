@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 import logging
-import time
 from collections import OrderedDict, defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -14,7 +12,7 @@ _REAL_DATETIME = datetime
 from decimal import Decimal
 from pathlib import Path
 from statistics import median
-from threading import Condition, Lock, RLock, Thread
+from threading import RLock
 from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple
 
 from ..pricing import (
@@ -22,7 +20,6 @@ from ..pricing import (
     PRICING_CATALOG,
     apply_used_model_rates,
     calculate_cost_strict,
-    entry_pricing_fingerprint,
 )
 from ..timezones import local_timezone, timezone_name
 from .compact_events import CompactUsageEvents
@@ -3263,292 +3260,6 @@ def _fetch_stale_sessions(
 _STALE_FETCH_CHUNK = 200
 _MAX_PRICING_PASSES = 4
 
-_CHECKPOINT_FORMAT_VERSION = 1
-_CHECKPOINT_CODE_FINGERPRINT: str | None = None
-_CHECKPOINT_CODE_FILES = (
-    "src/parsers/aggregator.py",
-    "src/parsers/compact_events.py",
-    "src/parsers/entry_codec.py",
-    "src/pricing.py",
-    "src/parsers/contracts.py",
-    "src/parsers/source_registry.py",
-    "src/timezones.py",
-    "src/litellm_pricing.py",
-    "src/entry_checkpoint.py",
-    "src/usage_store.py",
-    "src/parsers/store_source.py",
-)
-_CHECKPOINT_DEBOUNCE_SECONDS = 1.0
-_CHECKPOINT_MAX_DEBOUNCE_SECONDS = 2.0
-_CHECKPOINT_MAX_RETRIES = 8
-_CHECKPOINT_RETRY_BASE_SECONDS = 1.0
-_CHECKPOINT_RETRY_MAX_SECONDS = 30.0
-_CHECKPOINT_WRITER_LOCK = Lock()
-_CHECKPOINT_WRITER_COND = Condition(_CHECKPOINT_WRITER_LOCK)
-_CHECKPOINT_WORKER_ACTIVE = False
-_CHECKPOINT_PENDING: dict[str, dict[str, Any]] = {}
-_CHECKPOINT_IN_FLIGHT = False
-_CHECKPOINT_FLUSH_REQUESTED = False
-_CHECKPOINT_PERSISTED: dict[tuple[str, str, int, int, str, str, str], tuple[tuple, str, str]] = {}
-_CHECKPOINT_LIVE_KEYS: dict[tuple[str, str, int, int, str], dict[str, set[str]]] = {}
-_CHECKPOINT_ERROR_LOGGED = False
-
-
-def _compute_checkpoint_code_fingerprint() -> str:
-    repo_root = Path(__file__).resolve().parent.parent.parent
-    digest = hashlib.sha256()
-    digest.update(f"checkpoint-format:{_CHECKPOINT_FORMAT_VERSION}\n".encode("utf-8"))
-    for rel_path in _CHECKPOINT_CODE_FILES:
-        file_path = repo_root / rel_path
-        if not file_path.is_file():
-            continue
-        data = file_path.read_bytes()
-        digest.update(f"{rel_path}:{len(data)}\n".encode("utf-8"))
-        digest.update(data)
-    return digest.hexdigest()
-
-
-def _checkpoint_code_fingerprint() -> str:
-    global _CHECKPOINT_CODE_FINGERPRINT
-    if _CHECKPOINT_CODE_FINGERPRINT is None:
-        _CHECKPOINT_CODE_FINGERPRINT = _compute_checkpoint_code_fingerprint()
-    return _CHECKPOINT_CODE_FINGERPRINT
-
-
-def _cp_signature(checkpoint: Any) -> tuple[str, str, int, int, str]:
-    return (str(checkpoint.path), *checkpoint.db_identity, checkpoint.code_fingerprint)
-
-
-def _log_checkpoint_error_once(exc: BaseException) -> None:
-    global _CHECKPOINT_ERROR_LOGGED
-    if not _CHECKPOINT_ERROR_LOGGED:
-        _CHECKPOINT_ERROR_LOGGED = True
-        _LOGGER.warning("Entry checkpoint background operation failed: %s", exc)
-
-
-def _checkpoint_flushable_locked() -> bool:
-    """True when a pending batch is not waiting out a retry backoff."""
-    return any(not item.get("backoff") for item in _CHECKPOINT_PENDING.values())
-
-
-def _requeue_failed_checkpoint_batch_locked(batch: dict[str, Any]) -> None:
-    """Merge a batch whose publish failed back into the pending queue (bounded retries)."""
-    retries = int(batch.get("retries", 0)) + 1
-    if retries > _CHECKPOINT_MAX_RETRIES:
-        return
-    batch_key = str(batch["checkpoint"].path)
-    existing = _CHECKPOINT_PENDING.get(batch_key)
-    if existing is not None:
-        if existing["sig"] == batch["sig"]:
-            # Newer queued data wins over the failed attempt's data.
-            merged = dict(batch["upserts"])
-            merged.update(existing["upserts"])
-            existing["upserts"] = merged
-            existing["retries"] = max(int(existing.get("retries", 0)), retries)
-        return
-    now = time.monotonic()
-    delay = min(
-        _CHECKPOINT_RETRY_BASE_SECONDS * (2 ** (retries - 1)), _CHECKPOINT_RETRY_MAX_SECONDS,
-    )
-    _CHECKPOINT_PENDING[batch_key] = {
-        "sig": batch["sig"],
-        "checkpoint": batch["checkpoint"],
-        "upserts": dict(batch["upserts"]),
-        "live_keys": {src_key: set(ids) for src_key, ids in batch["live_keys"].items()},
-        "first_at": now,
-        "ready_at": now + delay,
-        "retries": retries,
-        "backoff": True,
-    }
-
-
-def _checkpoint_writer_loop() -> None:
-    global _CHECKPOINT_IN_FLIGHT, _CHECKPOINT_FLUSH_REQUESTED, _CHECKPOINT_WORKER_ACTIVE
-    while True:
-        batch: dict[str, Any] | None = None
-        with _CHECKPOINT_WRITER_LOCK:
-            while True:
-                if not _CHECKPOINT_PENDING:
-                    _CHECKPOINT_FLUSH_REQUESTED = False
-                    _CHECKPOINT_WORKER_ACTIVE = False
-                    _CHECKPOINT_WRITER_COND.notify_all()
-                    return
-                now = time.monotonic()
-                ready_key: str | None = None
-                next_ready = float("inf")
-                for key, item in _CHECKPOINT_PENDING.items():
-                    if item["ready_at"] <= now or (
-                        _CHECKPOINT_FLUSH_REQUESTED and not item.get("backoff")
-                    ):
-                        ready_key = key
-                        break
-                    if item["ready_at"] < next_ready:
-                        next_ready = item["ready_at"]
-                if ready_key is not None:
-                    batch = _CHECKPOINT_PENDING.pop(ready_key)
-                    _CHECKPOINT_IN_FLIGHT = True
-                    break
-                wait_seconds = max(0.01, next_ready - now)
-                _CHECKPOINT_WRITER_COND.wait(timeout=wait_seconds)
-
-        failed = False
-        try:
-            checkpoint = batch["checkpoint"]
-            cp_sig: tuple[str, str, int, int, str] = batch["sig"]
-            upserts: dict[tuple[str, str], tuple[tuple, str, str, dict[str, Any], Any, Any]] = batch["upserts"]
-            live_keys: dict[str, set[str]] = batch["live_keys"]
-
-            try:
-                file_exists = checkpoint.path.is_file()
-            except OSError:
-                file_exists = False
-
-            with _CHECKPOINT_WRITER_LOCK:
-                if not file_exists:
-                    for pkey in [k for k in _CHECKPOINT_PERSISTED if k[:5] == cp_sig]:
-                        del _CHECKPOINT_PERSISTED[pkey]
-                    _CHECKPOINT_LIVE_KEYS.pop(cp_sig, None)
-                filtered_upserts = {
-                    item_key: item_val
-                    for item_key, item_val in upserts.items()
-                    if _CHECKPOINT_PERSISTED.get((*cp_sig, *item_key))
-                    != (item_val[0], item_val[1], item_val[2])
-                }
-
-            if not filtered_upserts:
-                if not file_exists or not checkpoint.has_non_live(live_keys):
-                    with _CHECKPOINT_WRITER_LOCK:
-                        live_map = _CHECKPOINT_LIVE_KEYS.setdefault(cp_sig, {})
-                        for src_key, ids in live_keys.items():
-                            live_map[src_key] = set(ids)
-                    continue
-
-            if checkpoint.publish(filtered_upserts, live_keys):
-                with _CHECKPOINT_WRITER_LOCK:
-                    for (src_key, oid), item_val in filtered_upserts.items():
-                        _CHECKPOINT_PERSISTED[(*cp_sig, src_key, oid)] = (
-                            item_val[0], item_val[1], item_val[2]
-                        )
-                    for src_key, live_ids in live_keys.items():
-                        for pkey in [
-                            k for k in _CHECKPOINT_PERSISTED
-                            if k[:5] == cp_sig and k[5] == src_key and k[6] not in live_ids
-                        ]:
-                            del _CHECKPOINT_PERSISTED[pkey]
-                    live_map = _CHECKPOINT_LIVE_KEYS.setdefault(cp_sig, {})
-                    for src_key, ids in live_keys.items():
-                        live_map[src_key] = set(ids)
-            else:
-                # flock timeout / SQLITE_BUSY / disk error: later reads cache-hit and
-                # would never re-enqueue these entries, so retry them here.
-                failed = True
-        except Exception as exc:
-            failed = True
-            _log_checkpoint_error_once(exc)
-        finally:
-            with _CHECKPOINT_WRITER_LOCK:
-                _CHECKPOINT_IN_FLIGHT = False
-                if failed and batch is not None:
-                    _requeue_failed_checkpoint_batch_locked(batch)
-                if not _checkpoint_flushable_locked():
-                    _CHECKPOINT_FLUSH_REQUESTED = False
-                _CHECKPOINT_WRITER_COND.notify_all()
-
-
-def _maybe_enqueue_checkpoint_publish(
-    checkpoint: Any,
-    upserts: dict[tuple[str, str], tuple[tuple, str, str, dict[str, Any], Any, Any]],
-    live_keys: dict[str, set[str]],
-) -> None:
-    global _CHECKPOINT_WORKER_ACTIVE
-    cp_sig = _cp_signature(checkpoint)
-    try:
-        file_exists = checkpoint.path.is_file()
-    except OSError:
-        file_exists = False
-
-    now = time.monotonic()
-    batch_key = str(checkpoint.path)
-    with _CHECKPOINT_WRITER_LOCK:
-        if not file_exists:
-            for pkey in [k for k in _CHECKPOINT_PERSISTED if k[:5] == cp_sig]:
-                del _CHECKPOINT_PERSISTED[pkey]
-            _CHECKPOINT_LIVE_KEYS.pop(cp_sig, None)
-        filtered_upserts = {
-            item_key: item_val
-            for item_key, item_val in upserts.items()
-            if _CHECKPOINT_PERSISTED.get((*cp_sig, *item_key))
-            != (item_val[0], item_val[1], item_val[2])
-        }
-        needs_prune_check = False
-        if not filtered_upserts and file_exists:
-            prev_live = _CHECKPOINT_LIVE_KEYS.get(cp_sig)
-            if prev_live is None:
-                needs_prune_check = True
-            else:
-                for src_key, ids in live_keys.items():
-                    prev_ids = prev_live.get(src_key)
-                    if prev_ids is None or (prev_ids - ids):
-                        needs_prune_check = True
-                        break
-
-        if not filtered_upserts and not needs_prune_check:
-            return
-
-        existing = _CHECKPOINT_PENDING.get(batch_key)
-        if existing is not None and existing["sig"] == cp_sig:
-            existing["upserts"].update(filtered_upserts)
-            for src_key, ids in live_keys.items():
-                existing["live_keys"][src_key] = set(ids)
-            existing["ready_at"] = min(
-                existing["first_at"] + _CHECKPOINT_MAX_DEBOUNCE_SECONDS,
-                now + _CHECKPOINT_DEBOUNCE_SECONDS,
-            )
-            if existing.get("backoff"):
-                # Fresh data: restart the debounce window instead of the retry wait.
-                existing["backoff"] = False
-                existing["first_at"] = now
-                existing["ready_at"] = now + _CHECKPOINT_DEBOUNCE_SECONDS
-        else:
-            _CHECKPOINT_PENDING[batch_key] = {
-                "sig": cp_sig,
-                "checkpoint": checkpoint,
-                "upserts": dict(filtered_upserts),
-                "live_keys": {src_key: set(ids) for src_key, ids in live_keys.items()},
-                "first_at": now,
-                "ready_at": now + _CHECKPOINT_DEBOUNCE_SECONDS,
-            }
-        if not _CHECKPOINT_WORKER_ACTIVE:
-            _CHECKPOINT_WORKER_ACTIVE = True
-            worker = Thread(
-                target=_checkpoint_writer_loop,
-                name="entry-checkpoint-writer",
-                daemon=True,
-            )
-            worker.start()
-        _CHECKPOINT_WRITER_COND.notify_all()
-
-
-def _flush_checkpoint_writer(timeout: float = 5.0) -> bool:
-    """Synchronously flush queued background checkpoint writes.
-
-    Batches waiting out a retry backoff after a failed publish are not forced;
-    they stay queued for the writer thread and do not block the flush.
-    """
-    global _CHECKPOINT_FLUSH_REQUESTED
-    deadline = time.monotonic() + max(0.0, float(timeout))
-    with _CHECKPOINT_WRITER_LOCK:
-        if not _CHECKPOINT_PENDING and not _CHECKPOINT_IN_FLIGHT:
-            return True
-        _CHECKPOINT_FLUSH_REQUESTED = True
-        _CHECKPOINT_WRITER_COND.notify_all()
-        while _checkpoint_flushable_locked() or _CHECKPOINT_IN_FLIGHT:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            _CHECKPOINT_WRITER_COND.wait(timeout=remaining)
-        return True
-
 
 def _read_priced_sessions_incremental(
     sources,
@@ -3625,66 +3336,18 @@ def _read_priced_sessions_incremental(
     # Cached entries priced the models they hold; apply those rates up front.
     apply_used_model_rates({model for entry in entries.values() for model in entry.used_models})
 
-    from ..entry_checkpoint import (
-        EntryCheckpoint,
-        checkpoint_enabled,
-        db_identity_for,
-        default_checkpoint_path,
-    )
-
-    use_checkpoint = False
-    checkpoint: EntryCheckpoint | None = None
-    try:
-        if checkpoint_enabled() and plans:
-            db_paths = {db_path for _, db_path, _, _ in plans}
-            if len(db_paths) == 1:
-                checkpoint_db_path = next(iter(db_paths))
-                checkpoint = EntryCheckpoint(
-                    default_checkpoint_path(),
-                    db_identity=db_identity_for(checkpoint_db_path),
-                    code_fingerprint=_checkpoint_code_fingerprint(),
-                )
-                use_checkpoint = True
-    except Exception as exc:
-        _log_checkpoint_error_once(exc)
-        use_checkpoint = False
-        checkpoint = None
-
     if (
-        use_checkpoint
-        or coverage_start is not None
+        coverage_start is not None
         or len(stale) > _STALE_FETCH_CHUNK
         or len({id(sources_by_key[key]) for key, _ in stale}) > 1
     ):
-        # On bounded reads or checkpointed reads, out-of-window sessions are not
+        # On bounded reads, out-of-window sessions are not
         # fetched, so apply all-time model rates up front to finalize the catalog.
         for source in sources:
             models = source.extract_used_models()
             if models:
                 provider = str(source.provider or source.session_tool or "") or None
                 apply_used_model_rates({(_model_provider(model, provider), model) for model in models})
-
-    if use_checkpoint and checkpoint is not None and stale:
-        try:
-            load_ctx = _session_entry_context()
-            cp_tz = str(load_ctx[2])
-            stale_by_cp_key = {(key[1], key[2]): (key, stored_id) for key, stored_id in stale}
-            cp_markers = {cp_key: markers[key] for cp_key, (key, _stored_id) in stale_by_cp_key.items()}
-            loaded = checkpoint.load(
-                stale_by_cp_key.keys(),
-                markers=cp_markers,
-                tz=cp_tz,
-                pricing_fp=entry_pricing_fingerprint,
-            )
-            if loaded:
-                for cp_key, (serialized, used_models, sort_key) in loaded.items():
-                    key, _stored_id = stale_by_cp_key[cp_key]
-                    entries[key] = _SessionEntry(markers[key], load_ctx, serialized, used_models, sort_key)
-                stale = [(key, stored_id) for key, stored_id in stale if (key[1], key[2]) not in loaded]
-        except Exception as exc:
-            _log_checkpoint_error_once(exc)
-
-    newly_priced_keys: set[tuple[str, str, str]] = set()
 
     def price_chunk(source: StoreUsageSource, chunk: list[tuple[tuple[str, str, str], str]]) -> bool:
         fetched = _fetch_stale_sessions(source, chunk)
@@ -3703,7 +3366,6 @@ def _read_priced_sessions_incremental(
                 markers[key], chunk_ctx, _serialize_extracted_session(session),
                 frozenset(_session_used_models(session)), sort_keys[key],
             )
-            newly_priced_keys.add(key)
         return True
 
     def price_all(pending: list[tuple[tuple[str, str, str], str]]) -> bool:
@@ -3746,40 +3408,6 @@ def _read_priced_sessions_incremental(
             ]:
                 del _SESSION_ENTRY_CACHE[cached_key]
         _SESSION_ENTRY_CACHE.update(entries)
-
-        if use_checkpoint and checkpoint is not None:
-            try:
-                final_tz = str(ctx_applied[2])
-                fp_memo: dict[frozenset[tuple[str | None, str]], str] = {}
-                upserts: dict[tuple[str, str], tuple[tuple, str, str, dict[str, Any], Any, Any]] = {}
-                for key in newly_priced_keys:
-                    entry = entries.get(key)
-                    if entry is None:
-                        continue
-                    pricing_fp = fp_memo.get(entry.used_models)
-                    if pricing_fp is None:
-                        pricing_fp = entry_pricing_fingerprint(entry.used_models)
-                        fp_memo[entry.used_models] = pricing_fp
-                    upserts[(key[1], key[2])] = (
-                        entry.marker,
-                        final_tz,
-                        pricing_fp,
-                        entry.serialized,
-                        entry.used_models,
-                        entry.sort_key,
-                    )
-                live_keys = {
-                    source.key: {item[2] for item in all_keys}
-                    for source, _db_path, all_keys, _recent_keys in plans
-                }
-                # A catalog update between pricing and fingerprinting would store
-                # old-rate entries under the new-rate fingerprint. Publish only if
-                # the catalog state is still the one the entries were priced under;
-                # the next read re-prices and publishes.
-                if _session_entry_context() == ctx_applied:
-                    _maybe_enqueue_checkpoint_publish(checkpoint, upserts, live_keys)
-            except Exception as exc:
-                _log_checkpoint_error_once(exc)
 
     result: list[dict[str, Any]] = []
     for _source, _db_path, _all_keys, recent_keys in plans:

@@ -24,7 +24,6 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import TypeAdapter
 from starlette.responses import Response
 
-from src.parsers import aggregator
 from src.parsers.aggregator import UsageCacheKey, get_tool_sessions, get_tool_usage, usage_cache_key
 from src.pricing import active_pricing_payload, pricing_metadata
 from src.pricing import schedule_pricing_refresh as refresh_pricing  # Existing app-level test hook.
@@ -421,22 +420,6 @@ async def _prewarm_usage() -> None:
         logger.warning("Usage cache prewarm failed: %s", exc)
 
 
-_CHECKPOINT_SHUTDOWN_FLUSH_SECONDS = 2.0
-
-
-async def _flush_entry_checkpoint_on_shutdown() -> None:
-    """Best effort: the checkpoint writer is a daemon thread, so persist its pending batch."""
-    try:
-        from src.entry_checkpoint import checkpoint_enabled
-
-        if checkpoint_enabled():
-            await asyncio.to_thread(
-                aggregator._flush_checkpoint_writer, timeout=_CHECKPOINT_SHUTDOWN_FLUSH_SECONDS,
-            )
-    except Exception:
-        logger.warning("Entry checkpoint flush on shutdown failed", exc_info=True)
-
-
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     stop = asyncio.Event()
@@ -458,7 +441,6 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
             prewarm.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await prewarm
-        await _flush_entry_checkpoint_on_shutdown()
 
 
 app = FastAPI(

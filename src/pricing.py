@@ -13,7 +13,6 @@ providers do not charge for it.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import json
 import math
@@ -1375,83 +1374,11 @@ def calculate_cost_strict(
 
 resolve_cost_strict = calculate_cost_strict
 
-PRICING_RULES_VERSION = 1
-
-
-def _fingerprint_rates(rates: PricingRates | None) -> dict[str, float | None] | None:
-    if rates is None:
-        return None
-    return {
-        "uncached_input": float(rates.uncached_input),
-        "cached_input": float(rates.cached_input),
-        "output": float(rates.output),
-        "cache_write": None if rates.cache_write is None else float(rates.cache_write),
-        "cache_creation": None if rates.cache_creation is None else float(rates.cache_creation),
-        "cache_write_5m": None if rates.cache_write_5m is None else float(rates.cache_write_5m),
-        "cache_write_1h": None if rates.cache_write_1h is None else float(rates.cache_write_1h),
-    }
-
-
-def entry_pricing_fingerprint(
-    used_models: Iterable[tuple[str | None, str]],
-    *,
-    catalog: PricingCatalog | None = None,
-) -> str:
-    """Return a deterministic SHA-256 fingerprint of resolved pricing for ``used_models``."""
-    cat = catalog or PRICING_CATALOG
-    normalized_pairs = sorted(
-        {(None if provider is None else str(provider), str(model)) for provider, model in used_models},
-        key=lambda item: (item[0] is not None, item[0] or "", item[1]),
-    )
-    records: list[dict[str, Any]] = []
-    with _PRICING_STATE_LOCK:
-        active_models: Mapping[str, Any] = {}
-        if catalog is None and _ACTIVE_PRICING_CACHE_KEY is not None:
-            state = _PRICING_STATES.get(_ACTIVE_PRICING_CACHE_KEY)
-            if isinstance(state, Mapping):
-                models_map = state.get("models")
-                if isinstance(models_map, Mapping):
-                    active_models = models_map
-        with cat._lock:
-            for provider, model in normalized_pairs:
-                res = cat.resolve(model, provider)
-                entry = (
-                    cat._entries_by_name.get((res.provider, res.canonical_model))
-                    if res.provider and res.canonical_model
-                    else None
-                )
-                model_meta = active_models.get(model)
-                litellm_key = (
-                    model_meta.get("litellm_key")
-                    if isinstance(model_meta, Mapping) and model_meta.get("canonical_model") == res.canonical_model
-                    else None
-                )
-                records.append({
-                    "input_provider": provider,
-                    "input_model": model,
-                    "status": res.status,
-                    "provider": res.provider,
-                    "canonical_model": res.canonical_model,
-                    "catalog_key": [entry.provider, _normalize(entry.model)] if entry is not None else None,
-                    "litellm_key": litellm_key,
-                    "matched_by": res.matched_by,
-                    "candidates": [[p, m] for p, m in sorted(res.candidates)],
-                    "exact_only": bool(entry.exact_only) if entry is not None else None,
-                    "rates": _fingerprint_rates(entry.rates) if entry is not None else None,
-                    "off_peak_rates": _fingerprint_rates(entry.off_peak_rates) if entry is not None else None,
-                })
-    payload = {
-        "rules_version": PRICING_RULES_VERSION,
-        "models": records,
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
 
 __all__ = [
     "DEFAULT_MODEL", "DEFAULT_PRICING_CATALOG", "DEEPSEEK_OFF_PEAK_PRICING", "MODEL_PRICING", "PRICING_CATALOG",
-    "PRICING_RULES_VERSION", "PricingCatalog", "PricingEntry", "PricingRates", "PricingResolution",
-    "calculate_cost", "calculate_cost_strict", "entry_pricing_fingerprint", "get_pricing", "get_pricing_strict",
+    "PricingCatalog", "PricingEntry", "PricingRates", "PricingResolution",
+    "calculate_cost", "calculate_cost_strict", "get_pricing", "get_pricing_strict",
     "is_deepseek_peak_utc", "to_utc_datetime",
     "normalize_provider", "resolve_cost_strict", "resolve_pricing_strict",
     "LITELLM_PRICING_URL", "PRICING_TTL_SECONDS", "pricing_cache_path",
