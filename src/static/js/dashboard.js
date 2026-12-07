@@ -112,11 +112,16 @@
     return true;
   }
 
-  function analyticsWithoutComparison(analytics) {
+  // The comparison is a deferred stage, and the projections are run-rate extrapolations
+  // from the server clock: stages fetched seconds apart drift them with identical usage.
+  // Usage changes still show up in the summary/timeline fields compared alongside.
+  const STAGE_VOLATILE_ANALYTICS = new Set(['comparison', 'projected_30d_usd', 'monthly_projection_usd']);
+
+  function analyticsWithoutVolatile(analytics) {
     if (!analytics || typeof analytics !== 'object') return analytics;
     const copy = {};
     for (const key of Object.keys(analytics)) {
-      if (key !== 'comparison') copy[key] = analytics[key];
+      if (!STAGE_VOLATILE_ANALYTICS.has(key)) copy[key] = analytics[key];
     }
     return copy;
   }
@@ -129,8 +134,8 @@
       if (!deepEqual(committedData[field], nextData[field])) return false;
     }
     return deepEqual(
-      analyticsWithoutComparison(committedData.analytics),
-      analyticsWithoutComparison(nextData.analytics),
+      analyticsWithoutVolatile(committedData.analytics),
+      analyticsWithoutVolatile(nextData.analytics),
     );
   }
 

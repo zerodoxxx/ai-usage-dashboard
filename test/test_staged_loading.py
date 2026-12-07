@@ -1295,6 +1295,47 @@ async function scenarioFailedManualRefreshRelaunchesStage2() {
   assert.equal(h.spyCounts.updateHeatmap, 1);
 }
 
+async function scenarioProjectionDriftNoRerender() {
+  const h = createHarness();
+  await h.start();
+  h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-d"' });
+  await h.flushMicrotasks();
+  h.flushIdle();
+
+  // Same usage, server clock advanced between stages: projections drift by a hair.
+  const drifted = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] });
+  drifted.analytics.projected_30d_usd = 75.000312;
+  drifted.analytics.monthly_projection_usd = 75.000312;
+  h.fetchCalls[1].resolveJson(drifted, { etag: '"hm-d"' });
+  await h.flushMicrotasks();
+  h.flushIdle();
+
+  assert.deepEqual(h.odometerCalls.update, []);
+  assert.equal(h.spyCounts.updateCharts, 1);
+  assert.equal(h.spyCounts.updateAnalytics, 1);
+  assert.equal(h.spyCounts.updateHeatmap, 1);
+}
+
+async function scenarioProjectionDriftWithUsageChangeRerender() {
+  const h = createHarness();
+  await h.start();
+  h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-e"' });
+  await h.flushMicrotasks();
+  h.flushIdle();
+
+  const changed = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] });
+  changed.summary.cost_cached_usd = 19.75;
+  changed.analytics.projected_30d_usd = 118.5;
+  changed.analytics.monthly_projection_usd = 118.5;
+  h.fetchCalls[1].resolveJson(changed, { etag: '"hm-e"' });
+  await h.flushMicrotasks();
+  h.flushIdle();
+
+  assert.deepEqual(h.odometerCalls.update, [19.75]);
+  assert.equal(h.spyCounts.updateCharts, 2);
+  assert.equal(h.spyCounts.updateAnalytics, 2);
+}
+
 const scenarios = {
   billThenStage2: scenarioBillThenStage2,
   filterChangeDiscardsStage2: scenarioFilterChangeDiscardsStage2,
@@ -1316,6 +1357,8 @@ const scenarios = {
   failedPollRelaunchesComparisonRefreshOff: scenarioFailedPollRelaunchesComparisonRefreshOff,
   failedPollRelaunchesComparisonStaleFirst: scenarioFailedPollRelaunchesComparisonStaleFirst,
   failedManualRefreshRelaunchesStage2: scenarioFailedManualRefreshRelaunchesStage2,
+  projectionDriftNoRerender: scenarioProjectionDriftNoRerender,
+  projectionDriftWithUsageChangeRerender: scenarioProjectionDriftWithUsageChangeRerender,
 };
 
 scenarios[scenario]().then(
@@ -1351,6 +1394,8 @@ scenarios[scenario]().then(
         "failedPollRelaunchesComparisonRefreshOff",
         "failedPollRelaunchesComparisonStaleFirst",
         "failedManualRefreshRelaunchesStage2",
+        "projectionDriftNoRerender",
+        "projectionDriftWithUsageChangeRerender",
     ],
 )
 def test_staged_loading_scenario(scenario: str) -> None:
