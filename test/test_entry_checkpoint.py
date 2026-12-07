@@ -461,6 +461,7 @@ def test_empty_zero_byte_file_and_chunked_queries(tmp_path: Path, monkeypatch) -
     assert cp.load([("codex", "s0")], markers={("codex", "s0"): mk}, tz="UTC", pricing_fp="fp") == {}
 
     # Publish >1100 entries (> SQLite 999 bind-parameter limit) and verify chunked load & prune.
+    base_ser, _, _ = _make_serialized("s-0")
     upserts = {}
     live = set()
     markers = {}
@@ -469,7 +470,8 @@ def test_empty_zero_byte_file_and_chunked_queries(tmp_path: Path, monkeypatch) -
         key = ("codex", sid)
         live.add(sid)
         markers[key] = mk
-        upserts[key] = (mk, "UTC", "fp", {"id": sid, "tool": "codex"}, frozenset(), sid)
+        ser = {**base_ser, "id": sid}
+        upserts[key] = (mk, "UTC", "fp", ser, frozenset(), sid)
 
     assert cp.publish(upserts, live_keys={"codex": live}) is True
     loaded = cp.load(list(markers.keys()), markers=markers, tz="UTC", pricing_fp="fp")
@@ -702,10 +704,11 @@ def test_sidecars_0600_immediately_and_during_open_transaction_under_022_umask(
 ) -> None:
     old_umask = os.umask(0o022)
     try:
-        # 1) Existing ai-usage parent created with 0755 is tightened to 0700; arbitrary parent is not.
+        # 1) Existing app-managed cache parent created with 0755 is tightened to 0700; arbitrary parent is not.
         ai_dir = tmp_path / "ai-usage"
         ai_dir.mkdir(mode=0o755)
         os.chmod(ai_dir, 0o755)
+        monkeypatch.setattr(entry_checkpoint, "default_cache_dir", lambda: ai_dir)
         cp_path = ai_dir / "entry-checkpoint.sqlite3"
 
         user_dir = tmp_path / "user-provided-dir"
@@ -1413,3 +1416,87 @@ def test_null_sort_key_row_is_skipped_as_decode_error_and_load_still_sorts(tmp_p
     assert set(loaded.keys()) == {k2}
     assert all(type(entry[2]) is str for entry in loaded.values())
     assert cp.skipped_row_counts["decode_error"] == 1
+
+
+def test_malformed_entry_missing_fields_or_id_mismatch_is_skipped_as_decode_error(tmp_path: Path) -> None:
+    cp_path = tmp_path / "cache" / "cp.sqlite3"
+    cp = EntryCheckpoint(cp_path, db_identity=(str(tmp_path / "usage.db"), 1, 100), code_fingerprint="code-v1")
+
+    s1, m1, sk1 = _make_serialized("s1")
+    s2, m2, sk2 = _make_serialized("s2")
+    s3, m3, sk3 = _make_serialized("s3")
+    k1, k2, k3 = ("codex", "s1"), ("codex", "s2"), ("codex", "s3")
+    marker1, marker2, marker3 = ("t1", 1, 1), ("t2", 1, 2), ("t3", 1, 3)
+    assert cp.publish(
+        {
+            k1: (marker1, "UTC", "fp1", s1, m1, sk1),
+            k2: (marker2, "UTC", "fp1", s2, m2, sk2),
+            k3: (marker3, "UTC", "fp1", s3, m3, sk3),
+        },
+        live_keys={"codex": {"s1", "s2", "s3"}},
+    )
+
+    conn = sqlite3.connect(cp_path)
+    # 1) Valid sort_key string, but missing timestamps, usage_events, and token counts.
+    missing_fields_doc = json.dumps(
+        {
+            "v": 1,
+            "serialized": {"id": "s1", "tool": "codex"},
+            "used_models": [["codex", "gpt-6-luna"]],
+            "sort_key": sk1,
+        },
+        separators=(",", ":"),
+    )
+    conn.execute(
+        "UPDATE entries SET doc = ?, arrays = X'' WHERE original_id = 's1'",
+        (missing_fields_doc,),
+    )
+    # 2) Valid sort_key string and structurally valid payload, but id mismatches key.
+    (doc2,) = conn.execute("SELECT doc FROM entries WHERE original_id = 's2'").fetchone()
+    payload2 = json.loads(doc2)
+    payload2["serialized"]["id"] = "other-session"
+    conn.execute(
+        "UPDATE entries SET doc = ? WHERE original_id = 's2'",
+        (json.dumps(payload2, separators=(",", ":")),),
+    )
+    conn.commit()
+    conn.close()
+
+    loaded = cp.load(
+        [k1, k2, k3],
+        markers={k1: marker1, k2: marker2, k3: marker3},
+        tz="UTC",
+        pricing_fp="fp1",
+    )
+    assert set(loaded.keys()) == {k3}
+    assert cp.skipped_row_counts["decode_error"] == 2
+
+
+def test_preexisting_ai_usage_dir_outside_default_cache_preserves_mode(
+    tmp_path: Path, monkeypatch
+) -> None:
+    app_cache = tmp_path / "app-cache" / "ai-usage"
+    monkeypatch.setattr(entry_checkpoint, "default_cache_dir", lambda: app_cache)
+
+    shared_dir = tmp_path / "shared" / "ai-usage"
+    shared_dir.mkdir(parents=True)
+    os.chmod(shared_dir, 0o750)
+
+    s1, m1, sk1 = _make_serialized("s1")
+    mk = ("t1", 1, 1)
+    custom_cp = EntryCheckpoint(
+        shared_dir / "custom-cp.sqlite3",
+        db_identity=(str(tmp_path / "usage.db"), 1, 1),
+        code_fingerprint="v1",
+    )
+    assert custom_cp.publish({("codex", "s1"): (mk, "UTC", "fp", s1, m1, sk1)}, live_keys={"codex": {"s1"}}) is True
+    assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o750
+
+    new_parent = tmp_path / "fresh" / "ai-usage"
+    new_cp = EntryCheckpoint(
+        new_parent / "cp.sqlite3",
+        db_identity=(str(tmp_path / "usage.db"), 1, 1),
+        code_fingerprint="v1",
+    )
+    assert new_cp.publish({("codex", "s1"): (mk, "UTC", "fp", s1, m1, sk1)}, live_keys={"codex": {"s1"}}) is True
+    assert stat.S_IMODE(new_parent.stat().st_mode) == 0o700

@@ -12,10 +12,12 @@ import stat
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from .parsers.compact_events import CompactUsageEvents
 from .parsers.entry_codec import CodecError, UnsupportedValue, decode_entry, encode_entry
 
 CHECKPOINT_ENV_VAR = "AI_USAGE_ENTRY_CHECKPOINT"
@@ -31,6 +33,17 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _SQLITE_HEADER_PREFIX = b"SQLite format 3\x00"
 _DEFAULT_CHECKPOINT_NAME = "entry-checkpoint.sqlite3"
 _STALE_TEMP_AGE_SECONDS = 600.0
+_TIMESTAMP_KEYS = ("created_at", "start_time", "end_time", "activity_at")
+_NONNEGATIVE_INT_KEYS = (
+    "call_count",
+    "uncached_input",
+    "cached_input",
+    "total_input",
+    "cache_write",
+    "output",
+    "reasoning_output",
+    "total_tokens",
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -287,6 +300,64 @@ def _encoded_row_bytes(
         + len(tz.encode("utf-8"))
         + len(pricing_fp.encode("utf-8"))
     )
+
+
+def _validate_decoded_entry(
+    original_id: str,
+    decoded: tuple[dict[str, Any], frozenset[tuple[str | None, str]], Any],
+) -> None:
+    """Validate identity and required aggregator fields on a decoded checkpoint row."""
+    serialized, _used_models, sort_key = decoded
+    if type(sort_key) is not str:
+        raise CodecError("Entry sort_key must be a str")
+    if type(serialized) is not dict:
+        raise CodecError("Entry doc must be a dict")
+    entry_id = serialized.get("id")
+    if type(entry_id) is not str or entry_id != original_id:
+        raise CodecError("Entry id mismatch")
+    entry_tool = serialized.get("tool")
+    if type(entry_tool) is not str or not entry_tool:
+        raise CodecError("Entry tool must be a non-empty str")
+
+    has_timestamp = False
+    for ts_key in _TIMESTAMP_KEYS:
+        if ts_key not in serialized:
+            raise CodecError(f"Entry missing {ts_key}")
+        ts_val = serialized[ts_key]
+        if ts_val is not None:
+            if type(ts_val) is not str:
+                raise CodecError(f"Entry {ts_key} must be a str or None")
+            if ts_val:
+                has_timestamp = True
+
+    if "usage_events" not in serialized:
+        raise CodecError("Entry missing usage_events")
+    raw_events = serialized["usage_events"]
+    if isinstance(raw_events, CompactUsageEvents):
+        event_count = len(raw_events)
+    elif type(raw_events) is list:
+        if not all(type(event) is dict for event in raw_events):
+            raise CodecError("Entry usage_events items must be dicts")
+        event_count = len(raw_events)
+    else:
+        raise CodecError("Entry usage_events must be a list or CompactUsageEvents")
+
+    if not has_timestamp and event_count == 0:
+        raise CodecError("Entry missing session timestamps and usage_events")
+
+    for count_key in _NONNEGATIVE_INT_KEYS:
+        val = serialized.get(count_key)
+        if type(val) is not int or val < 0:
+            raise CodecError(f"Entry {count_key} must be a non-negative int")
+
+    bounds = serialized.get("_usage_bounds")
+    if bounds is not None and (
+        type(bounds) is not tuple
+        or len(bounds) != 2
+        or not isinstance(bounds[0], datetime)
+        or not isinstance(bounds[1], datetime)
+    ):
+        raise CodecError("Entry _usage_bounds must be a 2-tuple of datetimes")
 
 
 class EntryCheckpoint:
@@ -571,8 +642,7 @@ class EntryCheckpoint:
                             continue
                         try:
                             decoded = decode_entry(doc, bytes(arrays))
-                            if type(decoded[2]) is not str:
-                                raise CodecError("Entry sort_key must be a str")
+                            _validate_decoded_entry(original_id, decoded)
                         except (CodecError, UnsupportedValue, ValueError, TypeError) as exc:
                             load_decode_errors += 1
                             load_error_classes.add(type(exc).__name__)
@@ -721,7 +791,7 @@ class EntryCheckpoint:
         parent = self.path.parent
         existed = parent.exists()
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if (not existed or parent.name == "ai-usage") and not parent.is_symlink():
+        if (not existed or self._in_default_cache_dir()) and not parent.is_symlink():
             os.chmod(parent, 0o700)
 
     def _bound_prepared_upserts(
