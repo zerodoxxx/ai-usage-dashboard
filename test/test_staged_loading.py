@@ -422,11 +422,24 @@ function createHarness() {
     while (idleQueue.length > 0) idleQueue.shift()();
   }
 
+  const isAutoRefreshTimer = (t) => Boolean(t.callback && t.callback.name === 'runAutoRefresh');
+  const isStage2Timer = (t) => Boolean(
+    t.callback && (t.callback.name === 'onStage2Timeout' || t.callback.name === 'onStage2Retry'),
+  );
+
   async function firePoll() {
-    const autoTimers = Array.from(timers.entries())
-      .filter(([, t]) => t.delay >= 5000 || t.delay === 1000);
+    const autoTimers = Array.from(timers.entries()).filter(([, t]) => isAutoRefreshTimer(t));
     assert.ok(autoTimers.length > 0, 'Expected scheduled auto-refresh timer');
     const [id, timer] = autoTimers[autoTimers.length - 1];
+    timers.delete(id);
+    timer.callback();
+    await flushMicrotasks();
+  }
+
+  async function fireTimer(predicate) {
+    const matching = Array.from(timers.entries()).filter(([, t]) => predicate(t));
+    assert.ok(matching.length > 0, 'Expected matching scheduled timer');
+    const [id, timer] = matching[0];
     timers.delete(id);
     timer.callback();
     await flushMicrotasks();
@@ -442,6 +455,8 @@ function createHarness() {
     odometerCalls,
     spyCounts,
     toasts,
+    hasRefreshTimer: () => Array.from(timers.values()).some(isAutoRefreshTimer),
+    secondaryTimerCount: () => Array.from(timers.values()).filter(isStage2Timer).length,
     start: async () => {
       for (const fn of (docListeners.DOMContentLoaded || [])) fn();
       await flushMicrotasks();
@@ -449,6 +464,7 @@ function createHarness() {
     flushMicrotasks,
     flushIdle,
     firePoll,
+    fireTimer,
     selectTool(index) { radios[index].fire('click'); },
     selectRange(value) {
       elements['time-range-select'].value = value;
@@ -611,17 +627,17 @@ async function scenarioBillThenStage2() {
   assert.match(h.elements['daily-usage-heatmap'].innerHTML, /heatmap-calendar/);
   assert.doesNotMatch(h.elements['daily-usage-heatmap'].innerHTML, /Loading calendar/);
 
-  // Manual refresh starts a new staged load; while its stage 2 is in flight, a scheduled poll is skipped.
+  // Manual refresh starts a new staged load; while its bill fetch is in flight, a scheduled poll is skipped.
   h.manualRefresh();
   await h.flushMicrotasks();
   assert.equal(h.fetchCalls.length, 3);
   assert.match(h.fetchCalls[2].url, /defer=heatmap%2Ccomparison/);
+  await h.firePoll();
+  assert.equal(h.fetchCalls.length, 3);
   h.fetchCalls[2].resolveJson(makeBillPayload(), { etag: '"bill-2"' });
   await h.flushMicrotasks();
   assert.equal(h.fetchCalls.length, 4);
   assert.match(h.fetchCalls[3].url, /defer=comparison$/);
-  await h.firePoll();
-  assert.equal(h.fetchCalls.length, 4);
   h.fetchCalls[3].resolveJson(
     makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
     { etag: '"hm-2"' },
@@ -717,11 +733,17 @@ async function scenarioStage2FailureAndPollRetry() {
   h.flushIdle();
   assert.equal(h.fetchCalls.length, 2);
 
-  // Stage 2 fails: bill stays intact, no error toast, calendar shows error state.
+  // Stage 2 fails across bounded retries: bill stays intact, no error toast, calendar shows error state.
   h.fetchCalls[1].resolveHttpError(500, 'db busy');
   await h.flushMicrotasks();
+  for (let retry = 0; retry < 2; retry += 1) {
+    await h.fireTimer((t) => t.callback?.name === 'onStage2Retry');
+    h.fetchCalls[2 + retry].resolveHttpError(500, 'db busy');
+    await h.flushMicrotasks();
+  }
   h.flushIdle();
 
+  assert.equal(h.fetchCalls.length, 4);
   assert.deepEqual(h.toasts, []);
   assert.equal(h.elements['last-synced-badge'].dataset.state, 'ok');
   assert.match(h.elements['daily-usage-heatmap'].innerHTML, /Couldn't load calendar/);
@@ -729,17 +751,17 @@ async function scenarioStage2FailureAndPollRetry() {
 
   // Next poll sends committed bill representation (defer=heatmap,comparison) + ETag; 304 retries stage 2.
   await h.firePoll();
-  assert.equal(h.fetchCalls.length, 3);
-  assert.match(h.fetchCalls[2].url, /allow_stale=true/);
-  assert.match(h.fetchCalls[2].url, /defer=heatmap%2Ccomparison/);
-  assert.equal(h.fetchCalls[2].headers['If-None-Match'], '"bill-1"');
+  assert.equal(h.fetchCalls.length, 5);
+  assert.match(h.fetchCalls[4].url, /allow_stale=true/);
+  assert.match(h.fetchCalls[4].url, /defer=heatmap%2Ccomparison/);
+  assert.equal(h.fetchCalls[4].headers['If-None-Match'], '"bill-1"');
 
-  h.fetchCalls[2].resolve304('"bill-1"');
+  h.fetchCalls[4].resolve304('"bill-1"');
   await h.flushMicrotasks();
 
-  assert.equal(h.fetchCalls.length, 4);
-  assert.match(h.fetchCalls[3].url, /defer=comparison$/);
-  h.fetchCalls[3].resolveJson(
+  assert.equal(h.fetchCalls.length, 6);
+  assert.match(h.fetchCalls[5].url, /defer=comparison$/);
+  h.fetchCalls[5].resolveJson(
     makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
     { etag: '"hm-1"' },
   );
@@ -1336,6 +1358,181 @@ async function scenarioProjectionDriftWithUsageChangeRerender() {
   assert.equal(h.spyCounts.updateAnalytics, 2);
 }
 
+async function scenarioPendingCalendarDoesNotBlockRefresh() {
+  const h = createHarness();
+  await h.start();
+
+  // Stage 1 bill lands while stage 2 calendar stays pending.
+  h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-1"' });
+  await h.flushMicrotasks();
+  h.flushIdle();
+
+  assert.deepEqual(h.odometerCalls.boot, [12.5]);
+  assert.equal(h.fetchCalls.length, 2);
+  assert.match(h.fetchCalls[1].url, /defer=comparison$/);
+  assert.equal(h.fetchCalls[1].settled, false);
+  assert.equal(h.hasRefreshTimer(), true);
+
+  // Scheduled poll runs even though stage 2 calendar is still pending.
+  await h.firePoll();
+  assert.equal(h.fetchCalls.length, 3);
+  assert.match(h.fetchCalls[2].url, /allow_stale=true/);
+  assert.match(h.fetchCalls[2].url, /defer=heatmap%2Ccomparison/);
+  assert.equal(h.fetchCalls[2].headers['If-None-Match'], '"bill-1"');
+
+  // 304 not-modified also keeps refresh timer scheduled independent of the resumed calendar fetch.
+  h.fetchCalls[2].resolve304('"bill-1"');
+  await h.flushMicrotasks();
+  assert.equal(h.hasRefreshTimer(), true);
+  assert.equal(h.fetchCalls.length, 4);
+  assert.match(h.fetchCalls[3].url, /defer=comparison$/);
+
+  // Stale gen-1 calendar arriving later is ignored.
+  const staleHeatmap = makeHeatmapFields();
+  staleHeatmap.heatmap_daily[0].total_tokens = 8888;
+  h.fetchCalls[1].resolveJson(
+    makeBillPayload({ ...staleHeatmap, deferred: ['comparison'] }),
+    { etag: '"hm-stale"' },
+  );
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.equal(h.spyCounts.updateHeatmap, 0);
+
+  // Gen-2 calendar resolves cleanly.
+  h.fetchCalls[3].resolveJson(
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    { etag: '"hm-2"' },
+  );
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.equal(h.spyCounts.updateHeatmap, 1);
+  assert.match(h.elements['daily-usage-heatmap'].innerHTML, /heatmap-calendar/);
+}
+
+async function scenarioCalendarTimeoutRetryAndError() {
+  const h = createHarness();
+  await h.start();
+
+  h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-1"' });
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.equal(h.fetchCalls.length, 2);
+  assert.equal(h.hasRefreshTimer(), true);
+
+  const isTimeoutTimer = (t) => t.callback?.name === 'onStage2Timeout';
+  const isBackoffTimer = (t) => t.callback?.name === 'onStage2Retry';
+
+  // Attempt 0 times out -> aborts attempt 0 and waits for backoff before retry 1.
+  await h.fireTimer(isTimeoutTimer);
+  assert.equal(h.fetchCalls[1].aborted, true);
+  assert.match(h.elements['daily-usage-heatmap'].innerHTML, /Loading calendar…/);
+
+  await h.fireTimer(isBackoffTimer);
+  assert.equal(h.fetchCalls.length, 3);
+  assert.match(h.fetchCalls[2].url, /defer=comparison$/);
+
+  // Attempt 1 times out -> waits for backoff before final retry 2.
+  await h.fireTimer(isTimeoutTimer);
+  assert.equal(h.fetchCalls[2].aborted, true);
+  assert.match(h.elements['daily-usage-heatmap'].innerHTML, /Loading calendar…/);
+
+  await h.fireTimer(isBackoffTimer);
+  assert.equal(h.fetchCalls.length, 4);
+  assert.match(h.fetchCalls[3].url, /defer=comparison$/);
+
+  // Attempt 2 times out -> bounded retries exhausted, enters deferred error state without toast.
+  await h.fireTimer(isTimeoutTimer);
+  h.flushIdle();
+  assert.equal(h.fetchCalls[3].aborted, true);
+  assert.equal(h.fetchCalls.length, 4);
+  assert.equal(h.secondaryTimerCount(), 0);
+  assert.deepEqual(h.toasts, []);
+  assert.equal(h.elements['last-synced-badge'].dataset.state, 'ok');
+  assert.match(h.elements['daily-usage-heatmap'].innerHTML, /Couldn't load calendar/);
+  assert.equal(h.skylineEmptyText(), "Couldn't load calendar");
+  assert.equal(h.hasRefreshTimer(), true);
+
+  // Next poll still runs and recovers via 304 -> stage 2 retry.
+  await h.firePoll();
+  assert.equal(h.fetchCalls.length, 5);
+  h.fetchCalls[4].resolve304('"bill-1"');
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 6);
+  h.fetchCalls[5].resolveJson(
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    { etag: '"hm-recovered"' },
+  );
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.match(h.elements['daily-usage-heatmap'].innerHTML, /heatmap-calendar/);
+}
+
+async function scenarioPollAfterClosingInsightsDefersComparison() {
+  const h = createHarness();
+  await h.start();
+
+  h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-1"' });
+  await h.flushMicrotasks();
+  h.fetchCalls[1].resolveJson(
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    { etag: '"hm-1"' },
+  );
+  await h.flushMicrotasks();
+  h.flushIdle();
+
+  // Open Insights: comparison loads, committing full format + ETag.
+  h.openTab(2);
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 3);
+  assert.doesNotMatch(h.fetchCalls[2].url, /defer=/);
+  h.fetchCalls[2].resolveJson(makeFullPayload(), { etag: '"full-1"' });
+  await h.flushMicrotasks();
+  assert.match(h.elements['comparison-content'].innerHTML, /Est\. cost/);
+
+  // Poll while Insights is open still uses full format + full ETag.
+  await h.firePoll();
+  assert.equal(h.fetchCalls.length, 4);
+  assert.doesNotMatch(h.fetchCalls[3].url, /defer=/);
+  assert.equal(h.fetchCalls[3].headers['If-None-Match'], '"full-1"');
+  h.fetchCalls[3].resolve304('"full-1"');
+  await h.flushMicrotasks();
+
+  // Switch back to Models (close Insights): next poll must defer comparison and drop old full ETag.
+  h.openTab(0);
+  await h.firePoll();
+  assert.equal(h.fetchCalls.length, 5);
+  assert.match(h.fetchCalls[4].url, /defer=comparison$/);
+  assert.equal(h.fetchCalls[4].headers['If-None-Match'], undefined);
+
+  h.fetchCalls[4].resolveJson(
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    { etag: '"hm-2"' },
+  );
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.equal(h.fetchCalls.length, 5);
+  assert.match(h.elements['daily-usage-heatmap'].innerHTML, /heatmap-calendar/);
+  assert.match(h.elements['comparison-content'].innerHTML, /Loading comparison…/);
+
+  // Subsequent poll while Insights stays closed uses defer=comparison and its matching ETag.
+  await h.firePoll();
+  assert.equal(h.fetchCalls.length, 6);
+  assert.match(h.fetchCalls[5].url, /defer=comparison$/);
+  assert.equal(h.fetchCalls[5].headers['If-None-Match'], '"hm-2"');
+  h.fetchCalls[5].resolve304('"hm-2"');
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 6);
+
+  // Reopening Insights triggers deferred comparison load again.
+  h.openTab(2);
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 7);
+  assert.doesNotMatch(h.fetchCalls[6].url, /defer=/);
+  h.fetchCalls[6].resolveJson(makeFullPayload(), { etag: '"full-2"' });
+  await h.flushMicrotasks();
+  assert.match(h.elements['comparison-content'].innerHTML, /Est\. cost/);
+}
+
 const scenarios = {
   billThenStage2: scenarioBillThenStage2,
   filterChangeDiscardsStage2: scenarioFilterChangeDiscardsStage2,
@@ -1359,6 +1556,9 @@ const scenarios = {
   failedManualRefreshRelaunchesStage2: scenarioFailedManualRefreshRelaunchesStage2,
   projectionDriftNoRerender: scenarioProjectionDriftNoRerender,
   projectionDriftWithUsageChangeRerender: scenarioProjectionDriftWithUsageChangeRerender,
+  pendingCalendarDoesNotBlockRefresh: scenarioPendingCalendarDoesNotBlockRefresh,
+  calendarTimeoutRetryAndError: scenarioCalendarTimeoutRetryAndError,
+  pollAfterClosingInsightsDefersComparison: scenarioPollAfterClosingInsightsDefersComparison,
 };
 
 scenarios[scenario]().then(
@@ -1396,6 +1596,9 @@ scenarios[scenario]().then(
         "failedManualRefreshRelaunchesStage2",
         "projectionDriftNoRerender",
         "projectionDriftWithUsageChangeRerender",
+        "pendingCalendarDoesNotBlockRefresh",
+        "calendarTimeoutRetryAndError",
+        "pollAfterClosingInsightsDefersComparison",
     ],
 )
 def test_staged_loading_scenario(scenario: str) -> None:
