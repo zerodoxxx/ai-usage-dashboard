@@ -304,10 +304,11 @@ def test_size_cap_triggers_rebuild(tmp_path: Path, monkeypatch) -> None:
 def test_corrupt_file_load_returns_empty_and_publish_moves_aside_and_rebuilds(
     tmp_path: Path, monkeypatch
 ) -> None:
-    cp_path = tmp_path / "ai-usage" / "cp.sqlite3"
+    cp_path = tmp_path / "ai-usage" / "entry-checkpoint.sqlite3"
     cp_path.parent.mkdir(parents=True, mode=0o700)
     monkeypatch.setattr(entry_checkpoint, "default_cache_dir", lambda: cp_path.parent)
-    cp_path.write_bytes(b"this is definitely not a sqlite database" * 20)
+    first_payload = b"this is definitely not a sqlite database" * 20
+    cp_path.write_bytes(first_payload)
 
     cp = EntryCheckpoint(cp_path, db_identity=(str(tmp_path / "usage.db"), 1, 1), code_fingerprint="v1")
     s1, m1, sk1 = _make_serialized("s1")
@@ -316,17 +317,30 @@ def test_corrupt_file_load_returns_empty_and_publish_moves_aside_and_rebuilds(
     assert cp.load([("codex", "s1")], markers={("codex", "s1"): mk}, tz="UTC", pricing_fp="fp") == {}
     assert cp.publish({("codex", "s1"): (mk, "UTC", "fp", s1, m1, sk1)}, live_keys={"codex": {"s1"}}) is True
 
-    corrupt_path = Path(f"{cp_path}.corrupt")
-    assert corrupt_path.exists()
-    assert b"not a sqlite database" in corrupt_path.read_bytes()
+    assert not Path(f"{cp_path}.corrupt").exists()
+    quarantined_first = [
+        p for p in cp_path.parent.glob(f"{cp_path.name}.corrupt-*")
+        if not p.name.endswith(("-wal", "-shm"))
+    ]
+    assert len(quarantined_first) == 1
+    assert quarantined_first[0].read_bytes() == first_payload
 
     loaded = cp.load([("codex", "s1")], markers={("codex", "s1"): mk}, tz="UTC", pricing_fp="fp")
     assert set(loaded.keys()) == {("codex", "s1")}
 
-    # A second corruption replaces the previous *.corrupt file.
-    cp_path.write_bytes(b"second-corrupt-payload")
+    # A second corruption gets a distinct unique quarantine path and preserves the first.
+    second_payload = b"second-corrupt-payload"
+    cp_path.write_bytes(second_payload)
     assert cp.publish({("codex", "s1"): (mk, "UTC", "fp", s1, m1, sk1)}, live_keys={"codex": {"s1"}}) is True
-    assert corrupt_path.read_bytes() == b"second-corrupt-payload"
+    quarantined_all = [
+        p for p in cp_path.parent.glob(f"{cp_path.name}.corrupt-*")
+        if not p.name.endswith(("-wal", "-shm"))
+    ]
+    assert len(quarantined_all) == 2
+    assert quarantined_first[0].read_bytes() == first_payload
+    second_files = [p for p in quarantined_all if p != quarantined_first[0]]
+    assert len(second_files) == 1
+    assert second_files[0].read_bytes() == second_payload
 
 
 def test_busy_writer_returns_false_without_raising(tmp_path: Path) -> None:
@@ -437,7 +451,7 @@ def test_simulated_oserror_swallowed_and_logged_once(tmp_path: Path, monkeypatch
 
 
 def test_empty_zero_byte_file_and_chunked_queries(tmp_path: Path, monkeypatch) -> None:
-    cp_path = tmp_path / "ai-usage" / "cp.sqlite3"
+    cp_path = tmp_path / "ai-usage" / "entry-checkpoint.sqlite3"
     cp_path.parent.mkdir(parents=True, mode=0o700)
     monkeypatch.setattr(entry_checkpoint, "default_cache_dir", lambda: cp_path.parent)
     cp_path.write_bytes(b"")
@@ -942,7 +956,7 @@ def _load_and_publish(cp: EntryCheckpoint) -> bool:
 
 def _assert_untouched(path: Path, digest: str) -> None:
     assert _sha256(path) == digest
-    assert not Path(f"{path}.corrupt").exists()
+    assert not list(path.parent.glob(f"{path.name}.corrupt*"))
     assert not Path(f"{path}-wal").exists()
     assert not list(path.parent.glob(f".{path.name}.*.tmp"))
 
@@ -986,7 +1000,7 @@ def test_hardlink_to_usage_db_is_refused_and_untouched(tmp_path: Path) -> None:
     assert _load_and_publish(cp) is False
     assert _sha256(usage) == digest
     assert _sha256(link) == digest
-    assert not Path(f"{link}.corrupt").exists()
+    assert not list(link.parent.glob(f"{link.name}.corrupt*"))
 
 
 @pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
@@ -1001,7 +1015,7 @@ def test_usage_db_sidecar_names_are_refused(tmp_path: Path, suffix: str) -> None
     assert _load_and_publish(cp) is False
     assert sidecar.read_bytes() == b"live sidecar bytes"
     assert _sha256(usage) == digest
-    assert not Path(f"{sidecar}.corrupt").exists()
+    assert not list(sidecar.parent.glob(f"{sidecar.name}.corrupt*"))
 
 
 def test_path_inside_usage_db_backups_dir_is_refused(tmp_path: Path) -> None:
@@ -1057,7 +1071,7 @@ def test_garbage_file_outside_cache_dir_is_refused_and_untouched(tmp_path: Path,
         cp = EntryCheckpoint(victim, db_identity=(str(tmp_path / "usage.db"), 1, 1), code_fingerprint="v1")
         assert _load_and_publish(cp) is False
         assert victim.read_bytes() == payload
-        assert not Path(f"{victim}.corrupt").exists()
+        assert not list(victim.parent.glob(f"{victim.name}.corrupt*"))
 
 
 def test_garbage_file_inside_cache_dir_is_quarantined_not_deleted(tmp_path: Path, monkeypatch) -> None:
@@ -1069,7 +1083,12 @@ def test_garbage_file_inside_cache_dir_is_quarantined_not_deleted(tmp_path: Path
 
     cp = EntryCheckpoint(cp_path, db_identity=(str(tmp_path / "usage.db"), 1, 1), code_fingerprint="v1")
     assert _load_and_publish(cp) is True
-    assert Path(f"{cp_path}.corrupt").read_bytes() == b"junk that is not sqlite" * 5
+    quarantined = [
+        p for p in cache.glob(f"{cp_path.name}.corrupt-*")
+        if not p.name.endswith(("-wal", "-shm"))
+    ]
+    assert len(quarantined) == 1
+    assert quarantined[0].read_bytes() == b"junk that is not sqlite" * 5
     key = ("codex", "s1")
     assert set(cp.load([key], markers={key: ("t", 1, 1)}, tz="UTC", pricing_fp="fp")) == {key}
 
@@ -1092,7 +1111,7 @@ def test_our_own_file_with_old_format_version_is_rebuilt(tmp_path: Path) -> None
     key2 = ("codex", "s2")
     assert cp.publish({key2: (mk, "UTC", "fp", s2, m2, sk2)}, live_keys={"codex": {"s1", "s2"}})
     assert set(cp.load([key, key2], markers={key: mk, key2: mk}, tz="UTC", pricing_fp="fp")) == {key2}
-    assert not Path(f"{cp_path}.corrupt").exists()
+    assert not list(cp_path.parent.glob(f"{cp_path.name}.corrupt*"))
 
 
 def _damage_body(path: Path) -> None:
@@ -1122,7 +1141,12 @@ def test_valid_header_damaged_body_inside_cache_dir_self_heals(tmp_path: Path, m
     damaged = cp_path.read_bytes()
 
     assert _load_and_publish(cp) is True
-    assert Path(f"{cp_path}.corrupt").read_bytes() == damaged  # moved aside, never deleted
+    quarantined = [
+        p for p in cache.glob(f"{cp_path.name}.corrupt-*")
+        if not p.name.endswith(("-wal", "-shm"))
+    ]
+    assert len(quarantined) == 1
+    assert quarantined[0].read_bytes() == damaged  # moved aside, never deleted
     key = ("codex", "s1")
     assert set(cp.load([key], markers={key: ("t", 1, 1)}, tz="UTC", pricing_fp="fp")) == {key}
 
@@ -1142,7 +1166,178 @@ def test_valid_header_damaged_body_is_refused_outside_cache_dir_or_foreign_name(
         cp = EntryCheckpoint(victim, db_identity=(str(tmp_path / "usage.db"), 1, 1), code_fingerprint="v1")
         assert _load_and_publish(cp) is False
         assert hashlib.sha256(victim.read_bytes()).hexdigest() == digest
-        assert not Path(f"{victim}.corrupt").exists()
+        assert not list(victim.parent.glob(f"{victim.name}.corrupt*"))
+
+
+def test_unrecognized_file_in_cache_dir_with_sidecars_is_refused_and_untouched(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    monkeypatch.setattr(entry_checkpoint, "default_cache_dir", lambda: cache)
+
+    # Case 1: garbage (non-SQLite) bytes under a non-checkpoint filename with -wal/-shm neighbours.
+    garbage_victim = cache / "custom-notes.sqlite3"
+    garbage_payload = b"important unrelated notes" * 10
+    garbage_wal_payload = b"unrelated wal bytes"
+    garbage_shm_payload = b"unrelated shm bytes"
+    garbage_victim.write_bytes(garbage_payload)
+    Path(f"{garbage_victim}-wal").write_bytes(garbage_wal_payload)
+    Path(f"{garbage_victim}-shm").write_bytes(garbage_shm_payload)
+
+    cp_garbage = EntryCheckpoint(
+        garbage_victim, db_identity=(str(tmp_path / "usage.db"), 1, 1), code_fingerprint="v1"
+    )
+    with caplog.at_level(logging.WARNING, logger="src.entry_checkpoint"):
+        assert _load_and_publish(cp_garbage) is False
+        assert cp_garbage.has_non_live({"codex": {"s1"}}) is False
+        assert cp_garbage.publish({}, live_keys={}) is False
+
+    assert garbage_victim.read_bytes() == garbage_payload
+    assert Path(f"{garbage_victim}-wal").read_bytes() == garbage_wal_payload
+    assert Path(f"{garbage_victim}-shm").read_bytes() == garbage_shm_payload
+    assert not list(cache.glob(f"{garbage_victim.name}.corrupt*"))
+    assert len([r for r in caplog.records if "Refusing" in r.getMessage()]) == 1
+
+    # Case 2: SQLite header + damaged body under a non-checkpoint filename with -wal/-shm neighbours.
+    damaged_victim = cache / "someone-elses.sqlite3"
+    _publish_valid_checkpoint(damaged_victim, tmp_path)
+    _damage_body(damaged_victim)
+    damaged_payload = damaged_victim.read_bytes()
+    damaged_wal_payload = b"foreign wal data"
+    damaged_shm_payload = b"foreign shm data"
+    Path(f"{damaged_victim}-wal").write_bytes(damaged_wal_payload)
+    Path(f"{damaged_victim}-shm").write_bytes(damaged_shm_payload)
+
+    cp_damaged = EntryCheckpoint(
+        damaged_victim, db_identity=(str(tmp_path / "usage.db"), 1, 1), code_fingerprint="v1"
+    )
+    assert _load_and_publish(cp_damaged) is False
+    assert damaged_victim.read_bytes() == damaged_payload
+    assert Path(f"{damaged_victim}-wal").read_bytes() == damaged_wal_payload
+    assert Path(f"{damaged_victim}-shm").read_bytes() == damaged_shm_payload
+    assert not list(cache.glob(f"{damaged_victim.name}.corrupt*"))
+
+
+def test_quarantine_never_overwrites_existing_corrupt_files(tmp_path: Path, monkeypatch) -> None:
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    monkeypatch.setattr(entry_checkpoint, "default_cache_dir", lambda: cache)
+    cp_path = cache / "entry-checkpoint.sqlite3"
+
+    # Freeze UTC timestamp so candidate-0 collides deterministically with a pre-existing file.
+    fixed_stamp = "20261207T040000Z"
+    real_strftime = time.strftime
+
+    def fake_strftime(fmt, t=None):
+        if fmt == "%Y%m%dT%H%M%SZ":
+            return fixed_stamp
+        return real_strftime(fmt, t) if t is not None else real_strftime(fmt)
+
+    monkeypatch.setattr(entry_checkpoint.time, "strftime", fake_strftime)
+
+    pid = os.getpid()
+    existing_fixed = Path(f"{cp_path}.corrupt")
+    existing_ts = Path(f"{cp_path}.corrupt-{fixed_stamp}-{pid}")
+    existing_ts_1_wal = Path(f"{cp_path}.corrupt-{fixed_stamp}-{pid}-1-wal")
+    existing_fixed.write_bytes(b"preexisting-fixed")
+    existing_ts.write_bytes(b"preexisting-ts-0")
+    existing_ts_1_wal.write_bytes(b"preexisting-sidecar-1")
+
+    corrupt_payload = b"newly-corrupted-checkpoint" * 10
+    cp_path.write_bytes(corrupt_payload)
+
+    cp = EntryCheckpoint(cp_path, db_identity=(str(tmp_path / "usage.db"), 1, 1), code_fingerprint="v1")
+    assert _load_and_publish(cp) is True
+
+    # None of the pre-existing files were overwritten or modified.
+    assert existing_fixed.read_bytes() == b"preexisting-fixed"
+    assert existing_ts.read_bytes() == b"preexisting-ts-0"
+    assert existing_ts_1_wal.read_bytes() == b"preexisting-sidecar-1"
+
+    # Quarantined payload landed at -2 (skipped -0 due to file, -1 due to -wal sidecar).
+    expected_new = Path(f"{cp_path}.corrupt-{fixed_stamp}-{pid}-2")
+    assert expected_new.read_bytes() == corrupt_payload
+    assert stat.S_IMODE(expected_new.stat().st_mode) == 0o600
+
+
+def test_quarantine_moves_sidecars_with_same_unique_stem_and_0600(tmp_path: Path, monkeypatch) -> None:
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    monkeypatch.setattr(entry_checkpoint, "default_cache_dir", lambda: cache)
+    cp_path = cache / "entry-checkpoint.sqlite3"
+
+    cp = _publish_valid_checkpoint(cp_path, tmp_path)
+    _damage_body(cp_path)
+    damaged_payload = cp_path.read_bytes()
+    wal_payload = b"stale-wal-bytes-that-must-not-be-lost-or-replayed"
+    shm_payload = b"stale-shm-bytes"
+    wal_path = Path(f"{cp_path}-wal")
+    shm_path = Path(f"{cp_path}-shm")
+    wal_path.write_bytes(wal_payload)
+    shm_path.write_bytes(shm_payload)
+    os.chmod(cp_path, 0o644)
+    os.chmod(wal_path, 0o644)
+    os.chmod(shm_path, 0o644)
+
+    s2, m2, sk2 = _make_serialized("s2")
+    k2 = ("codex", "s2")
+    mk = ("t", 1, 1)
+    assert cp.publish({k2: (mk, "UTC", "fp", s2, m2, sk2)}, live_keys={"codex": {"s2"}}) is True
+
+    # Rebuilt checkpoint only has s2 (not s1 / stale WAL).
+    loaded = cp.load(
+        [("codex", "s1"), k2],
+        markers={("codex", "s1"): mk, k2: mk},
+        tz="UTC",
+        pricing_fp="fp",
+    )
+    assert set(loaded.keys()) == {k2}
+
+    quarantined_mains = [
+        p for p in cache.glob(f"{cp_path.name}.corrupt-*")
+        if not p.name.endswith(("-wal", "-shm"))
+    ]
+    assert len(quarantined_mains) == 1
+    stem = quarantined_mains[0]
+    q_wal = Path(f"{stem}-wal")
+    q_shm = Path(f"{stem}-shm")
+    assert stem.read_bytes() == damaged_payload
+    assert q_wal.read_bytes() == wal_payload
+    assert q_shm.read_bytes() == shm_payload
+    for moved in (stem, q_wal, q_shm):
+        assert stat.S_IMODE(moved.stat().st_mode) == 0o600
+
+    # Quarantining a confirmed "ours" checkpoint on DatabaseError also moves sidecars and refuses symlinks.
+    custom_cp_path = tmp_path / "elsewhere" / "custom.sqlite3"
+    custom_cp = _publish_valid_checkpoint(custom_cp_path, tmp_path)
+    Path(f"{custom_cp_path}-wal").write_bytes(b"ours-wal")
+    Path(f"{custom_cp_path}-shm").write_bytes(b"ours-shm")
+    custom_bytes = custom_cp_path.read_bytes()
+    custom_cp._quarantine_corrupt()
+    assert not custom_cp_path.exists()
+    assert not Path(f"{custom_cp_path}-wal").exists()
+    assert not Path(f"{custom_cp_path}-shm").exists()
+    custom_q = [
+        p for p in custom_cp_path.parent.glob(f"{custom_cp_path.name}.corrupt-*")
+        if not p.name.endswith(("-wal", "-shm"))
+    ]
+    assert len(custom_q) == 1
+    assert custom_q[0].read_bytes() == custom_bytes
+    assert Path(f"{custom_q[0]}-wal").read_bytes() == b"ours-wal"
+    assert Path(f"{custom_q[0]}-shm").read_bytes() == b"ours-shm"
+
+    # Symlink sidecar next to a corrupt checkpoint must refuse quarantine and leave files untouched.
+    cp_path.write_bytes(b"corrupt-with-symlink-wal")
+    target_secret = tmp_path / "secret.txt"
+    target_secret.write_bytes(b"do-not-move")
+    wal_path.unlink(missing_ok=True)
+    shm_path.unlink(missing_ok=True)
+    os.symlink(target_secret, wal_path)
+    assert cp.publish({k2: (mk, "UTC", "fp", s2, m2, sk2)}, live_keys={"codex": {"s2"}}) is False
+    assert cp_path.read_bytes() == b"corrupt-with-symlink-wal"
+    assert wal_path.is_symlink()
+    assert target_secret.read_bytes() == b"do-not-move"
 
 
 def test_rebuild_removes_only_our_stale_orphaned_temp_files(tmp_path: Path) -> None:

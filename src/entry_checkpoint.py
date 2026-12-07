@@ -209,6 +209,23 @@ def _unlink_wal_sidecars(db_path: Path) -> None:
             pass
 
 
+def _link_no_follow(src: Path, dst: Path) -> None:
+    st = os.lstat(src)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"Refusing to move non-regular file at {src}")
+    if os.link in os.supports_follow_symlinks:
+        os.link(src, dst, follow_symlinks=False)
+        return
+    os.link(src, dst)
+    post_st = os.lstat(dst)
+    if not stat.S_ISREG(post_st.st_mode) or (post_st.st_dev, post_st.st_ino) != (st.st_dev, st.st_ino):
+        try:
+            os.unlink(dst)
+        except OSError:
+            pass
+        raise OSError(f"Refusing to move non-regular file at {src}")
+
+
 def _is_our_temp_name(name: str) -> bool:
     """True for ``.<checkpoint>.<token>.tmp`` rebuild temp names and their WAL/SHM sidecars."""
     return re.fullmatch(
@@ -326,10 +343,9 @@ class EntryCheckpoint:
             Path(f"{self.path}-wal"),
             Path(f"{self.path}-shm"),
             Path(f"{self.path}.lock"),
-            Path(f"{self.path}.corrupt"),
         )
 
-    def _usage_db_collision(self) -> str | None:
+    def _usage_db_collision(self, extra_candidates: Iterable[Path] = ()) -> str | None:
         """Return a reason if any file we own would alias the usage DB (or its sidecars/backups)."""
         usage_path = self.db_identity[0]
         if not usage_path:
@@ -346,7 +362,7 @@ class EntryCheckpoint:
             except OSError:
                 continue
             usage_inodes.add((int(st.st_dev), int(st.st_ino)))
-        for candidate in self._owned_paths():
+        for candidate in (*self._owned_paths(), *extra_candidates):
             try:
                 resolved = str(candidate.resolve())
             except (OSError, RuntimeError):
@@ -444,14 +460,12 @@ class EntryCheckpoint:
         return name == _DEFAULT_CHECKPOINT_NAME or _is_our_temp_name(name)
 
     def _may_quarantine(self, state: str) -> bool:
-        """True for junk we may move aside: ``ours``, or disposable junk in our own cache dir."""
+        """True for files we may move aside: ``ours``, or our checkpoint name in our own cache dir."""
         if state == "ours":
             return True
-        if state == "garbage":
-            return self._in_default_cache_dir()
-        if state == "damaged":
-            # A damaged body with a valid header only self-heals for our own file name
-            # in our own cache dir; anywhere else it could be somebody else's database.
+        if state in ("garbage", "damaged"):
+            # Only self-heal garbage/damaged files for our own checkpoint name
+            # in our own cache dir; anything else could be somebody else's file.
             return self._in_default_cache_dir() and self._is_our_checkpoint_name()
         return False
 
@@ -945,17 +959,91 @@ class EntryCheckpoint:
                 )
 
     def _quarantine_corrupt(self) -> None:
-        corrupt_path = Path(f"{self.path}.corrupt")
+        if not self._check_no_symlinks():
+            raise OSError(f"Refusing to quarantine {self.path}: symlink detected")
         if self._usage_db_collision() is not None:
             raise OSError(f"Refusing to quarantine {self.path}: aliases the usage database")
         state, _ = self._classify_existing()
         if state == "absent":
             return
         if not self._may_quarantine(state):
-            raise OSError(f"Refusing to quarantine {self.path}: not positively identified as our checkpoint ({state})")
-        _unlink_wal_sidecars(self.path)
-        os.replace(self.path, corrupt_path)
-        _chmod_if_exists(corrupt_path, 0o600)
+            raise OSError(
+                f"Refusing to quarantine {self.path}: not positively identified as our checkpoint ({state})"
+            )
+
+        sidecar_suffixes = ("-wal", "-shm")
+        for suffix in sidecar_suffixes:
+            sidecar = Path(f"{self.path}{suffix}")
+            try:
+                st = os.lstat(sidecar)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"Refusing to quarantine {sidecar}: not a regular file")
+
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        pid = os.getpid()
+        for attempt in range(1000):
+            suffix_n = "" if attempt == 0 else f"-{attempt}"
+            corrupt_path = Path(f"{self.path}.corrupt-{stamp}-{pid}{suffix_n}")
+            dst_group = (
+                corrupt_path,
+                *(Path(f"{corrupt_path}{suffix}") for suffix in sidecar_suffixes),
+            )
+            if any(os.path.lexists(candidate) for candidate in dst_group):
+                continue
+            if self._usage_db_collision(dst_group) is not None:
+                raise OSError(f"Refusing to quarantine {self.path}: destination aliases the usage database")
+
+            created_links: list[Path] = []
+            sources_to_unlink: list[Path] = []
+            collided = False
+            try:
+                try:
+                    _link_no_follow(self.path, corrupt_path)
+                except FileNotFoundError:
+                    return
+                except FileExistsError:
+                    continue
+                created_links.append(corrupt_path)
+                sources_to_unlink.append(self.path)
+
+                for suffix in sidecar_suffixes:
+                    sidecar_src = Path(f"{self.path}{suffix}")
+                    sidecar_dst = Path(f"{corrupt_path}{suffix}")
+                    try:
+                        _link_no_follow(sidecar_src, sidecar_dst)
+                    except FileNotFoundError:
+                        continue
+                    except FileExistsError:
+                        collided = True
+                        break
+                    created_links.append(sidecar_dst)
+                    sources_to_unlink.append(sidecar_src)
+
+                if collided:
+                    for link_path in created_links:
+                        try:
+                            os.unlink(link_path)
+                        except OSError:
+                            pass
+                    continue
+
+                for dst in created_links:
+                    _chmod_if_exists(dst, 0o600)
+                for src in sources_to_unlink:
+                    src.unlink(missing_ok=True)
+                return
+            except Exception:
+                if os.path.lexists(self.path):
+                    for link_path in created_links:
+                        try:
+                            os.unlink(link_path)
+                        except OSError:
+                            pass
+                raise
+
+        raise OSError(f"Refusing to quarantine {self.path}: unable to allocate unique quarantine path")
 
     def _open_and_verify_inode(
         self, expected: tuple[int, int] | None = None
