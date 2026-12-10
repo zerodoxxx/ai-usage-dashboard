@@ -92,9 +92,9 @@ def test_inactive_driver_is_looked_up_in_bulk_and_query_matches_any_member():
         assert group["cost_available"] is False
         assert group["cost_partial"] is False
         assert group["cost_cached_usd"] == 0
-        assert [row["total_tokens"] for row in group["breakdown"]] == [0, 20]
-        driver_row = group["breakdown"][0]
-        assert (driver_row["cost_available"], driver_row["cost_cached_usd"]) == (True, 0)
+        assert [(row["title"], row["tool"], row["total_tokens"]) for row in group["breakdown"]] == [
+            ("Claude subagents", "claude-code", 20),
+        ]
     assert calls == [{driver, intermediate}] * 4
     assert group_sessions(sessions, parents, lookup, query="No match") == []
 
@@ -125,3 +125,42 @@ def test_keeps_orphans_and_cycles_visible_and_uses_furthest_known_ancestor():
         "fallback": 40,
     }
     assert sum(row["total_tokens"] for row in grouped) == 140
+
+
+def test_session_without_subagents_has_empty_breakdown():
+    standalone = ("codex", "standalone")
+    sessions = [_session(*standalone, model="gpt-5.4")]
+
+    [group] = group_sessions(sessions, {}, lambda _: {})
+
+    assert (group["tool"], group["id"], group["model"], group["total_tokens"]) == (
+        "codex", "standalone", "gpt-5.4", 20,
+    )
+    assert group["breakdown"] == []
+
+
+def test_filtered_out_driver_with_subagents_omits_driver_row_from_breakdown():
+    driver = ("claude-code", "driver-session")
+    codex_child = ("codex", "codex-child")
+    agy_child = ("antigravity", "agy-child")
+    sessions = [
+        _session(*codex_child, total_tokens=30),
+        _session(*agy_child, total_tokens=50),
+    ]
+    parents = {codex_child: driver, agy_child: driver}
+
+    def lookup(keys):
+        assert keys == {driver}
+        return {driver: _session(*driver, title="Driver Title", model="claude-opus-4-6", total_tokens=500)}
+
+    [group] = group_sessions(sessions, parents, lookup)
+
+    assert (group["tool"], group["id"], group["title"], group["model"]) == (
+        "claude-code", "driver-session", "Driver Title", "claude-opus-4-6",
+    )
+    assert group["total_tokens"] == 80
+    assert [(row["title"], row["tool"], row["total_tokens"]) for row in group["breakdown"]] == [
+        ("Codex subagents", "codex", 30),
+        ("agy subagents", "antigravity", 50),
+    ]
+    assert not any(row["title"].startswith("Driver agent") for row in group["breakdown"])

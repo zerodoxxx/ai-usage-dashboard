@@ -159,16 +159,22 @@ def group_sessions(
                 driver_members.append(row)
             else:
                 subagents[key[0]].append(row)
-        model = driver.get("model")
-        breakdown = [{
-            "title": f"Driver agent ({model or 'unknown'})",
-            "tool": driver.get("tool"),
-            "model": model,
-            **_sum_metrics(driver_members),
-        }]
-        for tool, label in _SUBAGENT_LABELS.items():
-            if tool in subagents:
-                breakdown.append({"title": label, "tool": tool, **_sum_metrics(subagents[tool])})
+        subagent_rows = [
+            {"title": label, "tool": tool, **_sum_metrics(subagents[tool])}
+            for tool, label in _SUBAGENT_LABELS.items()
+            if tool in subagents
+        ]
+        breakdown = []
+        if subagent_rows:
+            if driver_members:
+                model = driver.get("model")
+                breakdown.append({
+                    "title": f"Driver agent ({model or 'unknown'})",
+                    "tool": driver.get("tool"),
+                    "model": model,
+                    **_sum_metrics(driver_members),
+                })
+            breakdown.extend(subagent_rows)
 
         result.append({
             **{field: driver.get(field) for field in _SEARCH_FIELDS},
