@@ -7,6 +7,8 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any
 
+from src.usage_store import _canonical_provider
+
 from .contracts import _timestamp, cache_hit_rate
 
 SessionKey = tuple[str, str]
@@ -17,7 +19,6 @@ _SUBAGENT_LABELS = {
     "codex": "Codex subagents",
     "antigravity": "agy subagents",
 }
-_TOOL_ALIASES = {"agy": "antigravity", "gemini": "antigravity", "claude": "claude-code"}
 _COUNTER_FIELDS = (
     "call_count", "uncached_input", "cached_input", "total_input", "cache_write",
     "cache_write_5m", "cache_write_1h", "output", "reasoning_output", "total_tokens",
@@ -28,8 +29,7 @@ _NO_ACTIVITY = datetime.min.replace(tzinfo=timezone.utc)
 
 
 def _key(session: SessionRow) -> SessionKey:
-    tool = str(session["tool"]).casefold()
-    return _TOOL_ALIASES.get(tool, tool), str(session["id"])
+    return _canonical_provider(str(session["tool"])), str(session["id"])
 
 
 def _resolve_roots(
