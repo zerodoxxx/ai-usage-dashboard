@@ -115,7 +115,7 @@ def test_grouped_usage_sessions_search_and_paginate_drivers(monkeypatch, pinned_
         assert rows["driver"]["title"] == "Main session"
         assert rows["driver"]["total_tokens"] == 33
         assert [(row["title"], row["total_tokens"]) for row in rows["driver"]["breakdown"]] == [
-            ("Driver agent (gpt-6-luna)", 22), ("Codex subagents", 11),
+            ("Driver", 22), ("Codex subagents", 11),
         ]
         assert rows["unrelated"]["title"] == unrelated.title
         assert rows["unrelated"]["total_tokens"] == 6

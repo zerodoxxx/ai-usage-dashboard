@@ -497,12 +497,8 @@
 
     function renderSessionRow(s, rowClass = '', isDetail = false) {
       const toolStr = String(s.tool || '');
-      const badge = providerBadge(toolStr);
       const provenance = tokenProvenance(s);
       const est = provenance !== 'reported';
-      const estBadge = est
-        ? `<span class="chip" title="${escapeHtml(EST_TOOLTIP)}" aria-label="${escapeHtml(provenanceLabel(s))} token provenance">${escapeHtml(provenanceLabel(s))}</span>`
-        : '';
       const tokTitle = est ? ` title="${escapeHtml(EST_TOOLTIP)}"` : '';
       const tokPrefix = est ? '~' : '';
 
@@ -532,9 +528,17 @@
       const partialCost = costAvailable && s.cost_partial === true
         ? ' <span class="chip" title="Cost shown for the priced portion of this usage">partial</span>'
         : '';
-      const unpricedBadge = costAvailable
-        ? ''
-        : '<span class="chip" title="Cost unavailable: no catalog rate">unpriced</span>';
+      let toolCell = '';
+      if (!isDetail) {
+        const badge = providerBadge(toolStr);
+        const estBadge = est
+          ? `<span class="chip" title="${escapeHtml(EST_TOOLTIP)}" aria-label="${escapeHtml(provenanceLabel(s))} token provenance">${escapeHtml(provenanceLabel(s))}</span>`
+          : '';
+        const unpricedBadge = costAvailable
+          ? ''
+          : '<span class="chip" title="Cost unavailable: no catalog rate">unpriced</span>';
+        toolCell = `<div class="model-cell__meta"><span class="${badge.className}">${badge.text}</span>${estBadge}${unpricedBadge}</div>`;
+      }
       const idLine = isDetail ? '' : `<span class="cell-sub">${escapeHtml(idStr)}</span>`;
 
       return `
@@ -543,9 +547,7 @@
             <strong class="session-title" title="${escapeHtml(fullTitle)}" aria-label="${escapeHtml(fullTitle)}">${escapeHtml(titleStr)}</strong>
             ${idLine}
           </td>
-          <td>
-            <div class="model-cell__meta"><span class="${badge.className}">${badge.text}</span>${estBadge}${unpricedBadge}</div>
-          </td>
+          <td>${toolCell}</td>
           <td>${escapeHtml(modelStr)}</td>
           <td class="cell-num"${tokTitle}><strong>${tokPrefix}${(s.total_tokens || 0).toLocaleString()}</strong></td>
           <td class="cell-num cell-muted">${hitRate.toFixed(1)}%</td>

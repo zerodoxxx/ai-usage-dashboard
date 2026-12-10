@@ -687,7 +687,7 @@ def test_sessions_table_renders_a_driver_and_subagent_rollup_below_the_main_sess
                 "cost_cached_usd": 0.3, "cost_partial": True,
                 "breakdown": [
                     {
-                        "title": "Driver agent (sol)", "tool": "codex",
+                        "title": "Driver", "tool": "codex",
                         "model": "sol", "total_tokens": 20, "cost_cached_usd": 0.3,
                     },
                     {
@@ -705,9 +705,11 @@ def test_sessions_table_renders_a_driver_and_subagent_rollup_below_the_main_sess
     assert "Main &lt;session&gt;" in main and "main-id" in main
     assert "<strong>35</strong>" in main and "$0.3000" in main
     assert ">partial</span>" in main
-    assert "Driver agent (sol)" in driver and "<strong>20</strong>" in driver
+    assert ">Driver</strong>" in driver and "<strong>20</strong>" in driver
     assert "Claude subagents" in claude and "<strong>15</strong>" in claude
     assert "session-row--detail" in driver and "session-row--last-detail" in claude
     assert "cell-sub" not in driver and "cell-sub" not in claude
-    assert "<td>—</td>" in claude and "unpriced" in claude
+    assert 'class="provider"' in main
+    assert 'class="provider"' not in driver and 'class="provider"' not in claude
+    assert "<td>—</td>" in claude and "unpriced" not in claude and 'class="chip"' not in claude
     assert "Other session" in other and "<strong>10</strong>" in other

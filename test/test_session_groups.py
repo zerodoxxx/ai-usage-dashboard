@@ -62,7 +62,7 @@ def test_nested_cross_provider_sessions_roll_up_to_driver_and_provider_totals():
 
     rows = group["breakdown"]
     assert [row["title"] for row in rows] == [
-        "Driver agent (codex-model)", "Claude subagents", "Codex subagents", "agy subagents",
+        "Driver", "Claude subagents", "Codex subagents", "agy subagents",
     ]
     assert [row["total_tokens"] for row in rows] == [20, 120, 20, 20]
     assert [row["tool"] for row in rows] == ["codex", "claude-code", "codex", "antigravity"]
@@ -163,4 +163,4 @@ def test_filtered_out_driver_with_subagents_omits_driver_row_from_breakdown():
         ("Codex subagents", "codex", 30),
         ("agy subagents", "antigravity", 50),
     ]
-    assert not any(row["title"].startswith("Driver agent") for row in group["breakdown"])
+    assert not any(row["title"] == "Driver" for row in group["breakdown"])

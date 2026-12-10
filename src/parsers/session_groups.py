@@ -163,7 +163,7 @@ def group_sessions(
             if driver_members:
                 model = driver.get("model")
                 breakdown.append({
-                    "title": f"Driver agent ({model or 'unknown'})",
+                    "title": "Driver",
                     "tool": driver.get("tool"),
                     "model": model,
                     **_sum_metrics(driver_members),
