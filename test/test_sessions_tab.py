@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -630,9 +631,9 @@ def test_request_sessions_builds_the_paged_query() -> None:
     observed = json.loads(result.stdout)
 
     assert [call["url"] for call in observed["calls"]] == [
-        "/api/usage/sessions?tool=codex&time_range=custom&offset=100&limit=100"
+        "/api/usage/sessions?tool=codex&time_range=custom&offset=100&limit=100&grouped=true"
         "&start=2026-01-01&end=2026-02-01&q=Foo",
-        "/api/usage/sessions?tool=all&time_range=30d&offset=0&limit=100",
+        "/api/usage/sessions?tool=all&time_range=30d&offset=0&limit=100&grouped=true",
     ]
     assert observed["page"]["sessions"] == [{"id": "a"}]
     assert observed["page"]["total"] == 7
@@ -641,32 +642,72 @@ def test_request_sessions_builds_the_paged_query() -> None:
 NODE_TABLES_HARNESS = r"""
 const fs = require('node:fs');
 const vm = require('node:vm');
-const window = {
-  DashboardUtils: { formatInt: (value) => Number(value).toLocaleString('en-US') },
-};
-vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), { window, console, Intl }, { filename: 'tables.js' });
+const window = {};
+const sandbox = { window, console, Intl };
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), sandbox, { filename: 'utils.js' });
+vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), sandbox, { filename: 'tables.js' });
+const { page, searchQuery } = JSON.parse(fs.readFileSync(0, 'utf8'));
 const badge = { textContent: '' };
 const tbody = { innerHTML: '' };
-window.DashboardTables.renderSessionsTable(
-  { sessions: [], total: 1234 },
-  { tbody, countBadge: badge, searchQuery: 'x' },
-);
-process.stdout.write(JSON.stringify({ badge: badge.textContent }));
+window.DashboardTables.renderSessionsTable(page, { tbody, countBadge: badge, searchQuery });
+process.stdout.write(JSON.stringify({ badge: badge.textContent, rows: tbody.innerHTML }));
 """
 
 
-def test_sessions_count_badge_formats_thousands() -> None:
+def _render_sessions(page: dict, search_query: str = "") -> dict:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required for the dashboard integration harness")
 
-    tables_js = Path(__file__).resolve().parents[1] / "src" / "static" / "js" / "tables.js"
+    js_dir = Path(__file__).resolve().parents[1] / "src" / "static" / "js"
     result = subprocess.run(
-        [node, "-e", NODE_TABLES_HARNESS, str(tables_js)],
+        [node, "-e", NODE_TABLES_HARNESS, str(js_dir / "utils.js"), str(js_dir / "tables.js")],
+        input=json.dumps({"page": page, "searchQuery": search_query}),
         check=True,
         capture_output=True,
         text=True,
         timeout=20,
     )
 
-    assert json.loads(result.stdout)["badge"] == "1,234 matching sessions"
+    return json.loads(result.stdout)
+
+
+def test_sessions_count_badge_formats_thousands() -> None:
+    rendered = _render_sessions({"sessions": [], "total": 1234}, search_query="x")
+    assert rendered["badge"] == "1,234 matching sessions"
+
+
+def test_sessions_table_renders_a_driver_and_subagent_rollup_below_the_main_session() -> None:
+    rendered = _render_sessions({
+        "total": 2,
+        "sessions": [
+            {
+                "id": "main-id", "title": "Main <session>", "tool": "codex",
+                "model": "sol", "total_tokens": 35, "cost_available": True,
+                "cost_cached_usd": 0.3, "cost_partial": True,
+                "breakdown": [
+                    {
+                        "title": "Driver agent (sol)", "tool": "codex",
+                        "model": "sol", "total_tokens": 20, "cost_cached_usd": 0.3,
+                    },
+                    {
+                        "title": "Claude subagents", "tool": "claude-code",
+                        "total_tokens": 15, "cost_available": False,
+                    },
+                ],
+            },
+            {"id": "other-id", "title": "Other session", "total_tokens": 10},
+        ],
+    })
+
+    main, driver, claude, other = re.findall(r"<tr\b[^>]*>.*?</tr>", rendered["rows"], re.DOTALL)
+    assert rendered["badge"] == "2 sessions"
+    assert "Main &lt;session&gt;" in main and "main-id" in main
+    assert "<strong>35</strong>" in main and "$0.3000" in main
+    assert ">partial</span>" in main
+    assert "Driver agent (sol)" in driver and "<strong>20</strong>" in driver
+    assert "Claude subagents" in claude and "<strong>15</strong>" in claude
+    assert "session-row--detail" in driver and "session-row--last-detail" in claude
+    assert "cell-sub" not in driver and "cell-sub" not in claude
+    assert "<td>—</td>" in claude and "unpriced" in claude
+    assert "Other session" in other and "<strong>10</strong>" in other

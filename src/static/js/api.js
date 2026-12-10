@@ -245,8 +245,8 @@
   }
 
   /**
-   * Fetch one page of sessions from /api/usage/sessions. The server filters by
-   * the dashboard query and searches (`q`) across every matching session.
+   * Fetch one page of grouped sessions from /api/usage/sessions. The server
+   * filters by the dashboard query and searches (`q`) across matching groups.
    *
    * @param {{tool?: string, timeRange?: string, start?: string, end?: string,
    *   q?: string, offset?: number, limit?: number}} params
@@ -263,6 +263,7 @@
       time_range: timeRange,
       offset: String(offset),
       limit: String(limit),
+      grouped: 'true',
     });
     if (timeRange === 'custom') {
       if (start) query.set('start', start);

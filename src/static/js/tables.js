@@ -495,9 +495,7 @@
       return;
     }
 
-    let rowsHtml = '';
-    sessions.forEach((s) => {
-      if (!s || typeof s !== 'object') return;
+    function renderSessionRow(s, rowClass = '', isDetail = false) {
       const toolStr = String(s.tool || '');
       const badge = providerBadge(toolStr);
       const provenance = tokenProvenance(s);
@@ -517,7 +515,7 @@
       const titleStr = normalizeSessionTitle(s.title);
       const fullTitle = fullSessionTitle(s.title);
       const idStr = String(s.id || '');
-      const modelStr = String(s.model || 'unknown');
+      const modelStr = String(s.model || (isDetail ? '—' : 'unknown'));
       const costStatus = String(s.pricing_status || s.cost_source || '').toLowerCase();
       const costAvailable = (
         s.cost_available === true
@@ -531,15 +529,19 @@
       const costText = costAvailable
         ? `${tokPrefix}$${(s.cost_cached_usd || 0).toFixed(4)}`
         : '<span class="cost-unavailable" aria-label="Cost unavailable">–</span>';
+      const partialCost = costAvailable && s.cost_partial === true
+        ? ' <span class="chip" title="Cost shown for the priced portion of this usage">partial</span>'
+        : '';
       const unpricedBadge = costAvailable
         ? ''
         : '<span class="chip" title="Cost unavailable: no catalog rate">unpriced</span>';
+      const idLine = isDetail ? '' : `<span class="cell-sub">${escapeHtml(idStr)}</span>`;
 
-      rowsHtml += `
-        <tr>
+      return `
+        <tr${rowClass ? ` class="${rowClass}"` : ''}>
           <td>
             <strong class="session-title" title="${escapeHtml(fullTitle)}" aria-label="${escapeHtml(fullTitle)}">${escapeHtml(titleStr)}</strong>
-            <span class="cell-sub">${escapeHtml(idStr)}</span>
+            ${idLine}
           </td>
           <td>
             <div class="model-cell__meta"><span class="${badge.className}">${badge.text}</span>${estBadge}${unpricedBadge}</div>
@@ -547,13 +549,24 @@
           <td>${escapeHtml(modelStr)}</td>
           <td class="cell-num"${tokTitle}><strong>${tokPrefix}${(s.total_tokens || 0).toLocaleString()}</strong></td>
           <td class="cell-num cell-muted">${hitRate.toFixed(1)}%</td>
-          <td class="cell-num${costAvailable ? '' : ' cell-muted'}"${costTitle}>${costText}</td>
-          <td class="cell-num cell-muted">${dateStr}</td>
+          <td class="cell-num${costAvailable ? '' : ' cell-muted'}"${costTitle}>${costText}${partialCost}</td>
+          <td class="cell-num cell-muted">${escapeHtml(dateStr)}</td>
         </tr>
       `;
-    });
+    }
 
-    tbody.innerHTML = rowsHtml;
+    tbody.innerHTML = sessions.map((session) => {
+      const breakdown = Array.isArray(session.breakdown)
+        ? session.breakdown.filter((detail) => detail && typeof detail === 'object')
+        : [];
+      const main = renderSessionRow(session, breakdown.length ? 'session-row--parent' : '');
+      const details = breakdown.map((detail, index) => {
+        const last = index === breakdown.length - 1;
+        const rowClass = last ? 'session-row--detail session-row--last-detail' : 'session-row--detail';
+        return renderSessionRow(detail, rowClass, true);
+      });
+      return main + details.join('');
+    }).join('');
   }
 
   window.DashboardTables = {

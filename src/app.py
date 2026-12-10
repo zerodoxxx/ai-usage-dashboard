@@ -586,12 +586,13 @@ def api_usage_sessions(
     ),
     offset: int = Query(default=0, ge=0, description="Number of matching sessions to skip."),
     limit: int = Query(default=100, ge=1, le=100, description="Maximum sessions to return."),
+    grouped: bool = Query(default=False, description="Roll up linked subagents under their driver before pagination."),
 ) -> Response:
     """Return one page of sessions, searched and sorted across the whole store."""
     try:
         refresh_pricing()
         payload = get_tool_sessions(
-            tool, time_range=time_range, start=start, end=end, q=q, offset=offset, limit=limit,
+            tool, time_range=time_range, start=start, end=end, q=q, offset=offset, limit=limit, grouped=grouped,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
