@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any
 
@@ -32,48 +32,45 @@ def _key(session: SessionRow) -> SessionKey:
     return _TOOL_ALIASES.get(tool, tool), str(session["id"])
 
 
-def _ancestors(
-    sessions: Iterable[SessionKey], parents: Mapping[SessionKey, SessionKey],
-) -> set[SessionKey]:
-    reachable: set[SessionKey] = set()
-    for start in sessions:
-        current = parents.get(start)
-        while current is not None and current not in reachable:
-            reachable.add(current)
-            current = parents.get(current)
-    return reachable
-
-
-def _group_roots(
-    sessions: Iterable[SessionKey],
-    identities: Mapping[SessionKey, SessionRow],
+def _resolve_roots(
+    active: Mapping[SessionKey, SessionRow],
     parents: Mapping[SessionKey, SessionKey],
-) -> dict[SessionKey, SessionKey]:
-    # A memoized None is unresolved. Keep the reason separate so no identity
-    # along a cyclic chain can receive a descendant's usage.
+    lookup_identities: Callable[[set[SessionKey]], Mapping[SessionKey, SessionRow]],
+) -> tuple[dict[SessionKey, SessionRow], dict[SessionKey, SessionKey]]:
+    # Collect ancestors, then resolve each node once; cycles keep their own roots.
+    missing: set[SessionKey] = set()
+    seen: set[SessionKey] = set()
+    for start in active:
+        current = parents.get(start)
+        while current is not None and current not in seen:
+            seen.add(current)
+            if current not in active:
+                missing.add(current)
+            current = parents.get(current)
+
+    identities = dict(lookup_identities(missing)) if missing else {}
+    identities.update(active)
     resolved: dict[SessionKey, SessionKey | None] = {}
     cyclic: set[SessionKey] = set()
-    result = {}
-    for key in sessions:
+    for start in active:
         path: list[SessionKey] = []
-        visited: set[SessionKey] = set()
-        current: SessionKey | None = key
-        while current is not None and current not in resolved and current not in visited:
+        positions: dict[SessionKey, int] = {}
+        current: SessionKey | None = start
+        while current is not None and current not in resolved and current not in positions:
+            positions[current] = len(path)
             path.append(current)
-            visited.add(current)
             current = parents.get(current)
-
-        if current in visited or current in cyclic:
+        if current in positions or current in cyclic:
             cyclic.update(path)
-            resolved.update(dict.fromkeys(path))
-        else:
-            root = resolved.get(current) if current is not None else None
-            for ancestor in reversed(path):
-                if root is None and ancestor in identities:
-                    root = ancestor
-                resolved[ancestor] = root
-        result[key] = resolved[key] or key
-    return result
+            resolved.update((node, node) for node in path)
+            continue
+        root = resolved.get(current) if current is not None else None
+        for node in reversed(path):
+            if root is None and node in identities:
+                root = node
+            resolved[node] = root
+    roots = {key: resolved[key] or key for key in active}
+    return identities, roots
 
 
 def _activity(row: SessionRow) -> Any:
@@ -136,10 +133,7 @@ def group_sessions(
     """Group in-scope usage while resolving inactive driver identities in bulk."""
     keyed_sessions = [(_key(row), row) for row in sessions]
     active = dict(keyed_sessions)
-    missing = _ancestors(active, parents) - active.keys()
-    identities = dict(lookup_identities(missing)) if missing else {}
-    identities.update(active)
-    roots = _group_roots(active, identities, parents)
+    identities, roots = _resolve_roots(active, parents, lookup_identities)
     grouped: dict[SessionKey, list[tuple[SessionKey, SessionRow]]] = defaultdict(list)
     for key, row in keyed_sessions:
         grouped[roots[key]].append((key, row))
