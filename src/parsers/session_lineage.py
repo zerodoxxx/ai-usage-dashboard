@@ -3,19 +3,20 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
 from typing import Iterable
 
 from src.agy_usage import ANTIGRAVITY_DATA_DIR_NAMES
-from src.parsers.claude_session_lineage import recover_claude_session_parents
-from src.usage_store import read_claude_capture_hashes
 
 SessionKey = tuple[str, str]
 ParentEdge = tuple[SessionKey, SessionKey]
 
 _T3_PROVIDERS = {"antigravity": "antigravity", "claudeAgent": "claude-code", "codex": "codex"}
+_PARENTS_CACHE_TTL = 30
+_PARENTS_CACHE: tuple[float, dict[SessionKey, SessionKey]] | None = None
 _T3_EDGES_SQL = """
     SELECT child.provider,
            CASE WHEN json_valid(child.payload_json)
@@ -104,12 +105,11 @@ def _unambiguous(edges: Iterable[ParentEdge]) -> dict[SessionKey, SessionKey]:
 
 def read_session_parents() -> dict[SessionKey, SessionKey]:
     """Return raw child-to-immediate-parent links keyed by canonical provider and ID."""
+    global _PARENTS_CACHE
+    now = time.monotonic()
+    if _PARENTS_CACHE is not None and now - _PARENTS_CACHE[0] < _PARENTS_CACHE_TTL:
+        return _PARENTS_CACHE[1]
     projects = _home("~/.claude", "CLAUDE_CONFIG_DIR", "CLAUDE_DIR") / "projects"
     explicit = _unambiguous(_t3_edges()) | _unambiguous(_native_edges(projects))
-    capture_hashes = read_claude_capture_hashes()
-    if not capture_hashes:
-        return explicit
-
-    known_claude_children = {child for provider, child in explicit if provider == "claude-code"}
-    recovered = recover_claude_session_parents(projects, capture_hashes, known_claude_children)
-    return recovered | explicit
+    _PARENTS_CACHE = (now, explicit)
+    return explicit

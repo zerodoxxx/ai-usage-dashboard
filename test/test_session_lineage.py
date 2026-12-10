@@ -6,6 +6,10 @@ from src.parsers import session_lineage
 from src.parsers.session_lineage import read_session_parents
 
 
+def setup_function():
+    session_lineage._PARENTS_CACHE = None
+
+
 def _homes(tmp_path, monkeypatch):
     homes = {}
     for variable in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME", "T3CODE_HOME"):
@@ -82,23 +86,32 @@ def test_t3_joins_native_ids_and_defers_to_native_edges(tmp_path, monkeypatch):
     native = projects_dir / "project" / "native-driver" / "subagents"
     native.mkdir(parents=True)
     (native / "agent-present.jsonl").touch()
-    capture_hashes = {"agent-deleted": ("a" * 64,)}
-
-    def recover_claude_links(projects, hashes, known_children):
-        assert projects == projects_dir
-        assert hashes == capture_hashes
-        assert known_children == {"agent-present", "claude-nested"}
-        return {("claude-code", "agent-deleted"): ("claude-code", "historical-driver")}
-
-    monkeypatch.setattr(session_lineage, "read_claude_capture_hashes", lambda: capture_hashes)
-    monkeypatch.setattr(session_lineage, "recover_claude_session_parents", recover_claude_links)
     assert read_session_parents() == {
         ("antigravity", "agy-child"): ("claude-code", "claude-parent"),
         ("codex", "codex-child"): ("codex", "native-parent"),
         ("claude-code", "claude-nested"): ("antigravity", "agy-child"),
         ("claude-code", "agent-present"): ("claude-code", "native-driver"),
-        ("claude-code", "agent-deleted"): ("claude-code", "historical-driver"),
     }
+
+
+def test_session_parents_cache_reads_sources_once(monkeypatch):
+    calls = {"t3": 0, "native": 0}
+
+    def t3_edges():
+        calls["t3"] += 1
+        return [(('codex', 'child'), ('codex', 'parent'))]
+
+    def native_edges(_projects):
+        calls["native"] += 1
+        return []
+
+    monkeypatch.setattr(session_lineage, "_t3_edges", t3_edges)
+    monkeypatch.setattr(session_lineage, "_native_edges", native_edges)
+    first = read_session_parents()
+    second = read_session_parents()
+
+    assert first == second == {("codex", "child"): ("codex", "parent")}
+    assert calls == {"t3": 1, "native": 1}
 
 
 def test_missing_and_older_sources_are_optional(tmp_path, monkeypatch):

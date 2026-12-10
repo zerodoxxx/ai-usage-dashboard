@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -11,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 import src.app as app_module
-from src.usage_store import read_claude_capture_hashes, read_session_identities, write_usage_sessions
+from src.usage_store import read_session_identities, write_usage_sessions
 from test_store_read_path import TestClient, _make_session
 
 
@@ -160,7 +159,7 @@ def test_grouped_usage_sessions_find_inactive_cross_provider_driver(monkeypatch,
             )
             assert row["total_tokens"] == 21
             assert [(entry["title"], entry["total_tokens"]) for entry in row["breakdown"]] == [
-                ("Driver agent (claude-opus-5-5)", 0), ("Codex subagents", 21),
+                ("Codex subagents", 21),
             ]
         filtered = client.get("/api/usage/sessions?grouped=true&time_range=all&tool=codex").json()
         assert filtered["sessions"][0]["total_tokens"] == 21
@@ -180,29 +179,4 @@ def test_session_identity_lookup_accepts_legacy_antigravity_store(tmp_path) -> N
         ("antigravity", "driver"): {
             "id": "driver", "tool": "antigravity", "model": "legacy-model", "title": "Legacy Antigravity",
         },
-    }
-    assert read_claude_capture_hashes(db_path) == {}
-
-
-def test_claude_capture_hashes_use_only_valid_hashes_from_claude(tmp_path) -> None:
-    db_path = tmp_path / "captures.db"
-    connection = sqlite3.connect(db_path)
-    try:
-        connection.execute("CREATE TABLE sessions (session_id TEXT, provider TEXT, metadata_json TEXT)")
-        connection.executemany("INSERT INTO sessions VALUES (?, ?, ?)", [
-            ("claude-code:single", "claude-code", json.dumps({"capture_source_hash": "A" * 64})),
-            ("claude-code:merged", "claude-code", json.dumps({
-                "capture_source_hash": "merged:synthetic",
-                "capture_sources": {"b" * 64: {}, "bogus": {}, "a" * 64: {}},
-            })),
-            ("codex:other", "codex", json.dumps({"capture_source_hash": "c" * 64})),
-            ("claude-code:invalid", "claude-code", '{"capture_source_hash": "invalid"}'),
-        ])
-        connection.commit()
-    finally:
-        connection.close()
-
-    assert read_claude_capture_hashes(db_path) == {
-        "single": ("a" * 64,),
-        "merged": ("a" * 64, "b" * 64),
     }

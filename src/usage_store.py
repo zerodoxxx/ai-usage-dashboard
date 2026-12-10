@@ -601,45 +601,6 @@ def read_session_identities(
     return identities
 
 
-def read_claude_capture_hashes(db_path: str | Path | None = None) -> dict[str, tuple[str, ...]]:
-    """Return exact transcript path hashes retained with Claude usage snapshots."""
-    path = resolve_db_path(db_path)
-    if not path.is_file():
-        return {}
-
-    hashes_by_session: dict[str, tuple[str, ...]] = {}
-    provider = "claude-code"
-    connection: sqlite3.Connection | None = None
-    try:
-        connection = _connect_read_only(path)
-        columns = _table_columns(connection, "sessions")
-        if not {"session_id", "provider", "metadata_json"} <= columns:
-            return {}
-        rows = connection.execute(
-            "SELECT session_id, metadata_json FROM sessions WHERE provider = ?", (provider,),
-        )
-        for row in rows:
-            metadata = _decode_metadata(row["metadata_json"])
-            sources = metadata.get("capture_sources")
-            candidates = [metadata.get("capture_source_hash")]
-            if isinstance(sources, dict):
-                candidates.extend(sources)
-            hashes = {
-                value.lower() for value in candidates
-                if isinstance(value, str) and len(value) == 64
-                and all(char in "0123456789abcdefABCDEF" for char in value)
-            }
-            if hashes:
-                session_id = _original_id(provider, str(row["session_id"]))
-                hashes_by_session[session_id] = tuple(sorted(hashes))
-    except sqlite3.Error:
-        return {}
-    finally:
-        if connection is not None:
-            connection.close()
-    return hashes_by_session
-
-
 def read_usage_sessions(
     provider: str,
     db_path: str | Path | None = None,
