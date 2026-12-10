@@ -1644,6 +1644,69 @@ th[aria-sort="ascending"] .model-sort__chevron {
   text-overflow: ellipsis;
 }
 
+.session-row--parent {
+  background: var(--surface-2);
+}
+
+.session-row--parent .session-title,
+.session-row--parent td.cell-num:not(.cell-muted) {
+  font-weight: 650;
+}
+
+.session-row--parent td:first-child,
+.session-row--detail td:first-child {
+  position: relative;
+}
+
+.data-table .session-row--detail td {
+  height: 36px;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.session-row--detail td:first-child {
+  padding-inline-start: 42px;
+}
+
+.session-row--parent td:first-child::before,
+.session-row--detail td:first-child::before,
+.session-row--detail td:first-child::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: 22px;
+  pointer-events: none;
+}
+
+.session-row--parent td:first-child::before,
+.session-row--detail td:first-child::before {
+  inset-block-end: -1px;
+  border-inline-start: 1px solid var(--line-strong);
+}
+
+.session-row--parent td:first-child::before {
+  inset-block-start: calc(100% - 5px);
+}
+
+.session-row--detail td:first-child::before {
+  inset-block-start: 0;
+}
+
+.session-row--last-detail td:first-child::before {
+  inset-block-end: 50%;
+}
+
+.session-row--detail td:first-child::after {
+  inset-block-start: 50%;
+  inline-size: 13px;
+  border-block-start: 1px solid var(--line-strong);
+}
+
+.session-row--parent td.cell-num strong,
+.session-row--detail .session-title,
+.session-row--detail td.cell-num strong {
+  font-weight: inherit;
+}
+
 .cell-sub {
   display: block;
   color: var(--ink-3);

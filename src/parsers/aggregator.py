@@ -3623,6 +3623,7 @@ def get_tool_sessions(
     q: str = "",
     offset: int = 0,
     limit: int = 100,
+    grouped: bool = False,
 ) -> dict[str, Any]:
     """Return a page of matching sessions and the total before pagination."""
     from ..usage_store import read_store_health
@@ -3643,13 +3644,20 @@ def get_tool_sessions(
         sources, {}, store_readable=read_store_health()["readable"], coverage_start=coverage_start,
     )
     query = q.strip().lower()
-    if query:
+    if query and not grouped:
         sessions = [
             session for session in sessions
             if any(query in str(session.get(field) or "").lower() for field in ("title", "model", "tool", "id"))
         ]
     selected = _filter_sessions(sessions, normalized, now=current_now, start=start, end=end)
-    selected.sort(key=_session_response_sort_key, reverse=True)
+    if grouped:
+        from ..usage_store import read_session_identities
+        from .session_groups import group_sessions
+        from .session_lineage import read_session_parents
+
+        selected = group_sessions(selected, read_session_parents(), read_session_identities, query=query)
+    else:
+        selected.sort(key=_session_response_sort_key, reverse=True)
     return {
         "tool": result_tool,
         "time_range": normalized,

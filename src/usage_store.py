@@ -548,6 +548,59 @@ def _token_provenance(metadata: dict[str, Any], provider: str) -> dict[str, Any]
     return metadata
 
 
+def read_session_identities(
+    keys: Iterable[tuple[str, str]],
+    db_path: str | Path | None = None,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Look up driver display fields without loading or pricing historical usage."""
+    by_provider: dict[str, set[str]] = {}
+    for provider, session_id in keys:
+        canonical = _canonical_provider(provider)
+        by_provider.setdefault(canonical, set()).add(_namespaced_id(canonical, session_id))
+    if not by_provider:
+        return {}
+
+    path = resolve_db_path(db_path)
+    if not path.is_file():
+        return {}
+
+    identities: dict[tuple[str, str], dict[str, Any]] = {}
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = _connect_read_only(path)
+        connection.execute("BEGIN")
+        columns = _table_columns(connection, "sessions")
+        if not {"session_id", "model"} <= columns:
+            return {}
+        title_column = "title" if "title" in columns else "NULL AS title"
+        has_provider = "provider" in columns
+        for provider, ids in by_provider.items():
+            if not has_provider and provider != "antigravity":
+                continue
+            provider_filter = "AND provider = ?" if has_provider else ""
+            stored_ids = sorted(ids)
+            for offset in range(0, len(stored_ids), 500):
+                batch = stored_ids[offset:offset + 500]
+                placeholders = ",".join("?" for _ in batch)
+                parameters = (*batch, provider) if has_provider else tuple(batch)
+                rows = connection.execute(
+                    f"SELECT session_id, model, {title_column} FROM sessions "
+                    f"WHERE session_id IN ({placeholders}) {provider_filter}",
+                    parameters,
+                )
+                for row in rows:
+                    session_id = _original_id(provider, str(row["session_id"]))
+                    identities[(provider, session_id)] = {
+                        "id": session_id, "tool": provider, "model": row["model"], "title": row["title"],
+                    }
+    except sqlite3.Error:
+        return {}
+    finally:
+        if connection is not None:
+            connection.close()
+    return identities
+
+
 def read_usage_sessions(
     provider: str,
     db_path: str | Path | None = None,

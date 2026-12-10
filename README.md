@@ -112,7 +112,9 @@ Run these commands from the repository root. Use Python 3.12 or newer. Hook inst
 | Claude Code | `claude-code` | `~/.claude/projects/**/*.jsonl`, including subagents | Asynchronous hooks and repeatable backfill; reported usage |
 | AGY | `antigravity` | AGY CLI, App, and IDE history and T3 Code's managed conversation databases | Standalone hooks and backfills, plus automatic import of T3 Code's recorded usage |
 
-The dashboard reads only `~/.local/share/ai-usage/usage.db` (or `AI_USAGE_DB_PATH`). It never scans provider transcripts at request time. Codex and Claude session IDs are prefixed with their provider; AGY IDs remain raw for compatibility. A provider with no rows shows as empty. A missing or unreadable database produces a health banner. See [the shared database guide](docs/SHARED_USAGE_DB.md) for schema, backup, restore, and migration.
+The dashboard reads usage from `~/.local/share/ai-usage/usage.db` (or `AI_USAGE_DB_PATH`). The Sessions tab also reads local provider metadata to identify parent sessions. It never reads provider transcript contents at request time. Codex and Claude session IDs are prefixed with their provider in the database; AGY IDs remain raw for compatibility. A provider with no rows shows as empty. A missing or unreadable database produces a health banner. See [the shared database guide](docs/SHARED_USAGE_DB.md) for schema, backup, restore, and migration.
+
+Sessions shows one row per driver, with an indented breakdown for the driver and each provider that ran linked subagents. Totals reflect the selected date and tool filters. Sessions with unresolved parents remain visible on their own.
 
 Standalone AGY capture checks `antigravity-cli`, `antigravity`, `antigravity-ide`, and `antigravity-acp` under `~/.gemini` for conversation databases and transcripts. For a custom Gemini home, pass `--gemini-home` to the hook installer and writer. To backfill a single data directory, use `--agy-dir`. Reinstall the AGY hooks when upgrading to enable discovery across these directories. [Antigravity storage paths](https://antigravity.google/docs/hooks#common-input-fields)
 
@@ -139,7 +141,7 @@ python -m pytest
 | `GET /api/usage?tool=claude-code&time_range=7d` | Claude Code usage for the past 7 days |
 | `GET /api/usage?tool=all&time_range=custom&start=2026-10-01&end=2026-10-15` | Inclusive local-date range; `end` is optional |
 | `GET /api/usage?view=summary` | Same analytics without session rows. Per-tool costs are returned as `tool_costs`. `view=full` (default) is cached separately. Use `include_window_bounds=false` to omit the exact analytics timestamps |
-| `GET /api/usage/sessions` | One page of sessions searched across the store. `q` matches title, model, tool, or id (case-insensitive); `offset` ≥ 0 and `limit` 1–100 (default 100); the response includes `total` |
+| `GET /api/usage/sessions` | One page of sessions searched across the store. `q` matches title, model, tool, or id (case-insensitive). `offset` ≥ 0 and `limit` 1–100 (default 100). Use `grouped=true` to count and page driver sessions with a `breakdown` of driver and subagent usage. |
 | `GET /api/pricing` | Model rates and `__meta__` source/freshness |
 | `GET /api/health` | Server health check |
 
