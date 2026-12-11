@@ -2111,24 +2111,11 @@ def _projected_30d_cost(total_cost: float, period_days: float) -> float:
     return round(float(total_cost) / days * 30.0, 6)
 
 
-def _build_analytics(
-    data: dict[str, Any],
-    time_range: str,
-    source_sessions: list[dict[str, Any]],
-    now: datetime | None = None,
-    start: str | None = None,
-    end: str | None = None,
-    *,
-    snapshot: _PricedSessions | None = None,
-    include_comparison: bool = True,
+def _session_group_analytics(
+    sessions: list[dict[str, Any]],
+    summary: dict[str, Any],
 ) -> dict[str, Any]:
-    """Build secondary analytics from the already-filtered dashboard data."""
-    normalized = _normalize_time_range(time_range)
-    cutoff, current = _time_range_cutoff(normalized, now, start, end)
-    summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
-    timeline = [t for t in list(data.get("timeline") or []) if isinstance(t, dict)]
-    sessions = [s for s in list(data.get("sessions") or []) if isinstance(s, dict)]
-
+    """Compute Insights session metrics from current lineage and filtered usage."""
     grouped_sessions = sessions
     if sessions:
         try:
@@ -2168,6 +2155,37 @@ def _build_analytics(
                 or ""
             ),
         })
+
+    current_cost = round(float(summary.get("cost_cached_usd") or 0.0), 6)
+    return {
+        "avg_tokens_per_session": round(
+            _as_int(summary.get("total_tokens")) / len(grouped_sessions), 2
+        ) if grouped_sessions else 0.0,
+        "avg_cost_per_session_usd": round(
+            current_cost / len(grouped_sessions), 6
+        ) if grouped_sessions else 0.0,
+        "top_sessions": top_sessions,
+    }
+
+
+def _build_analytics(
+    data: dict[str, Any],
+    time_range: str,
+    source_sessions: list[dict[str, Any]],
+    now: datetime | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    *,
+    snapshot: _PricedSessions | None = None,
+    include_comparison: bool = True,
+    include_session_groups: bool = True,
+) -> dict[str, Any]:
+    """Build secondary analytics from the already-filtered dashboard data."""
+    normalized = _normalize_time_range(time_range)
+    cutoff, current = _time_range_cutoff(normalized, now, start, end)
+    summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    timeline = [t for t in list(data.get("timeline") or []) if isinstance(t, dict)]
+    sessions = [s for s in list(data.get("sessions") or []) if isinstance(s, dict)]
 
     usage_days = [day for day in timeline if _day_has_usage(day)]
     peak_day = None
@@ -2232,14 +2250,8 @@ def _build_analytics(
         "window_end": current.isoformat(),
         "active_days": len(usage_days),
         "daily_calls": daily_calls,
-        "avg_tokens_per_session": round(
-            _as_int(summary.get("total_tokens")) / len(grouped_sessions), 2
-        ) if grouped_sessions else 0.0,
-        "avg_cost_per_session_usd": round(
-            current_cost / len(grouped_sessions), 6
-        ) if grouped_sessions else 0.0,
+        **(_session_group_analytics(sessions, summary) if include_session_groups else {}),
         "peak_day": peak_day,
-        "top_sessions": top_sessions,
         "projected_30d_usd": projected_30d,
         "monthly_projection_usd": projected_30d,
         "projection_basis": projection_basis,
@@ -2449,12 +2461,18 @@ def _get_fixed_range_usage(
         if cached is None:
             selected = _filter_sessions_between(snapshot.sessions, cutoff, current)
             data = _build_usage_data(selected, tool, window_start=cutoff, window_end=current)
-            analytics = _build_analytics(data, "custom", snapshot.sessions, start=start, end=end)
+            analytics = _build_analytics(
+                data, "custom", snapshot.sessions, start=start, end=end, include_session_groups=False,
+            )
             cached = snapshot.fixed_ranges[key] = (data, analytics)
             if len(snapshot.fixed_ranges) > _FIXED_RANGE_CACHE_LIMIT:
                 snapshot.fixed_ranges.popitem(last=False)
         snapshot.fixed_ranges.move_to_end(key)
-        return cached[0].copy(), cached[1]
+        data = cached[0].copy()
+
+    # Lineage can change independently of the cached usage snapshot.
+    fresh = _session_group_analytics(data["sessions"], data["summary"])
+    return data, {**cached[1], **fresh}
 
 
 def _get_heatmap_usage(

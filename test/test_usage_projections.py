@@ -238,23 +238,57 @@ def test_insights_averages_and_ranks_grouped_sessions(monkeypatch, standalone_co
     assert all(row["breakdown"] == [] for row in top_sessions if row["id"] != "driver")
 
 
+def test_insights_refreshes_grouping_for_cached_custom_range(monkeypatch):
+    driver = ("codex", "driver")
+    child = ("codex", "child")
+    parents = {}
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
+    monkeypatch.setattr(session_lineage, "read_session_parents", lambda: parents)
+    write_usage_sessions("codex", [
+        _session(*driver, [(TIE, 1.0)]),
+        _session(*child, [(TIE, 2.0)]),
+        _session("codex", "outside-range", [(RECENT, 5.0)]),
+    ])
+    options = {"time_range": "custom", "include_sessions": False, "now": NOW, **CUSTOM_DATES}
+
+    before = aggregator.get_tool_usage(**options)["analytics"]
+    assert before["avg_cost_per_session_usd"] == 1.5
+    assert before["avg_tokens_per_session"] == 110
+    assert [row["id"] for row in before["top_sessions"]] == ["child", "driver"]
+
+    parents[child] = driver
+    after = aggregator.get_tool_usage(**options)["analytics"]
+
+    assert after["avg_cost_per_session_usd"] == 3.0
+    assert after["avg_tokens_per_session"] == 220
+    [group] = after["top_sessions"]
+    assert (group["id"], group["cost_cached_usd"], group["total_tokens"]) == ("driver", 3.0, 220)
+
+
 @pytest.mark.parametrize("failing_lookup", ["parents", "identities"])
 def test_insights_falls_back_to_raw_sessions_when_lineage_lookup_fails(monkeypatch, failing_lookup):
     fail = Mock(side_effect=OSError("Lineage data unavailable"))
+    driver = ("codex", "driver")
     child = ("codex", "child")
+    intermediate = ("codex", "inactive-intermediate")
     monkeypatch.setattr(session_lineage, "read_session_parents", (
-        fail if failing_lookup == "parents" else lambda: {child: ("codex", "missing-driver")}
+        fail if failing_lookup == "parents" else lambda: {child: intermediate, intermediate: driver}
     ))
     monkeypatch.setattr(usage_store, "read_session_identities", fail)
-    write_usage_sessions("codex", [_session(*child, [(RECENT, 2.0)])])
+    write_usage_sessions("codex", [
+        _session(*driver, [(TIE, 1.0)]),
+        _session(*child, [(RECENT, 2.0)]),
+    ])
 
     analytics = aggregator.get_tool_usage(include_sessions=False, now=NOW)["analytics"]
 
     fail.assert_called_once()
-    assert analytics["avg_cost_per_session_usd"] == 2.0
+    assert analytics["avg_cost_per_session_usd"] == 1.5
     assert analytics["avg_tokens_per_session"] == 110
-    [session] = analytics["top_sessions"]
-    assert (session["id"], session["cost_cached_usd"], session["breakdown"]) == ("child", 2.0, [])
+    assert [(row["id"], row["cost_cached_usd"], row["breakdown"]) for row in analytics["top_sessions"]] == [
+        ("child", 2.0, []),
+        ("driver", 1.0, []),
+    ]
 
 
 def test_comparison_projects_previous_model_contributions(monkeypatch):
