@@ -2128,12 +2128,17 @@ def _session_group_analytics(
             # Session lineage is optional for rendering Insights.
             pass
 
+    raw_by_key = {(str(s.get("tool") or ""), str(s.get("id") or "")): s for s in sessions}
     top_sessions: list[dict[str, Any]] = []
     for session in sorted(
         grouped_sessions,
         key=lambda item: float(item.get("cost_cached_usd") or 0.0),
         reverse=True,
     )[:5]:
+        # Standalone rows keep the pricing provenance of their raw session.
+        pricing = session if session.get("breakdown") else raw_by_key.get(
+            (str(session.get("tool") or ""), str(session.get("id") or "")), session,
+        )
         top_sessions.append({
             "id": str(session.get("id") or ""),
             "title": str(session.get("title") or "Untitled Session"),
@@ -2144,9 +2149,10 @@ def _session_group_analytics(
             "cost_cached_usd": round(float(session.get("cost_cached_usd") or 0.0), 6),
             "estimated": bool(session.get("estimated")),
             "token_source": str(session.get("token_source") or ("estimated" if session.get("estimated") else "reported")),
-            "pricing_status": str(session.get("pricing_status") or session.get("cost_source") or "unknown"),
-            "cost_source": str(session.get("cost_source") or session.get("pricing_status") or "unknown"),
+            "pricing_status": str(pricing.get("pricing_status") or pricing.get("cost_source") or "unknown"),
+            "cost_source": str(pricing.get("cost_source") or pricing.get("pricing_status") or "unknown"),
             "cost_available": session.get("cost_available") is not False,
+            "cost_partial": bool(session.get("cost_partial")),
             "breakdown": session.get("breakdown") or [],
             "activity_at": str(
                 session.get("activity_at")

@@ -238,6 +238,40 @@ def test_insights_averages_and_ranks_grouped_sessions(monkeypatch, standalone_co
     assert all(row["breakdown"] == [] for row in top_sessions if row["id"] != "driver")
 
 
+def test_insights_preserves_partial_cost_for_grouped_sessions(monkeypatch):
+    driver = ("codex", "driver")
+    priced_child = ("codex", "priced-child")
+    unpriced_child = ("codex", "unpriced-child")
+    monkeypatch.setattr(session_lineage, "read_session_parents", lambda: {
+        priced_child: driver,
+        unpriced_child: driver,
+    })
+    monkeypatch.setattr(usage_store, "read_session_identities", lambda _: {})
+    write_usage_sessions("codex", [
+        _session(*driver, [(TIE, 1.25)]),
+        _session(*priced_child, [(RECENT, 3.75)]),
+        _session(*unpriced_child, [(RECENT, None)], model="unknown-fantasy-model"),
+    ])
+
+    [group] = aggregator.get_tool_usage(include_sessions=False, now=NOW)["analytics"]["top_sessions"]
+
+    assert group["id"] == "driver"
+    subagents = next(row for row in group["breakdown"] if row["title"] == "Codex subagents")
+    assert subagents["cost_partial"] is True
+    assert group["cost_partial"] is True
+
+
+def test_insights_preserves_standalone_session_pricing_provenance(monkeypatch):
+    monkeypatch.setattr(session_lineage, "read_session_parents", lambda: {})
+    monkeypatch.setattr(usage_store, "read_session_identities", lambda _: {})
+    write_usage_sessions("codex", [_session("codex", "standalone", [(RECENT, 1.25)])])
+
+    [session] = aggregator.get_tool_usage(include_sessions=False, now=NOW)["analytics"]["top_sessions"]
+
+    assert session["breakdown"] == []
+    assert (session["pricing_status"], session["cost_source"]) == ("reported", "reported")
+
+
 def test_insights_refreshes_grouping_for_cached_custom_range(monkeypatch):
     driver = ("codex", "driver")
     child = ("codex", "child")

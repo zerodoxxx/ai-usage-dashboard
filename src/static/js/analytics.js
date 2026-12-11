@@ -408,6 +408,9 @@
         ? `${tokPrefix}${formatCurrency(session.cost_cached_usd)}`
         : '<span class="cost-unavailable" aria-label="Cost unavailable">–</span>';
       const costTitle = costAvailable ? tokTitle : ' title="Cost unavailable: no catalog rate"';
+      const partialCost = costAvailable && session.cost_partial === true
+        ? ' <span class="chip" title="Cost shown for the priced portion of this usage">partial</span>'
+        : '';
       const title = escapeHtml(String(session.title || 'Untitled session'));
       const model = escapeHtml(String(session.model || (isDetail ? '' : 'unknown')));
       const activity = isDetail ? '' : formatDateTime(
@@ -423,7 +426,7 @@
           <td><div class="model-cell__meta"><span class="${badge.className}">${badge.text}</span>${estBadge}${costAvailable ? '' : '<span class="chip">unpriced</span>'}</div></td>
           <td>${model}</td>
           <td class="cell-num"${tokTitle}>${tokPrefix}${Number(session.total_tokens || 0).toLocaleString()}</td>
-          <td class="cell-num${costAvailable ? '' : ' cell-muted'}"${costTitle}>${costText}</td>
+          <td class="cell-num${costAvailable ? '' : ' cell-muted'}"${costTitle}>${costText}${partialCost}</td>
         </tr>
       `;
     }
