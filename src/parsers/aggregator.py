@@ -2129,9 +2129,21 @@ def _build_analytics(
     timeline = [t for t in list(data.get("timeline") or []) if isinstance(t, dict)]
     sessions = [s for s in list(data.get("sessions") or []) if isinstance(s, dict)]
 
+    grouped_sessions = sessions
+    if sessions:
+        try:
+            from ..usage_store import read_session_identities
+            from .session_groups import group_sessions
+            from .session_lineage import read_session_parents
+
+            grouped_sessions = group_sessions(sessions, read_session_parents(), read_session_identities)
+        except Exception:
+            # Session lineage is optional for rendering Insights.
+            pass
+
     top_sessions: list[dict[str, Any]] = []
     for session in sorted(
-        sessions,
+        grouped_sessions,
         key=lambda item: float(item.get("cost_cached_usd") or 0.0),
         reverse=True,
     )[:5]:
@@ -2148,6 +2160,7 @@ def _build_analytics(
             "pricing_status": str(session.get("pricing_status") or session.get("cost_source") or "unknown"),
             "cost_source": str(session.get("cost_source") or session.get("pricing_status") or "unknown"),
             "cost_available": session.get("cost_available") is not False,
+            "breakdown": session.get("breakdown") or [],
             "activity_at": str(
                 session.get("activity_at")
                 or session.get("created_at")
@@ -2220,11 +2233,11 @@ def _build_analytics(
         "active_days": len(usage_days),
         "daily_calls": daily_calls,
         "avg_tokens_per_session": round(
-            _as_int(summary.get("total_tokens")) / len(sessions), 2
-        ) if sessions else 0.0,
+            _as_int(summary.get("total_tokens")) / len(grouped_sessions), 2
+        ) if grouped_sessions else 0.0,
         "avg_cost_per_session_usd": round(
-            current_cost / len(sessions), 6
-        ) if sessions else 0.0,
+            current_cost / len(grouped_sessions), 6
+        ) if grouped_sessions else 0.0,
         "peak_day": peak_day,
         "top_sessions": top_sessions,
         "projected_30d_usd": projected_30d,
