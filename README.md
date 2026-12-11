@@ -33,7 +33,7 @@ Insights compares the selected range with the one before it.
 - It ranks up to six models by how much their cost changed.
 - It marks models that are new this period or went unused.
 - Smaller changes fold into one row. A rounding line appears when needed, so the rows add up to the net change shown.
-- In the screenshot, spend fell from $1,168.93 to $355.46, and Opus accounts for $732 of the drop.
+- In the screenshot, spend fell from $1,168.93 to $361.55, and Opus accounts for $729 of the drop.
 
 ![Period comparison of cost, tokens, and calls, and the per-model change in spend against the previous calendar month](docs/screenshots/period-comparison.png)
 
@@ -57,7 +57,7 @@ The Models ledger lists, for each model:
 
 Antigravity records time to first token directly. Codex reports it once per turn, and the dashboard estimates Claude Code's from request logs. Both carry a `≈`.
 
-![Models ledger with tokens, cache hits, tokens per second, time to first token, and cost per million tokens](docs/screenshots/models.png)
+![Models ledger with tokens, cache hits, tokens per second, time to first token, and cost per million tokens, next to the cost-by-tool donut and the daily cache hit rate](docs/screenshots/models.png)
 
 ## A calendar that turns into a city
 
