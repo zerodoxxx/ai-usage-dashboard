@@ -646,6 +646,47 @@ async function scenarioBillThenStage2() {
   h.flushIdle();
 }
 
+async function scenarioInsightsGroupedSessions() {
+  const h = createHarness();
+  await h.start();
+
+  const payload = makeBillPayload();
+  payload.analytics.top_sessions = [
+    {
+      title: 'Driver session', tool: 'codex', model: 'gpt-6-luna', activity_at: '2026-12-05T10:00:00Z',
+      total_tokens: 900, cost_cached_usd: 3, cost_available: true, cost_partial: true,
+      breakdown: [
+        { title: 'Driver', tool: 'codex', model: 'gpt-6-luna', total_tokens: 600, cost_cached_usd: 2 },
+        { title: 'Claude subagents', tool: 'claude-code', total_tokens: 300, cost_cached_usd: 1, cost_partial: true },
+      ],
+    },
+    { title: 'Standalone session', tool: 'codex', total_tokens: 100, cost_cached_usd: 0.5, breakdown: [] },
+  ];
+  h.fetchCalls[0].resolveJson(payload);
+  await h.flushMicrotasks();
+  h.flushIdle();
+
+  const html = h.elements['top-sessions-table-body'].innerHTML;
+  const rows = Array.from(html.matchAll(/<tr([^>]*)>([\s\S]*?)<\/tr>/g));
+  assert.deepEqual(rows.map((row) => row[1]), [
+    ' class="session-row--parent"',
+    ' class="session-row--detail"',
+    ' class="session-row--detail session-row--last-detail"',
+    '',
+  ]);
+  assert.match(rows[0][2], />Driver session<.*\$3\.00/s);
+  assert.match(rows[0][2], /class="cell-sub"/);
+  assert.match(rows[1][2], />Driver<.*<td>gpt-6-luna<\/td>.*>600<.*\$2\.00/s);
+  assert.match(rows[2][2], />Claude subagents<.*>Claude Code<.*<td><\/td>.*>300<.*\$1\.00/s);
+  assert.doesNotMatch(rows[1][2] + rows[2][2], /class="cell-sub"/);
+  assert.match(rows[3][2], />Standalone session</);
+  const partialChip = /<span class="chip"[^>]*>partial<\/span><\/td>/;
+  assert.match(rows[0][2], partialChip);
+  assert.match(rows[2][2], partialChip);
+  assert.doesNotMatch(rows[1][2], partialChip);
+  assert.doesNotMatch(rows[3][2], partialChip);
+}
+
 async function scenarioFilterChangeDiscardsStage2() {
   const h = createHarness();
   await h.start();
@@ -1802,6 +1843,7 @@ async function scenarioStaleComparisonDroppedAfterPollCommitsNewerBill() {
 
 const scenarios = {
   billThenStage2: scenarioBillThenStage2,
+  insightsGroupedSessions: scenarioInsightsGroupedSessions,
   filterChangeDiscardsStage2: scenarioFilterChangeDiscardsStage2,
   mismatchedSubsetFullRender: scenarioMismatchedSubsetFullRender,
   oldServerSingleRender: scenarioOldServerSingleRender,
@@ -1848,6 +1890,7 @@ scenarios[scenario]().then(
     "scenario",
     [
         "billThenStage2",
+        "insightsGroupedSessions",
         "filterChangeDiscardsStage2",
         "mismatchedSubsetFullRender",
         "oldServerSingleRender",

@@ -387,7 +387,7 @@
       return;
     }
 
-    tbody.innerHTML = sessionList.map((session) => {
+    function renderSessionRow(session, rowClass = '', isDetail = false) {
       const tool = String(session.tool || '');
       const badge = providerBadge(tool);
       const provenance = tokenProvenance(session);
@@ -408,22 +408,40 @@
         ? `${tokPrefix}${formatCurrency(session.cost_cached_usd)}`
         : '<span class="cost-unavailable" aria-label="Cost unavailable">–</span>';
       const costTitle = costAvailable ? tokTitle : ' title="Cost unavailable: no catalog rate"';
-      const activity = formatDateTime(
+      const partialCost = costAvailable && session.cost_partial === true
+        ? ' <span class="chip" title="Cost shown for the priced portion of this usage">partial</span>'
+        : '';
+      const title = escapeHtml(String(session.title || 'Untitled session'));
+      const model = escapeHtml(String(session.model || (isDetail ? '' : 'unknown')));
+      const activity = isDetail ? '' : formatDateTime(
         session.activity_at || session.created_at || session.start_time,
         timezone,
       );
       return `
-        <tr>
+        <tr${rowClass ? ` class="${rowClass}"` : ''}>
           <td>
-            <strong class="insight-session-title" title="${escapeHtml(String(session.title || 'Untitled session'))}">${escapeHtml(String(session.title || 'Untitled session'))}</strong>
-            <span class="cell-sub">${escapeHtml(activity)}</span>
+            <strong class="session-title insight-session-title" title="${title}">${title}</strong>
+            ${isDetail ? '' : `<span class="cell-sub">${escapeHtml(activity)}</span>`}
           </td>
           <td><div class="model-cell__meta"><span class="${badge.className}">${badge.text}</span>${estBadge}${costAvailable ? '' : '<span class="chip">unpriced</span>'}</div></td>
-          <td>${escapeHtml(String(session.model || 'unknown'))}</td>
+          <td>${model}</td>
           <td class="cell-num"${tokTitle}>${tokPrefix}${Number(session.total_tokens || 0).toLocaleString()}</td>
-          <td class="cell-num${costAvailable ? '' : ' cell-muted'}"${costTitle}>${costText}</td>
+          <td class="cell-num${costAvailable ? '' : ' cell-muted'}"${costTitle}>${costText}${partialCost}</td>
         </tr>
       `;
+    }
+
+    tbody.innerHTML = sessionList.map((session) => {
+      const breakdown = Array.isArray(session.breakdown)
+        ? session.breakdown.filter((detail) => detail && typeof detail === 'object')
+        : [];
+      const main = renderSessionRow(session, breakdown.length ? 'session-row--parent' : '');
+      const details = breakdown.map((detail, index) => {
+        const last = index === breakdown.length - 1;
+        const rowClass = last ? 'session-row--detail session-row--last-detail' : 'session-row--detail';
+        return renderSessionRow(detail, rowClass, true);
+      });
+      return main + details.join('');
     }).join('');
   }
 
