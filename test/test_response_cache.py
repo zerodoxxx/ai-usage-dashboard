@@ -592,6 +592,73 @@ def test_prewarm_and_first_defer_request_share_one_build(monkeypatch, defer_stor
     assert "top_sessions" not in response["analytics"]
 
 
+@pytest.mark.parametrize("retry_until_stable", [True, False])
+def test_restart_cache_waits_for_a_stable_bill_to_be_published(
+    monkeypatch, defer_store, retry_until_stable,
+) -> None:
+    client = defer_store
+    real_usage = app_module.get_tool_usage
+    real_set_result = app_module._UsageJob.set_result
+    builds = 0
+    completed = []
+    queued = []
+
+    def usage_then_write(*args, **kwargs):
+        nonlocal builds
+        payload = real_usage(*args, **kwargs)
+        builds += 1
+        if builds == 1 or not retry_until_stable:
+            write_usage_sessions("codex", [_session(f"while-building-{builds}")])
+        return payload
+
+    def record_result(job, body):
+        real_set_result(job, body)
+        completed.append((job, body))
+
+    def record_submission(write):
+        if not completed:
+            queued.append((False, False, False))
+            return
+        job, body = completed[-1]
+        published = app_module._USAGE_RESPONSE_CACHE.get(job.key.view)
+        queued.append((
+            job.done(),
+            published is not None and (published.body, published.etag) == body,
+            write.is_current(),
+        ))
+
+    monkeypatch.setattr(app_module, "get_tool_usage", usage_then_write)
+    monkeypatch.setattr(app_module._UsageJob, "set_result", record_result)
+    monkeypatch.setattr(aggregator, "_queue_month_cache_write", record_submission)
+    response = client.get(
+        "/api/usage?tool=all&time_range=month&view=summary&include_window_bounds=false"
+        "&include_cost_breakdown=true&defer=heatmap,comparison,session_groups"
+    )
+    assert response.status_code == 200
+    assert response.headers["etag"] == completed[-1][1].etag
+    if retry_until_stable:
+        assert builds == 2
+        assert queued == [(True, True, True)]
+    else:
+        assert builds == app_module._USAGE_BUILD_ATTEMPTS
+        assert queued == []
+
+
+def test_restart_cache_submission_failure_keeps_the_bill_available(monkeypatch, defer_store) -> None:
+    submit = Mock(side_effect=OSError("simulated cache worker submission failure"))
+    monkeypatch.setattr(aggregator._MONTH_CACHE_WRITER, "submit", submit)
+    client = defer_store
+    query = (
+        "tool=all&time_range=month&view=summary&include_window_bounds=false"
+        "&include_cost_breakdown=true&defer=heatmap,comparison,session_groups"
+    )
+
+    first = _usage(client, query)
+    assert _usage(client, query) == first
+    submit.assert_called_once()
+    assert not app_module._USAGE_RESPONSE_JOBS
+
+
 def test_revision_retry_keeps_defer_forwarded(monkeypatch, defer_store) -> None:
     client = defer_store
     write_usage_sessions("codex", [_session("defer-2")])

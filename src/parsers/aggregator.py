@@ -7,6 +7,8 @@ import logging
 from calendar import monthrange
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -3256,6 +3258,23 @@ class _MonthCacheWrite(NamedTuple):
         except OSError:
             return False
 
+    def discard(self) -> None:
+        global _MONTH_CACHE_CHECKED
+        with _MONTH_CACHE_WRITE_LOCK:
+            if _MONTH_CACHE_CHECKED is self.state:
+                # Allow a later rebuild to try again without reloading old disk data.
+                _MONTH_CACHE_CHECKED = (self.state[0], None)
+
+    def enqueue(self) -> None:
+        if not self.is_current():
+            self.discard()
+            return
+        try:
+            _queue_month_cache_write(self)
+        except Exception:
+            self.discard()
+            _LOGGER.exception("Could not schedule a priced month cache write")
+
 
 # The write runs after aggregation and never takes the priced-session cache lock.
 # One queued replacement is enough even when several bills rebuild during writes.
@@ -3267,10 +3286,36 @@ _MONTH_CACHE_PENDING: _MonthCacheWrite | None = None
 _MONTH_CACHE_WRITING = False
 # The latest monthly marker set checked against disk or scheduled for publication.
 _MONTH_CACHE_CHECKED: _MonthCacheState | None = None
+_DEFERRED_MONTH_CACHE_WRITE: ContextVar[list[_MonthCacheWrite] | None] = ContextVar(
+    "deferred_month_cache_write", default=None,
+)
+
+
+@contextmanager
+def _hold_month_cache_write() -> Iterator[list[_MonthCacheWrite]]:
+    """Capture the latest write for a response job to submit after publication."""
+    pending: list[_MonthCacheWrite] = []
+    token = _DEFERRED_MONTH_CACHE_WRITE.set(pending)
+    try:
+        yield pending
+    finally:
+        _DEFERRED_MONTH_CACHE_WRITE.reset(token)
+        if pending:
+            pending.pop().discard()
+
+
+def _submit_or_hold_month_cache_write(write: _MonthCacheWrite) -> None:
+    pending = _DEFERRED_MONTH_CACHE_WRITE.get()
+    if pending is None:
+        write.enqueue()
+    else:
+        if pending:
+            pending.pop().discard()
+        pending.append(write)
 
 
 def _write_month_cache() -> None:
-    global _MONTH_CACHE_CHECKED, _MONTH_CACHE_PENDING, _MONTH_CACHE_WRITING
+    global _MONTH_CACHE_PENDING, _MONTH_CACHE_WRITING
     while True:
         with _MONTH_CACHE_WRITE_LOCK:
             write, _MONTH_CACHE_PENDING = _MONTH_CACHE_PENDING, None
@@ -3283,11 +3328,7 @@ def _write_month_cache() -> None:
         except Exception:
             _LOGGER.exception("Could not write the priced month cache")
         if not saved:
-            with _MONTH_CACHE_WRITE_LOCK:
-                if _MONTH_CACHE_CHECKED is write.state:
-                    # A later rebuild can write these markers again without
-                    # reloading an older disk cache into a warm process.
-                    _MONTH_CACHE_CHECKED = (write.state[0], None)
+            write.discard()
 
 
 def _queue_month_cache_write(write: _MonthCacheWrite) -> None:
@@ -3301,10 +3342,10 @@ def _queue_month_cache_write(write: _MonthCacheWrite) -> None:
             _MONTH_CACHE_WRITING = True
             try:
                 _MONTH_CACHE_WRITER.submit(_write_month_cache)
-            except RuntimeError:
-                # A request may finish while the interpreter shuts down.
+            except Exception:
                 _MONTH_CACHE_PENDING = None
                 _MONTH_CACHE_WRITING = False
+                raise
 
 
 def _dashboard_store_status(health: dict[str, Any]) -> dict[str, Any]:
@@ -3937,20 +3978,25 @@ def get_tool_usage(
         month_writes=month_writes,
     )
 
-    result = _filter_usage_data(
-        {"tool": result_tool, "sessions": sessions},
-        time_range_normalized,
-        now=current_now,
-        start=start,
-        end=end,
-        snapshot=snapshot,
-        include_sessions=include_sessions,
-        include_cost_breakdown=include_cost_breakdown,
-        defer=normalized_defer,
-    )
-    result["store"] = _dashboard_store_status(health)
+    try:
+        result = _filter_usage_data(
+            {"tool": result_tool, "sessions": sessions},
+            time_range_normalized,
+            now=current_now,
+            start=start,
+            end=end,
+            snapshot=snapshot,
+            include_sessions=include_sessions,
+            include_cost_breakdown=include_cost_breakdown,
+            defer=normalized_defer,
+        )
+        result["store"] = _dashboard_store_status(health)
+    except BaseException:
+        if month_writes:
+            month_writes[0].discard()
+        raise
     if month_writes:
-        _queue_month_cache_write(month_writes[0])
+        _submit_or_hold_month_cache_write(month_writes[0])
     return result
 
 
