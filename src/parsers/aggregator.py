@@ -3717,9 +3717,16 @@ def _restore_month_entries(
                 continue
             month_key = (key[1], key[2])
             serialized, used_models, sort_key = restored[month_key]
-            serialized["title"], metadata = fields[stored_id]
-            if metadata:
-                serialized["metadata"] = metadata
+            title, metadata = fields[stored_id]
+            # Match the session serialization order so restored ETags stay stable.
+            ordered = {"id": serialized["id"]}
+            for field, value in serialized.items():
+                ordered[field] = value
+                if field == "model":
+                    ordered["title"] = title
+                elif field == "usage_events" and metadata:
+                    ordered["metadata"] = metadata
+            serialized = ordered
             result[key] = _SessionEntry(
                 candidates[month_key], ctx, serialized, used_models, sort_key, database_identity,
                 store_revision, cache.loaded_fingerprints[month_key],

@@ -12,6 +12,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import time
 import venv
 from pathlib import Path
@@ -37,6 +38,12 @@ def launcher(tmp_path):
     conda_env = conda_base / "envs" / "ai-usage-dashboard"
     conda_env.parent.mkdir(parents=True)
     venv.create(conda_env, with_pip=False, symlinks=True)
+    framework_python = Path(sys.base_prefix) / "Resources/Python.app/Contents/MacOS/Python"
+    env_python = conda_env / "bin" / "python"
+    if framework_python.is_file() and env_python.is_symlink():
+        # Framework launchers re-exec with a process name the dashboard does not recognize.
+        env_python.unlink()
+        env_python.symlink_to(framework_python)
 
     (project / "requirements.txt").write_text("test-package==1\n", encoding="utf-8")
     site_packages = next((conda_env / "lib").glob("python*/site-packages"))
@@ -286,41 +293,51 @@ def test_reuse_restart_and_sync_only_changed_requirements(launcher):
 
 def test_launch_retries_failed_initial_health_checks_quickly(launcher):
     run, project, _state = launcher
-    wrappers = project / "commands"
-    wrappers.mkdir()
     trace = project / "readiness.log"
-    curl = wrappers / "curl"
-    curl.write_text(dedent(f"""\
-        #!/usr/bin/env bash
-        printf 'health\\n' >> "$AI_USAGE_TEST_READINESS_LOG"
-        if [[ $(grep -c '^health$' "$AI_USAGE_TEST_READINESS_LOG") -le 3 ]]; then
-          exit 1
-        fi
-        exec {shutil.which("curl")} "$@"
+    bash_env = project / "readiness.sh"
+    bash_env.write_text(dedent("""\
+        readiness_probes=0
+        readiness_failures=0
+        readiness_waits=0
+        lsof() {
+          if [[ " $* " == *" -p "* && " $* " == *" -sTCP:LISTEN "* ]] && (( readiness_probes < 3 )); then
+            readiness_probes=$((readiness_probes + 1))
+            return 0
+          fi
+          command lsof "$@"
+        }
+        curl() {
+          if (( readiness_failures < readiness_probes )); then
+            readiness_failures=$((readiness_failures + 1))
+            printf 'health\\n' >> "$AI_USAGE_TEST_READINESS_LOG"
+            return 1
+          fi
+          printf 'real health\\n' >> "$AI_USAGE_TEST_READINESS_LOG"
+          command curl "$@"
+        }
+        sleep() {
+          if (( readiness_waits < readiness_failures )); then
+            printf 'wait %s\\n' "$1" >> "$AI_USAGE_TEST_READINESS_LOG"
+            readiness_waits=$((readiness_waits + 1))
+            return 0
+          fi
+          command sleep "$@"
+        }
         """), encoding="utf-8")
-    sleep = wrappers / "sleep"
-    sleep.write_text(dedent(f"""\
-        #!/usr/bin/env bash
-        printf 'wait %s\\n' "$1" >> "$AI_USAGE_TEST_READINESS_LOG"
-        exec {shutil.which("sleep")} "$@"
-        """), encoding="utf-8")
-    curl.chmod(0o755)
-    sleep.chmod(0o755)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
 
     started = run("--port", str(port), "--no-browser", **{
-        "PATH": f"{wrappers}{os.pathsep}{os.environ['PATH']}",
+        "BASH_ENV": str(bash_env),
         "AI_USAGE_TEST_READINESS_LOG": str(trace),
     })
 
     assert started.returncode == 0, started.stderr
     events = trace.read_text().splitlines()
-    first_health = events.index("health")
-    readiness_events = events[first_health:]
-    assert readiness_events.count("health") == 4
-    initial_waits = [float(event.split()[1]) for event in readiness_events if event.startswith("wait ")]
+    assert events.count("health") == 3
+    assert "real health" in events
+    initial_waits = [float(event.split()[1]) for event in events if event.startswith("wait ")]
     assert len(initial_waits) == 3
     assert max(initial_waits) <= 0.25
 

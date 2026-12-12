@@ -232,6 +232,10 @@ def test_month_etag_matches_after_restart_cache_restore(monkeypatch, aggregation
         assert first.status_code == 200
         assert aggregate.call_count == 1
         aggregator._MONTH_CACHE_WRITER.submit(lambda: None).result(timeout=5)
+        full_query = "/api/usage?tool=all&time_range=month&view=full&include_window_bounds=false"
+        first_full = client.get(full_query)
+        assert first_full.status_code == 200
+        aggregation_count = aggregate.call_count
         with aggregator._SESSION_CACHE_LOCK:
             aggregator._SESSION_CACHE.clear()
             aggregator._SESSION_ENTRY_CACHE.clear()
@@ -240,9 +244,12 @@ def test_month_etag_matches_after_restart_cache_restore(monkeypatch, aggregation
             app_module._USAGE_RESPONSE_CACHE.clear()
 
         restored = client.get(query, headers={"If-None-Match": first.headers["etag"]})
-        assert aggregate.call_count == 1
+        assert aggregate.call_count == aggregation_count
         assert restored.status_code == 304
         assert restored.headers["etag"] == first.headers["etag"]
+        restored_full = client.get(full_query, headers={"If-None-Match": first_full.headers["etag"]})
+        assert restored_full.status_code == 304
+        assert restored_full.headers["etag"] == first_full.headers["etag"]
 
 
 def test_all_time_reuses_aggregation_across_minutes(monkeypatch, aggregation_clock):
