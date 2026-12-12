@@ -289,6 +289,48 @@ function createHarness() {
   assert.equal(coverageBadge.hidden, true);
   assert.equal(coverageBadge.textContent, '');
 }
+
+// 4. Rolling presets use adjacent elapsed-window labels, not overlapping inclusive date spans;
+//    calendar month and custom ranges keep their dates
+{
+  const rolling = (basis, label) => ({
+    projection_basis: basis,
+    comparison: {
+      label,
+      current: { start_date: '2026-10-01', end_date: '2026-10-07', total_tokens: 20, cost_cached_usd: 2, call_count: 2, session_count: 1 },
+      previous: { start_date: '2026-09-30', end_date: '2026-10-01', total_tokens: 10, cost_cached_usd: 1, call_count: 1, session_count: 1, models: [] },
+      delta: { total_tokens: 10, cost_cached_usd: 1, call_count: 1, session_count: 0 },
+      change_pct: { total_tokens: 100, cost_cached_usd: 100, call_count: 100, session_count: 0 },
+    },
+  });
+  for (const [basis, label, last, prior] of [
+    ['7d_run_rate', 'previous 7 days', 'Last 7 days', 'Prior 7 days'],
+    ['24h_run_rate', 'previous 24 hours', 'Last 24 hours', 'Prior 24 hours'],
+    ['30d_run_rate', 'previous 30 days', 'Last 30 days', 'Prior 30 days'],
+  ]) {
+    const { analytics, ctx } = createHarness();
+    analytics.updateComparison(rolling(basis, label), ctx);
+    const html = ctx.comparisonContent.innerHTML;
+    assert.equal(ctx.comparisonSubtitle.textContent, `${last} vs ${prior}`);
+    assert.equal(ctx.driversSubtitle.textContent, `Change in estimated cost by model: ${last} vs ${prior}`);
+    assert.match(html, new RegExp(`<th scope="col" class="cell-right">${last}</th>`));
+    assert.match(html, new RegExp(`<th scope="col" class="cell-right">${prior}</th>`));
+    assert.match(html, new RegExp(`<caption class="visually-hidden">${last} compared with ${prior}</caption>`));
+    assert.doesNotMatch(html, /comparison__range/);
+    assert.doesNotMatch(html, /Oct 1|Sep 30/);
+    assert.doesNotMatch(ctx.comparisonSubtitle.textContent, /Oct|Sep|previous/);
+  }
+
+  // Calendar month and custom keep dates and the server label (custom 7d must not look rolling)
+  for (const [basis, label] of [['current_month_run_rate', 'previous calendar month to date'], ['custom_run_rate', 'previous 7 days']]) {
+    const { analytics, ctx } = createHarness();
+    analytics.updateComparison(rolling(basis, label), ctx);
+    assert.equal(ctx.comparisonSubtitle.textContent, `Oct 1 – Oct 7 compared with the ${label} (Sep 30 – Oct 1)`);
+    assert.match(ctx.comparisonContent.innerHTML, /Current<span class="comparison__range">Oct 1 – Oct 7<\/span>/);
+    assert.match(ctx.comparisonContent.innerHTML, /Previous<span class="comparison__range">Sep 30 – Oct 1<\/span>/);
+    assert.equal(ctx.driversSubtitle.textContent, `Change in estimated cost by model, compared with the ${label}`);
+  }
+}
 """
 
 

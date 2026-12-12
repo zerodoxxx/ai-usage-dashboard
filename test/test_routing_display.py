@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+
+from src.parsers.routing_simulator import list_simulation_models, simulate_model_routing
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,7 +22,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-const [jsDir, scenario] = process.argv.slice(1);
+const [jsDir, scenario, fixturesJson] = process.argv.slice(1);
+const fixtures = fixturesJson ? JSON.parse(fixturesJson) : {};
 
 function makeDeferred() {
   let resolve;
@@ -903,11 +907,104 @@ async function scenarioMonthlyAndLegacyProjection() {
   assert.equal(h.elements['analytics-projection-basis'].textContent, 'Current-month daily average × 30');
 }
 
+async function scenarioUnpricedSourceAndObservedOnlyOptions() {
+  const h = createHarness();
+  await h.start();
+  h.usageCalls()[0].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.openTab(2);
+  h.elements['routing-sim-toggle'].fire('click');
+  await h.flushMicrotasks();
+  const F = fixtures;
+  h.simCalls()[0].resolveJson(F.options);
+  await h.flushMicrotasks();
+
+  const RAW_CODES = /unknown_price|unknown_source_price|unknown_lineage|no_matching_usage|missing_lineage/;
+  const SELECTED = { unpriced: 'antigravity|gemini-default', opus: 'claude|Claude Opus 4.6' };
+  async function run(source, role, payload) {
+    h.elements['routing-sim-source'].value = source;
+    h.elements['routing-sim-role'].value = role;
+    h.elements['routing-sim-destination'].value = 'claude|Claude Sonnet 4.6';
+    h.elements['routing-sim-form'].fire('submit');
+    h.simCalls()[h.simCalls().length - 1].resolveJson(payload);
+    await h.flushMicrotasks();
+    return {
+      html: h.elements['routing-sim-results'].innerHTML,
+      error: h.elements['routing-sim-error'].hidden ? '' : h.elements['routing-sim-error'].innerHTML,
+    };
+  }
+  const gemini = F.options.source_models.find((item) => item.canonical_model === 'gemini-default');
+  assert.equal(gemini.key, SELECTED.unpriced);
+  assert.equal(gemini.priced, false);
+
+  // Unpriced source with no reported cost, selected via the provider-qualified key (what the UI sends).
+  assert.equal(F.unpriced_qualified_all.status, 'insufficient_input');
+  assert.deepEqual(F.unpriced_qualified_all.reasons, ['unknown_source_price']);
+  for (const [name, role] of [['unpriced_qualified_all', 'all'], ['unpriced_qualified_driver', 'driver']]) {
+    const out = await run(SELECTED.unpriced, role, F[name]);
+    assert.match(out.error, /no catalog rate and no reported cost, so savings cannot be estimated/);
+    assert.doesNotMatch(out.html + out.error, /No matching usage|Estimated savings|Cost increase/);
+    assert.doesNotMatch(out.html + out.error, RAW_CODES);
+  }
+
+  // Reported-cost usage of an uncataloged source selected via the qualified key is simulated from its reported cost.
+  assert.equal(F.reported_qualified.ok, true);
+  let out = await run(SELECTED.unpriced, 'all', F.reported_qualified);
+  assert.equal(out.error, '');
+  assert.match(out.html, /Estimated savings/);
+  assert.doesNotMatch(out.html, /no catalog rate|No matching usage/);
+
+  // Priced source with an unrelated unpriced model: totals render and the exclusion is disclosed.
+  out = await run(SELECTED.opus, 'all', F.priced_with_unrelated_unpriced);
+  assert.match(out.html, /Estimated savings/);
+  assert.match(out.html, /Excluded/);
+  assert.match(out.html, /gemini-default/);
+  assert.doesNotMatch(out.html, /no catalog rate/);
+
+  // Priced source whose role has no usage while unrelated unpriced usage exists: plain no-match + exclusion notice.
+  assert.deepEqual(F.priced_role_no_match_with_unrelated_unpriced.reasons, ['unknown_price', 'no_matching_usage']);
+  out = await run(SELECTED.opus, 'subagent', F.priced_role_no_match_with_unrelated_unpriced);
+  assert.match(out.html, /No matching usage for Claude Opus 4\.6 \(Subagent\)/);
+  assert.match(out.html, /Untouched priced spend remains \$\d/);
+  assert.match(out.html, /Excluded/);
+  assert.doesNotMatch(out.html, /no catalog rate|Estimated savings/);
+  assert.doesNotMatch(out.html + out.error, RAW_CODES);
+
+  // Genuine no role match, complete pricing: original message and untouched spend.
+  assert.equal(F.priced_genuine_no_match.status, 'no_matching_usage');
+  out = await run(SELECTED.opus, 'subagent', F.priced_genuine_no_match);
+  assert.match(out.html, /No matching usage for Claude Opus 4\.6 \(Subagent\)/);
+  assert.match(out.html, /Untouched view spend remains \$\d/);
+  assert.doesNotMatch(out.html, /no catalog|Excluded/i);
+
+  // Changing the choice resets the stale message.
+  h.elements['routing-sim-source'].value = SELECTED.unpriced;
+  h.elements['routing-sim-source'].fire('change');
+  assert.equal(h.elements['routing-sim-results'].hidden, true);
+
+  // Filter change resets results, then observed sources with no priced destinations explain why.
+  h.radios[1].fire('click');
+  h.usageCalls()[1].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  assert.equal(h.elements['routing-sim-results'].hidden, true);
+  h.simCalls()[h.simCalls().length - 1].resolveJson({
+    source_models: F.options.source_models,
+    destination_models: [],
+  });
+  await h.flushMicrotasks();
+  assert.equal(h.elements['routing-sim-status'].hidden, false);
+  assert.match(h.elements['routing-sim-status'].textContent, /observed models/i);
+  assert.match(h.elements['routing-sim-status'].textContent, /no priced destination/i);
+  assert.doesNotMatch(h.elements['routing-sim-status'].textContent, /No model usage recorded/);
+  assert.equal(h.elements['routing-sim-calculate'].disabled, true);
+}
+
 const scenarios = {
   lazyLoadAndSavings: scenarioLazyLoadAndSavings,
   increasedCostAndIdentity: scenarioIncreasedCostAndIdentity,
   resetsStaleFilterChangesAndErrors: scenarioResetsStaleFilterChangesAndErrors,
   monthlyAndLegacyProjection: scenarioMonthlyAndLegacyProjection,
+  unpricedSourceAndObservedOnlyOptions: scenarioUnpricedSourceAndObservedOnlyOptions,
 };
 
 Promise.resolve(scenarios[scenario]()).catch((err) => {
@@ -917,12 +1014,12 @@ Promise.resolve(scenarios[scenario]()).catch((err) => {
 """
 
 
-def _run_node(scenario: str) -> None:
+def _run_node(scenario: str, fixtures: dict | None = None) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required for routing display tests")
     result = subprocess.run(
-        [node, "-e", NODE_HARNESS, str(JS_DIR), scenario],
+        [node, "-e", NODE_HARNESS, str(JS_DIR), scenario, json.dumps(fixtures or {})],
         capture_output=True,
         text=True,
         timeout=10,
@@ -985,3 +1082,63 @@ def test_resets_stale_requests_filter_changes_and_errors() -> None:
 
 def test_monthly_projection_preference_and_legacy_fallback() -> None:
     _run_node("monthlyAndLegacyProjection")
+
+
+def _routing_session(tool: str, session_id: str, model: str, tokens: int, **extra) -> dict:
+    return {
+        "id": session_id,
+        "tool": tool,
+        "model": model,
+        "created_at": "2026-12-01T10:00:00Z",
+        "activity_at": "2026-12-01T10:00:00Z",
+        "uncached_input": tokens,
+        "cached_input": 0,
+        "cache_write": 0,
+        "total_input": tokens,
+        "output": 0,
+        "total_tokens": tokens,
+        "call_count": 2,
+        **extra,
+    }
+
+
+def _real_unpriced_source_payloads() -> dict:
+    """Generate real backend payloads for unpriced/reported/priced source selections."""
+    unpriced = _routing_session(
+        "antigravity", "agy-1", "gemini-default", 900_000,
+        cost_available=False, pricing_status="unknown",
+    )
+    reported = _routing_session(
+        "antigravity", "agy-2", "gemini-default", 100_000,
+        reported_cost_usd=2.0, cost_cached_usd=2.0, cost_source="reported",
+        pricing_status="reported",
+    )
+    opus = _routing_session("claude-code", "opus-1", "Claude Opus 4.6", 1_000_000)
+    sonnet = _routing_session("claude-code", "sonnet-1", "Claude Sonnet 4.6", 500_000)
+
+    def simulate(sessions: list[dict], source: str, role: str = "all") -> dict:
+        return simulate_model_routing(
+            sessions,
+            source_model=source,
+            role=role,
+            destination_model="claude|Claude Sonnet 4.6",
+            parents={},
+        )
+
+    mixed = [unpriced, opus, sonnet]
+    qualified = "antigravity|gemini-default"
+    return {
+        "options": list_simulation_models(mixed),
+        "unpriced_qualified_all": simulate(mixed, qualified),
+        "unpriced_qualified_driver": simulate(mixed, qualified, "driver"),
+        "reported_qualified": simulate([reported, opus, sonnet], qualified),
+        "priced_with_unrelated_unpriced": simulate(mixed, "claude|Claude Opus 4.6"),
+        "priced_role_no_match_with_unrelated_unpriced": simulate(
+            mixed, "claude|Claude Opus 4.6", "subagent"
+        ),
+        "priced_genuine_no_match": simulate([opus, sonnet], "claude|Claude Opus 4.6", "subagent"),
+    }
+
+
+def test_unpriced_source_and_observed_only_destination_messages() -> None:
+    _run_node("unpricedSourceAndObservedOnlyOptions", _real_unpriced_source_payloads())

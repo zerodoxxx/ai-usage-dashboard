@@ -89,6 +89,11 @@
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return { valid: false, error: 'Target configuration must be an object.' };
     }
+    // Blank/whitespace input must be rejected before Number() turns it into 0.
+    const isBlank = (value) => typeof value === 'string' && value.trim() === '';
+    if (isBlank(raw.minPct) || isBlank(raw.maxPct)) {
+      return { valid: false, error: 'Enter both minimum and maximum percentages.' };
+    }
     const minPct = Number(raw.minPct);
     const maxPct = Number(raw.maxPct);
     if (!Number.isFinite(minPct) || !Number.isFinite(maxPct)) {

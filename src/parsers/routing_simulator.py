@@ -874,13 +874,14 @@ def list_simulation_models(
     parents: Mapping[SessionKey, SessionKey] | None = None,
     catalog: PricingCatalog | None = None,
 ) -> dict[str, Any]:
-    """Discover observed source models and selectable priced destination targets."""
+    """Discover observed source models and priced destination targets seen in the same usage."""
     active_catalog = catalog or PRICING_CATALOG
     contributions, _, _ = _select_contributions(
         sessions, models, parents=parents, catalog=active_catalog
     )
 
     source_entries: dict[tuple[str | None, str], dict[str, Any]] = {}
+    destination_entries: dict[tuple[str, str], dict[str, Any]] = {}
     for item in contributions:
         inferred_provider, res = _resolve_item_model(item, active_catalog)
         canonical = res.canonical_model or item.raw_model
@@ -901,23 +902,29 @@ def list_simulation_models(
         if item.session_role != "unknown":
             entry["roles"].add(item.session_role)
 
+        # Destinations are the priced identities observed in this same usage window,
+        # deduped across aliases by resolved (provider, canonical model).
+        if res.priced and res.provider is not None and res.canonical_model is not None:
+            dest_key = (res.provider, res.canonical_model)
+            if dest_key not in destination_entries:
+                catalog_entry = active_catalog.get_entry(res.provider, res.canonical_model)
+                if catalog_entry is not None and catalog_entry.rates is not None:
+                    destination_entries[dest_key] = {
+                        "key": f"{res.provider}|{res.canonical_model}",
+                        "provider": res.provider,
+                        "canonical_model": res.canonical_model,
+                        "rates": catalog_entry.rates.as_dict(),
+                        "has_off_peak": catalog_entry.off_peak_rates is not None,
+                    }
+
     source_models = [
         {**entry, "roles": sorted(entry["roles"])}
         for entry in sorted(source_entries.values(), key=lambda row: (-row["total_tokens"], row["key"]))
     ]
-
-    destination_models = [
-        {
-            "key": f"{entry.provider}|{entry.model}",
-            "provider": entry.provider,
-            "canonical_model": entry.model,
-            "rates": entry.rates.as_dict(),
-            "has_off_peak": entry.off_peak_rates is not None,
-        }
-        for entry in active_catalog.entries()
-        if entry.rates is not None
-    ]
-    destination_models.sort(key=lambda row: (row["provider"], row["canonical_model"]))
+    destination_models = sorted(
+        destination_entries.values(),
+        key=lambda row: (row["provider"], row["canonical_model"]),
+    )
 
     return {
         "source_models": source_models,
@@ -1027,7 +1034,8 @@ def simulate_model_routing(
     excluded_by_reason = {}
     excluded_models = set()
 
-    source_raw = str(source_model)
+    # Match raw (uncataloged) models on the bare name; the provider prefix is enforced separately.
+    source_raw, _, _ = _split_provider_model(str(source_model), source_provider, active_catalog)
     for item in contributions:
         if role != "all" and item.session_role == "unknown":
             _record_excluded(excluded_by_reason, excluded_total, excluded_models, "unknown_lineage", item)

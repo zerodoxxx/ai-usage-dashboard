@@ -309,6 +309,63 @@ function parseSignedDollarCents(text) {
   assert.equal(ctx.analyticsMonthlyProjection.textContent, '$90.00');
   assert.equal(ctx.analyticsProjectionBasis.textContent, '30-day daily average × 30');
 }
+
+// 5. Both Net change totals agree (rounded once from comparison.delta) and rows reconcile to them
+{
+  const parseUnits = (text) => {
+    const match = /^([+−-])?\$([\d,]+(?:\.\d+)?)$/.exec(text.trim());
+    assert.ok(match, `Unexpected currency text: ${text}`);
+    return (match[1] === '−' || match[1] === '-' ? -1 : 1) * Math.round(Number(match[2].replace(/,/g, '')) * 1e4);
+  };
+  const netOf = (tableHtml) => {
+    const foot = tableHtml.split('<tfoot>')[1];
+    return /Net change[\s\S]*?drivers__amount">([^<]+)</.exec(foot)[1];
+  };
+  const rowSum = (tableHtml) => {
+    const body = tableHtml.split('<tbody>')[1].split('</tbody>')[0];
+    return [...body.matchAll(/class="drivers__amount[^"]*">([^<]+)</g)]
+      .reduce((sum, m) => sum + parseUnits(m[1]), 0);
+  };
+  const cases = [
+    { name: 'half-cent boundary', cur: 3.005, prev: 2.0, delta: 1.005, parts: { sessions: 1.005 }, complete: true, expected: '+$1.01' },
+    { name: 'mixed precision totals', cur: 10.006, prev: 0.996, delta: 9.01, parts: { sessions: 6.0, caching: 3.01 }, complete: true, expected: '+$9.01' },
+    { name: 'negative partial', cur: 2.0, prev: 12.006, delta: -10.006, parts: { sessions: -10.006 }, complete: false, expected: '−$10.01' },
+    { name: 'legacy without delta', cur: 5.006, prev: 0.5, delta: undefined, parts: null, complete: true, expected: '+$4.51' },
+  ];
+  for (const c of cases) {
+    const { analytics, ctx } = createHarness();
+    ctx.models = [
+      { key: 'codex|gpt-5', tool: 'codex', model: 'gpt-5', est_cost_cached_usd: c.cur, total_tokens: 1000, call_count: 1 },
+    ];
+    analytics.updateComparison(
+      {
+        comparison: {
+          label: 'previous 7 days',
+          current: { cost_cached_usd: c.cur, total_tokens: 1000, call_count: 1 },
+          previous: {
+            cost_cached_usd: c.prev,
+            total_tokens: 500,
+            call_count: 1,
+            models: [
+              { key: 'codex|gpt-5', tool: 'codex', model: 'gpt-5', cost_cached_usd: c.prev, total_tokens: 500, call_count: 1 },
+            ],
+          },
+          ...(c.delta === undefined ? {} : { delta: { cost_cached_usd: c.delta } }),
+          ...(c.parts ? { decomposition: { components: c.parts, cost_complete: c.complete } } : {}),
+        },
+      },
+      ctx,
+    );
+    const html = ctx.driversContent.innerHTML;
+    const [factorHtml, modelHtml] = c.parts ? html.split('Spend change by model table') : ['', html];
+    const nets = [];
+    if (c.parts) nets.push(netOf(factorHtml));
+    nets.push(netOf(modelHtml));
+    for (const net of nets) assert.equal(net, c.expected, `${c.name}: net ${net}`);
+    if (c.parts) assert.equal(rowSum(factorHtml), parseUnits(c.expected), `${c.name}: factor rows`);
+    assert.equal(rowSum(modelHtml.replace(/^[\s\S]*?(?=<table)/, '')), parseUnits(c.expected), `${c.name}: model rows`);
+  }
+}
 """
 
 

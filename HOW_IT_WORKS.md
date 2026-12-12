@@ -116,7 +116,7 @@ A missing or unreadable database produces a banner with setup or doctor guidance
 
 `GET /api/usage` defaults to `time_range=30d` when the parameter is omitted. Pass `time_range=all` for all-time usage.
 
-The current-month comparison uses month-to-date and compares it with the previous month through the same local day and time. If the previous month is shorter, its comparison ends at that month's end. Other bounded ranges compare with the immediately preceding window of equal duration. The 30-day projection is a run-rate extrapolation from the selected range's daily average, including quiet days for bounded ranges. It is not a calendar-month forecast.
+The current-month comparison uses month-to-date and compares it with the previous month through the same local day and time. If the previous month is shorter, its comparison ends at that month's end. Other bounded ranges compare with the immediately preceding window of equal duration. The current-month projection uses the month's actual calendar length. Other ranges show a normalized 30-day run rate from the selected range's average daily spend, including quiet days for bounded ranges.
 
 Writers replace full session snapshots rather than adding cumulative totals as calls. Event timestamps let the aggregator count calls inside `month`, `30d`, `7d`, `24h`, and custom windows even when the conversation started earlier. AGY events contain per-call usage (recorded by agy, or the writer's per-response estimates for sessions with no recorded counts); they are not apportioned from one session total by character weights. Records without events fall back to session timestamps.
 
@@ -148,7 +148,7 @@ cost without caching = ((uncached input + cached input + cache writes) × input 
 net savings = cost without caching − cost with caching
 ```
 
-Reasoning tokens are a subset of output. Claude 5-minute and 1-hour cache writes are retained separately and priced at 1.25× and 2× input rates; writes can make net savings negative.
+Reasoning tokens are a subset of output. Claude 5-minute and 1-hour cache writes are retained separately and priced at 1.25× and 2× input rates; writes can make net savings negative. Cache writes without a specific write rate use the regular input rate.
 
 The cache hit rate is `cache read / (uncached input + cache read + cache write)`, as a percentage. Providers without cache writes (Codex, AGY) reduce to cache read / (uncached input + cache read). Claude previously showed about 100% because cache writes were left out of the denominator; with them included, the overall figure for the author's data is about 96%. The SQL views `provider_daily_summary` and `provider_model_summary` (and the legacy AGY-only `daily_summary` and `model_summary`) use the same definition, counting `cache_write_tokens` only for rows whose `cache_write_mode` is `additive`. Writers refresh the view definitions when they have drifted, without a `PRAGMA user_version` change.
 
@@ -156,7 +156,7 @@ Legacy AGY `embedded_in_input` cache-write counts are diagnostic and are zeroed 
 
 AGY capture prices using the bundled catalog and local pricing cache. If a rate is missing locally, that usage is stored unpriced; capture does not fetch the LiteLLM index. During dashboard aggregation, usage may be repriced from its raw model id using the pricing data currently available. SQL summary views (`provider_daily_summary`, `provider_model_summary`, and the legacy AGY views) sum stored costs, so SQL totals can differ from dashboard totals after repricing. Because rates are not archived historically, dashboard totals may change as the local rate data changes.
 
-The internal routing simulator calculates a counterfactual cost for routing selected source-model usage to a destination model. It keeps observed token counts and cache mix unchanged and can scope the scenario to all usage, driver usage, or subagent usage. Usage it cannot compare, including cases with unknown prices or lineage, is listed as excluded and can make the result partial. This is a cost estimate only; it makes no claim about response quality or whether the destination model could perform the same work.
+The internal routing simulator calculates a counterfactual cost for routing selected source-model usage to a destination model. Source models are limited to those observed in the current tool and time selection, and destinations are limited to observed models with known prices. It keeps observed token counts and cache mix unchanged and can scope the scenario to all usage, driver usage, or subagent usage. Usage it cannot compare, including cases with unknown prices or lineage, is listed as excluded and can make the result partial. This is a cost estimate only; it makes no claim about response quality or whether the destination model could perform the same work.
 
 ## Frontend
 

@@ -1295,6 +1295,10 @@ def _token_count(value: int | None) -> int:
     return max(0, value or 0)
 
 
+def _rate_or(rate: float | None, fallback: float) -> float:
+    return fallback if rate is None else rate
+
+
 def _calculate_with_rates(
     rates: PricingRates,
     uncached_input: int | None,
@@ -1323,10 +1327,15 @@ def _calculate_with_rates(
     generic_creation_rate = rates.cache_creation if rates.cache_creation is not None else rates.cache_write
     write_5m_rate = rates.cache_write_5m if rates.cache_write_5m is not None else generic_write_rate
     write_1h_rate = rates.cache_write_1h if rates.cache_write_1h is not None else generic_creation_rate
-    write_cost = generic_writes * (generic_write_rate or 0.0) / 1_000_000.0
-    creation_cost = generic_creations * (generic_creation_rate or 0.0) / 1_000_000.0
-    creation_cost += writes_5m * (write_5m_rate or 0.0) / 1_000_000.0
-    creation_cost += writes_1h * (write_1h_rate or 0.0) / 1_000_000.0
+    # A write rate that is absent (None) means the provider publishes no separate
+    # write price, so written tokens are billed like regular input. An explicit
+    # rate, including 0.0, is always honoured as-is. ``rates`` is already the
+    # effective tier (e.g. DeepSeek peak/off-peak), so the fallback follows it.
+    fallback_rate = rates.uncached_input
+    write_cost = generic_writes * _rate_or(generic_write_rate, fallback_rate) / 1_000_000.0
+    creation_cost = generic_creations * _rate_or(generic_creation_rate, fallback_rate) / 1_000_000.0
+    creation_cost += writes_5m * _rate_or(write_5m_rate, fallback_rate) / 1_000_000.0
+    creation_cost += writes_1h * _rate_or(write_1h_rate, fallback_rate) / 1_000_000.0
 
     cost_cached = (u_in * rates.uncached_input + c_in * rates.cached_input + out * rates.output) / 1_000_000.0
     cost_cached += write_cost + creation_cost

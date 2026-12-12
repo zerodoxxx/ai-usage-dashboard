@@ -109,8 +109,7 @@ def test_routing_options_returns_observed_models_and_hides_identifiers(monkeypat
     assert "no-store" in empty_res.headers.get("cache-control", "")
     empty_payload = empty_res.json()
     assert empty_payload["source_models"] == []
-    assert len(empty_payload["destination_models"]) > 0
-    assert any(row["canonical_model"] == "Claude Haiku 4.5" for row in empty_payload["destination_models"])
+    assert empty_payload["destination_models"] == []
 
     now = datetime.now(timezone.utc)
     drv = _session_with_events(
@@ -163,6 +162,10 @@ def test_routing_options_returns_observed_models_and_hides_identifiers(monkeypat
     assert by_model["Claude Opus 4.6"]["roles"] == ["driver", "subagent"]
     assert by_model["gpt-6-luna"]["total_tokens"] == 2_000_000
     assert by_model["gpt-6-luna"]["roles"] == ["driver"]
+    assert [row["key"] for row in payload["destination_models"]] == [
+        "claude|Claude Opus 4.6",
+        "codex|gpt-6-luna",
+    ]
 
 
 def test_routing_scenario_role_filtering_and_lineage_failure_fallback(monkeypatch) -> None:
@@ -392,6 +395,81 @@ def test_routing_filter_parity_with_dashboard_usage(monkeypatch) -> None:
         ).json()
         assert agy_custom["routed"]["total_tokens"] == 1_000_000
         assert agy_custom["routed"]["call_count"] == 1
+
+
+def test_routing_destinations_limited_to_models_observed_in_active_window(monkeypatch) -> None:
+    pinned_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(aggregator, "_resolve_now", lambda now=None: pinned_now if now is None else now)
+
+    # One session straddles the 7d boundary: the Opus call is outside, Haiku (two aliases) inside.
+    straddle = _session_with_events(
+        "claude-code",
+        "straddle-1",
+        "Straddle",
+        "Claude Opus 4.6",
+        [
+            ("claude-opus-4-6", 1_000_000, 0, 0, pinned_now - timedelta(days=20)),
+            ("claude-haiku-4-5", 500_000, 0, 0, pinned_now - timedelta(days=2)),
+            ("Claude Haiku 4.5", 500_000, 0, 0, pinned_now - timedelta(days=1)),
+        ],
+    )
+    codex = _session_with_events(
+        "codex",
+        "codex-in-window",
+        "Codex",
+        "gpt-6-luna",
+        [
+            ("gpt-6-luna", 1_000_000, 0, 0, pinned_now - timedelta(days=3)),
+            ("partner-custom-v1", 250_000, 0, 0, pinned_now - timedelta(days=3)),
+        ],
+    )
+    old_deepseek = _session_with_events(
+        "claude-code",
+        "ds-old",
+        "Old DeepSeek",
+        "deepseek-v4-pro",
+        [("deepseek-v4-pro", 1_000_000, 0, 0, pinned_now - timedelta(days=40))],
+    )
+    write_usage_sessions("claude-code", [straddle, old_deepseek])
+    write_usage_sessions("codex", [codex])
+    monkeypatch.setattr(session_lineage, "read_session_parents", lambda: {})
+
+    with TestClient(app_module.app) as client:
+        week = client.get("/api/routing-simulation?tool=all&time_range=7d").json()
+        everything = client.get("/api/routing-simulation?tool=all&time_range=all").json()
+        empty = client.get(
+            "/api/routing-simulation?tool=all&time_range=custom&start=2026-01-01&end=2026-01-02"
+        ).json()
+        unlisted = client.get(
+            "/api/routing-simulation?tool=all&time_range=7d"
+            "&source_model=Claude+Haiku+4.5&destination_model=Claude+Sonnet+4.6"
+        ).json()
+        identity = client.get(
+            "/api/routing-simulation?tool=all&time_range=7d"
+            "&source_model=Claude+Haiku+4.5&destination_model=Claude+Haiku+4.5"
+        ).json()
+
+    week_sources = {row["key"]: row for row in week["source_models"]}
+    assert set(week_sources) == {"claude|Claude Haiku 4.5", "codex|gpt-6-luna", "codex|partner-custom-v1"}
+    assert week_sources["claude|Claude Haiku 4.5"]["total_tokens"] == 1_000_000
+    assert week_sources["codex|partner-custom-v1"]["priced"] is False
+    assert week_sources["codex|partner-custom-v1"]["pricing_status"] == "unknown"
+    assert [row["key"] for row in week["destination_models"]] == [
+        "claude|Claude Haiku 4.5",
+        "codex|gpt-6-luna",
+    ]
+
+    assert "deepseek|deepseek-v4-pro" in {row["key"] for row in everything["destination_models"]}
+    assert "claude|Claude Opus 4.6" in {row["key"] for row in everything["destination_models"]}
+
+    assert empty == {"source_models": [], "destination_models": []}
+
+    # The scenario API still prices supported destinations that are not in the dropdown.
+    assert unlisted["ok"] is True
+    assert unlisted["routed"]["total_tokens"] == 1_000_000
+    assert unlisted["destination"]["canonical_model"] == "Claude Sonnet 4.6"
+    assert identity["ok"] is True
+    assert identity["is_identity"] is True
 
 
 def test_routing_invalid_parameters_rejected() -> None:

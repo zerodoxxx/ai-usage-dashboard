@@ -44,7 +44,7 @@ Insights compares the selected range with the one before it.
 - This month, cache reads were 95% of 1.26 billion tokens and about a third of the cost.
 - The same usage without caching would have cost $2,590.07, so caching saved $2,234.61.
 - The blended rate shows the price per million tokens with and without caching.
-- The 30-day projection extrapolates the selected range's average daily spend, including quiet days in bounded ranges.
+- This month's projection uses the actual calendar length of the month. Other ranges show a normalized 30-day run rate from the selected range's average daily spend, including quiet days in bounded ranges.
 - The allocation readout defaults to Haiku's share of Claude tokens against a 60 to 70% target. You can choose models and a target band; the setting stays in this browser. A toggle leaves cache reads out.
 
 ## Speed and latency per model

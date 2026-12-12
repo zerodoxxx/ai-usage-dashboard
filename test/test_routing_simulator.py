@@ -692,8 +692,9 @@ def test_deepseek_time_dependent_pricing_and_target_listing():
     # Target listing returns selectable priced targets and observed sources
     options = list_simulation_models([peak_session, offpeak_session])
     assert any(item["canonical_model"] == "deepseek-v4-pro" for item in options["source_models"])
-    assert any(item["canonical_model"] == "gpt-6-luna" for item in options["destination_models"])
-    assert any(item["canonical_model"] == "Claude Haiku 4.5" for item in options["destination_models"])
+    # Destinations are only the priced identities observed in the same usage
+    assert [item["key"] for item in options["destination_models"]] == ["deepseek|deepseek-v4-pro"]
+    assert options["destination_models"][0]["has_off_peak"] is True
 
 
 def test_uncataloged_reported_cost_routes_and_partial_unknown_source_excludes_unpriced():
@@ -787,3 +788,167 @@ def test_wider_historical_models_do_not_override_filtered_sessions_and_no_match_
     assert no_sub_match["baseline_cost_usd"] == pytest.approx(5.0)
     assert no_sub_match["simulated_cost_usd"] == pytest.approx(5.0)
     assert no_sub_match["savings_usd"] == 0.0
+
+
+def test_listed_models_are_limited_to_events_inside_filtered_window():
+    from datetime import datetime, timezone
+
+    from src.parsers import aggregator
+
+    window_start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    window_end = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    crossing = _session(
+        "claude-code",
+        "cross-1",
+        "Claude Opus 4.6",
+        uncached_input=3_000_000,
+        call_count=3,
+        created_at="2026-11-30T09:00:00Z",
+        usage_events=[
+            _event("claude-opus-4-6", uncached_input=1_000_000, timestamp="2026-11-30T09:00:00Z"),
+            _event("claude-haiku-4-5", uncached_input=1_000_000, timestamp="2026-12-02T09:00:00Z"),
+            _event("Claude Haiku 4.5", uncached_input=1_000_000, timestamp="2026-12-03T09:00:00Z"),
+        ],
+    )
+    mixed_provider = _session(
+        "codex",
+        "codex-1",
+        "gpt-6-luna",
+        uncached_input=2_000_000,
+        call_count=2,
+        created_at="2026-12-04T09:00:00Z",
+        usage_events=[
+            _event("gpt-6-luna", uncached_input=1_000_000, timestamp="2026-12-04T09:00:00Z"),
+            _event("partner-custom-v1", uncached_input=1_000_000, timestamp="2026-12-05T09:00:00Z"),
+        ],
+    )
+    out_of_window = _session(
+        "deepseek",
+        "ds-old",
+        "deepseek-v4-pro",
+        uncached_input=1_000_000,
+        created_at="2026-10-01T09:00:00Z",
+        usage_events=[
+            _event("deepseek-v4-pro", uncached_input=1_000_000, timestamp="2026-10-01T09:00:00Z"),
+        ],
+    )
+
+    filtered = aggregator._filter_sessions_between(
+        [crossing, mixed_provider, out_of_window], window_start, window_end
+    )
+    options = list_simulation_models(filtered)
+
+    sources = {row["key"]: row for row in options["source_models"]}
+    assert set(sources) == {
+        "claude|Claude Haiku 4.5",
+        "codex|gpt-6-luna",
+        "codex|partner-custom-v1",
+    }
+    assert sources["claude|Claude Haiku 4.5"]["total_tokens"] == 2_000_000
+    assert sources["claude|Claude Haiku 4.5"]["call_count"] == 2
+    assert sources["claude|Claude Haiku 4.5"]["pricing_status"] == "known"
+    assert sources["claude|Claude Haiku 4.5"]["priced"] is True
+    assert sources["codex|partner-custom-v1"]["priced"] is False
+    assert sources["codex|partner-custom-v1"]["pricing_status"] == "unknown"
+
+    # Destinations: priced identities observed in the window, deduped across aliases;
+    # no unpriced models, nothing from the out-of-window or unrelated providers.
+    destinations = options["destination_models"]
+    assert [row["key"] for row in destinations] == ["claude|Claude Haiku 4.5", "codex|gpt-6-luna"]
+    haiku = destinations[0]
+    assert haiku["provider"] == "claude"
+    assert haiku["canonical_model"] == "Claude Haiku 4.5"
+    assert haiku["rates"] == PRICING_CATALOG.get_entry("claude", "Claude Haiku 4.5").rates.as_dict()
+    assert haiku["has_off_peak"] is False
+
+    # Direct scenarios may still price any supported destination, including unlisted
+    # ones and identity routes.
+    unlisted = simulate_model_routing(
+        filtered,
+        source_model="Claude Haiku 4.5",
+        role="all",
+        destination_model="Claude Sonnet 4.6",
+    )
+    assert unlisted["ok"] is True
+    assert unlisted["routed"]["total_tokens"] == 2_000_000
+    identity = simulate_model_routing(
+        filtered,
+        source_model="Claude Haiku 4.5",
+        role="all",
+        destination_model="Claude Haiku 4.5",
+    )
+    assert identity["ok"] is True
+    assert identity["is_identity"] is True
+    assert identity["savings_usd"] == 0.0
+
+
+def test_listed_models_empty_window_has_no_sources_or_destinations():
+    from datetime import datetime, timezone
+
+    from src.parsers import aggregator
+
+    old = _session(
+        "claude-code",
+        "old-1",
+        "Claude Opus 4.6",
+        uncached_input=1_000_000,
+        created_at="2026-10-01T09:00:00Z",
+        usage_events=[
+            _event("claude-opus-4-6", uncached_input=1_000_000, timestamp="2026-10-01T09:00:00Z"),
+        ],
+    )
+    filtered = aggregator._filter_sessions_between(
+        [old],
+        datetime(2026, 12, 1, tzinfo=timezone.utc),
+        datetime(2026, 12, 10, tzinfo=timezone.utc),
+    )
+    assert filtered == []
+    assert list_simulation_models(filtered) == {"source_models": [], "destination_models": []}
+    assert list_simulation_models(None) == {"source_models": [], "destination_models": []}
+
+
+def _unpriced_source_usage() -> list[dict]:
+    return [
+        _session(
+            "antigravity", "agy-unpriced", "partner-custom-v1", uncached_input=900_000,
+            cost_available=False, pricing_status="unknown",
+        ),
+        _session(
+            "antigravity", "agy-reported", "partner-custom-v1", uncached_input=100_000,
+            reported_cost_usd=2.0, cost_cached_usd=2.0, cost_source="reported",
+            pricing_status="reported",
+        ),
+        _session("codex", "codex-same-name", "partner-custom-v1", uncached_input=50_000,
+                 reported_cost_usd=9.0, cost_cached_usd=9.0, cost_source="reported",
+                 pricing_status="reported"),
+        _session("claude-code", "sonnet-1", "Claude Sonnet 4.6", uncached_input=500_000),
+    ]
+
+
+def test_provider_qualified_unpriced_source_without_reported_cost_is_insufficient():
+    usage = [row for row in _unpriced_source_usage() if row["id"] == "agy-unpriced" or row["tool"] == "claude-code"]
+    options = list_simulation_models(usage)
+    source_key = next(m["key"] for m in options["source_models"] if m["canonical_model"] == "partner-custom-v1")
+    assert source_key == "antigravity|partner-custom-v1"
+
+    result = simulate_model_routing(
+        usage, source_model=source_key, destination_model="claude|Claude Sonnet 4.6", parents={}
+    )
+    assert result["ok"] is False
+    assert result["status"] == "insufficient_input"
+    assert result["reasons"] == ["unknown_source_price"]
+
+
+def test_provider_qualified_unpriced_source_with_reported_cost_routes_per_provider():
+    usage = _unpriced_source_usage()
+    result = simulate_model_routing(
+        usage,
+        source_model="antigravity|partner-custom-v1",
+        destination_model="claude|Claude Sonnet 4.6",
+        parents={},
+    )
+    assert result["ok"] is True
+    # Only the Antigravity reported-cost usage is routed; the Codex model of the same bare name is not merged in.
+    assert result["routed"]["total_tokens"] == 100_000
+    assert result["routed"]["baseline_cost_usd"] == pytest.approx(2.0)
+    assert result["excluded"]["by_reason"]["unknown_source_price"]["total_tokens"] == 900_000

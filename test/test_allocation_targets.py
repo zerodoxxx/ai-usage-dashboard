@@ -314,14 +314,18 @@ function samplePayload() {
 const scenarios = {
   defaultHaiku() {
     const h = createHarness();
+    const draws = () => h.htmlWrites.filter((w) => w.id === 'sparkline-haiku').length;
     h.window.DashboardCharts.updateCharts(samplePayload(), { tool: 'all' });
+    assert.equal(draws(), 1, 'update should draw the allocation card once');
     assert.equal(h.mounts['card-haiku-label'].textContent, 'Haiku share');
     assert.equal(h.mounts['readout-haiku'].textContent, '65.0%');
     assert.equal(h.mounts['card-haiku-subtext'].textContent, 'Of all Claude tokens, within the 60–70% target');
     assert.match(h.mounts['sparkline-haiku'].innerHTML, /class="spark-band" y="9\.80".* height="2\.10"/);
 
     // Cache toggle still works with default Haiku target: (130-20) / ((130-20)+(70-40)) = 110 / 140 = 78.6%
+    const before = draws();
     h.mounts['haiku-basis'].fire('click', { target: h.basisButtons[1] });
+    assert.equal(draws() - before, 1, 'basis click should draw the allocation card once');
     assert.equal(h.mounts['readout-haiku'].textContent, '78.6%');
     assert.equal(h.mounts['card-haiku-subtext'].textContent, 'Of Claude tokens without cache reads, above the 60–70% target');
   },
@@ -446,6 +450,31 @@ const scenarios = {
     h1.mounts['allocation-max-input'].value = '120';
     h1.mounts['allocation-target-form'].fire('submit');
     assert.equal(h1.mounts['allocation-target-error'].hidden, false);
+  },
+
+  blankPercentages() {
+    const h = createHarness({ storedRaw: JSON.stringify({ preset: 'haiku', models: [], minPct: 60, maxPct: 70 }) });
+    h.window.DashboardCharts.updateCharts(samplePayload(), { tool: 'all' });
+    const before = h.stored.get('aiud.allocationTarget');
+
+    // Blank or whitespace-only min/max are rejected with a visible error and the saved band is untouched
+    const blankCases = [['', '70'], ['60', ''], ['', ''], ['   ', '70'], ['60', '\t']];
+    for (const [min, max] of blankCases) {
+      h.mounts['allocation-min-input'].value = min;
+      h.mounts['allocation-max-input'].value = max;
+      h.mounts['allocation-target-form'].fire('submit');
+      assert.equal(h.mounts['allocation-target-error'].hidden, false, `expected error for min=${JSON.stringify(min)} max=${JSON.stringify(max)}`);
+      assert.ok(h.mounts['allocation-target-error'].textContent.length > 0);
+      assert.equal(h.stored.get('aiud.allocationTarget'), before);
+      assert.equal(h.mounts['readout-haiku'].textContent, '65.0%');
+    }
+
+    // Literal 0 is a valid bound and gets saved
+    h.mounts['allocation-min-input'].value = '0';
+    h.mounts['allocation-max-input'].value = '70';
+    h.mounts['allocation-target-form'].fire('submit');
+    assert.equal(h.mounts['allocation-target-error'].hidden, true);
+    assert.equal(JSON.parse(h.stored.get('aiud.allocationTarget')).minPct, 0);
   },
 
   rerenderOnFilter() {
@@ -624,6 +653,10 @@ def test_reset_restores_haiku_default() -> None:
 
 def test_invalid_data_and_corrupt_storage_resilience() -> None:
     _run_node("invalidData")
+
+
+def test_blank_percentage_inputs_rejected_and_literal_zero_accepted() -> None:
+    _run_node("blankPercentages")
 
 
 def test_rerender_on_filter_and_disclosure_accessibility() -> None:

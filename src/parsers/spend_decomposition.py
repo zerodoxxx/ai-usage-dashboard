@@ -197,33 +197,29 @@ def _aggregate_period_models(
     return merged, any_unpriced
 
 
+def _effective_write_rates(rates: PricingRates) -> tuple[float, float, float, float]:
+    """Return (generic write, generic creation, 5m, 1h) rates as pricing.py bills them.
+
+    An absent rate falls back through the same chain as ``_calculate_with_rates``
+    and finally to the effective ``uncached_input`` rate; an explicit 0.0 is kept.
+    """
+    fallback = rates.uncached_input
+    generic_write = rates.cache_write if rates.cache_write is not None else rates.cache_creation
+    generic_creation = rates.cache_creation if rates.cache_creation is not None else rates.cache_write
+    write_5m = rates.cache_write_5m if rates.cache_write_5m is not None else generic_write
+    write_1h = rates.cache_write_1h if rates.cache_write_1h is not None else generic_creation
+    return tuple(  # type: ignore[return-value]
+        float(fallback if rate is None else rate) for rate in (generic_write, generic_creation, write_5m, write_1h)
+    )
+
+
 def _default_write_rate(rates: PricingRates) -> float:
-    for candidate in (
-        rates.cache_write,
-        rates.cache_creation,
-        rates.cache_write_5m,
-        rates.cache_write_1h,
-    ):
-        if candidate is not None:
-            return float(candidate)
-    return 0.0
+    return _effective_write_rates(rates)[0]
 
 
 def _write_rate_bounds(rates: PricingRates) -> tuple[float, float, float]:
-    default_rate = _default_write_rate(rates)
-    candidates = [
-        float(val)
-        for val in (
-            rates.cache_write,
-            rates.cache_creation,
-            rates.cache_write_5m,
-            rates.cache_write_1h,
-        )
-        if val is not None
-    ]
-    if not candidates:
-        return 0.0, 0.0, 0.0
-    return default_rate, min(candidates), max(candidates)
+    candidates = _effective_write_rates(rates)
+    return candidates[0], min(candidates), max(candidates)
 
 
 def _cost_for_rates(

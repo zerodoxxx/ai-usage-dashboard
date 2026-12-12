@@ -398,7 +398,6 @@
     const form = byId('allocation-target-form');
     const resetBtn = byId('allocation-target-reset');
     const cancelBtn = byId('allocation-target-cancel');
-    const basisGroup = byId('haiku-basis');
 
     if (toggle && panel) {
       toggle.addEventListener('click', () => {
@@ -433,16 +432,7 @@
         if (toggle && typeof toggle.focus === 'function') toggle.focus();
       });
     }
-
-    if (basisGroup) {
-      const syncBasis = () => render(lastPayload);
-      basisGroup.addEventListener('click', syncBasis);
-      basisGroup.addEventListener('keydown', (event) => {
-        if (event && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
-          syncBasis();
-        }
-      });
-    }
+    // Basis toggles are owned by charts.js (setHaikuBasis), which forces one allocation render.
   }
 
   function init() {

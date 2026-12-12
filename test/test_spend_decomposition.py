@@ -11,7 +11,7 @@ from src.parsers.aggregator import (
 )
 from src.parsers.contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession
 from src.parsers.spend_decomposition import decompose_spend
-from src.pricing import PRICING_CATALOG, calculate_cost_strict
+from src.pricing import PRICING_CATALOG, PricingCatalog, PricingEntry, PricingRates, calculate_cost_strict
 
 COMPONENT_KEYS = (
     "sessions",
@@ -55,8 +55,9 @@ def _known_model_row(
     call_count: int = 1,
     session_count: int = 1,
     timestamp: str | None = None,
+    catalog: PricingCatalog | None = None,
 ) -> dict[str, object]:
-    resolved = PRICING_CATALOG.resolve(model, provider, timestamp=timestamp)
+    resolved = (catalog or PRICING_CATALOG).resolve(model, provider, timestamp=timestamp)
     assert resolved.status == "known", f"expected known model for {model}/{provider}"
     cost = calculate_cost_strict(
         model,
@@ -68,6 +69,7 @@ def _known_model_row(
         cache_write_5m=cache_write_5m,
         cache_write_1h=cache_write_1h,
         timestamp=timestamp,
+        catalog=catalog,
     )
     total_input = uncached_input + cached_input + cache_write
     total_tokens = total_input + output
@@ -276,6 +278,54 @@ def test_isolates_caching_reads_and_writes():
     for k in COMPONENT_KEYS:
         if k != "caching":
             assert res_ttl["components"][k] == 0.0
+
+
+_SPARSE_BASE = {"uncached_input": 2.0, "cached_input": 0.2, "output": 10.0}
+
+
+@pytest.mark.parametrize(
+    ("write_rates", "writes", "expected_write_rate"),
+    [
+        pytest.param({}, {"cache_write": 100_000}, 2.0, id="generic-missing-uses-uncached"),
+        pytest.param({"cache_write": 0.0}, {"cache_write": 100_000}, 0.0, id="generic-explicit-zero"),
+        pytest.param({"cache_write_5m": 2.5}, {"cache_write_5m": 100_000}, 2.5, id="5m-explicit"),
+        pytest.param({"cache_write_5m": 2.5}, {"cache_write_1h": 100_000}, 2.0, id="1h-missing-uses-uncached"),
+        pytest.param({"cache_write_1h": 4.0}, {"cache_write_5m": 100_000}, 2.0, id="5m-missing-uses-uncached"),
+        pytest.param({"cache_write_1h": 0.0}, {"cache_write_1h": 100_000}, 0.0, id="1h-explicit-zero"),
+    ],
+)
+def test_missing_write_price_falls_back_to_uncached_input_like_pricing(write_rates, writes, expected_write_rate):
+    catalog = PricingCatalog(
+        [PricingEntry("codex", "sparse-write-model", PricingRates(**_SPARSE_BASE, **write_rates))]
+    )
+    p_mod = _known_model_row(
+        "sparse-write-model", "codex", uncached_input=800_000, output=200_000, call_count=10, catalog=catalog
+    )
+    c_mod = _known_model_row(
+        "sparse-write-model",
+        "codex",
+        uncached_input=300_000,
+        cached_input=400_000,
+        output=200_000,
+        call_count=10,
+        cache_write=max(writes.values()),
+        catalog=catalog,
+        **{k: v for k, v in writes.items() if k != "cache_write"},
+    )
+    # Reads save 400k*(2.0-0.2); writes cost expected_write_rate instead of the 2.0 baseline.
+    expected = -400_000 * (2.0 - 0.2) / 1e6 + 100_000 * (expected_write_rate - 2.0) / 1e6
+    forward = decompose_spend(
+        _summary(1, 10, 1_000_000, float(p_mod["est_cost_cached_usd"])),
+        _summary(1, 10, 1_000_000, float(c_mod["est_cost_cached_usd"])),
+        [p_mod],
+        [c_mod],
+        catalog=catalog,
+    )
+    assert forward["components"]["caching"] == pytest.approx(expected, abs=1e-6)
+    assert forward["components"]["other"] == 0.0
+    assert round(sum(forward["components"].values()), 6) == round(
+        float(c_mod["est_cost_cached_usd"]) - float(p_mod["est_cost_cached_usd"]), 6
+    )
 
 
 def test_isolates_rate_tier_deepseek_peak_to_off_peak():

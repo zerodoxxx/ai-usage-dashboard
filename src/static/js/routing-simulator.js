@@ -32,8 +32,11 @@
     ambiguous_destination_model: 'Destination model matches multiple providers; choose a provider-qualified model.',
     missing_lineage: 'Driver and subagent lineage is unavailable for this dataset. Try All roles.',
     stripped_mixed_model_sessions: 'Role filtering is unavailable for stripped mixed-model sessions. Try All roles.',
-    unknown_source_price: 'Source usage lacks a catalog rate and reported cost, so baseline spend cannot be estimated.',
+    unknown_source_price: 'The selected source model has no catalog rate and no reported cost, so savings cannot be estimated for it.',
     invalid_role: 'Selected role must be All roles, Driver, or Subagent.',
+    unknown_price: 'Some other usage lacks a catalog rate or reported cost and was excluded.',
+    unknown_lineage: 'Some sessions have unknown driver/subagent lineage and were excluded.',
+    no_matching_usage: 'No usage matched the selected source model and role.',
   };
 
   const EXCLUDED_REASON_LABELS = {
@@ -388,7 +391,7 @@
       if (sources.length === 0) {
         setStatus('No model usage recorded in this filter.');
       } else if (destinations.length === 0) {
-        setStatus('No priced destination models are available in the catalog.');
+        setStatus('Observed models in this filter have no catalog rates, so there are no priced destination models to route to.');
       } else {
         setStatus('');
       }
@@ -413,7 +416,9 @@
   function formatReasons(reasons) {
     const list = Array.isArray(reasons) ? reasons.filter(Boolean) : [];
     if (!list.length) return 'Unable to run simulation with the selected inputs.';
-    return list.map((reason) => REASON_MESSAGES[reason] || String(reason)).join(' ');
+    return list
+      .map((reason) => REASON_MESSAGES[reason] || `${String(reason).replace(/_/g, ' ')}.`)
+      .join(' ');
   }
 
   function buildExcludedHtml(result) {
@@ -463,6 +468,21 @@
     return String(fallback || 'unknown');
   }
 
+  function selectedUnpricedSource(result) {
+    const requested = result && result.source && result.source.input_model;
+    const value = String(requested || (el.source ? el.source.value : '') || '');
+    const sources = Array.isArray(state.options && state.options.source_models)
+      ? state.options.source_models
+      : [];
+    const match = sources.find((item) => sourceOptionValue(item) === value);
+    return match && match.priced === false ? match : null;
+  }
+
+  function hasNoRoutedUsage(result) {
+    const reasons = Array.isArray(result.reasons) ? result.reasons : [];
+    return result.status === 'no_matching_usage' || reasons.includes('no_matching_usage');
+  }
+
   function renderSimulationResult(result) {
     if (!el.results) return;
     if (!result || typeof result !== 'object') {
@@ -491,12 +511,20 @@
     const untouched = result.untouched && typeof result.untouched === 'object' ? result.untouched : {};
     const excludedHtml = buildExcludedHtml(result);
 
-    if (result.status === 'no_matching_usage') {
-      const untouchedText = Number(result.baseline_cost_usd || 0) > 0
-        ? ` Untouched view spend remains ${formatUsdSmart(result.baseline_cost_usd)}.`
-        : '';
+    if (hasNoRoutedUsage(result)) {
+      let message;
+      const unpricedSource = selectedUnpricedSource(result);
+      if (unpricedSource) {
+        message = `${modelDisplayLabel(unpricedSource, sourceLabel)} has no catalog rate, and no usage with a reported cost matched, so savings cannot be estimated for it.`;
+      } else {
+        const untouchedKind = result.cost_complete === false ? 'Untouched priced spend' : 'Untouched view spend';
+        const untouchedText = Number(result.baseline_cost_usd || 0) > 0
+          ? ` ${untouchedKind} remains ${formatUsdSmart(result.baseline_cost_usd)}.`
+          : '';
+        message = `No matching usage for ${sourceLabel} (${roleLabel}) in the current filter.${untouchedText}`;
+      }
       el.results.innerHTML = `
-        <p class="comparison__empty" style="padding: 8px 0;">No matching usage for ${escapeHtml(sourceLabel)} (${escapeHtml(roleLabel)}) in the current filter.${escapeHtml(untouchedText)}</p>
+        <p class="comparison__empty" style="padding: 8px 0;">${escapeHtml(message)}</p>
         ${excludedHtml}
       `;
       el.results.hidden = false;

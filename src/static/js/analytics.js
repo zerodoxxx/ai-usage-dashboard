@@ -13,6 +13,12 @@
     '7d_run_rate': '7-day daily average',
     '24h_run_rate': '24-hour daily average',
   };
+  // Rolling presets compare two adjacent elapsed windows, so calendar spans would overlap.
+  const ROLLING_WINDOW_NAMES = {
+    '24h_run_rate': '24 hours',
+    '7d_run_rate': '7 days',
+    '30d_run_rate': '30 days',
+  };
   const DECOMPOSITION_COMPONENTS = [
     { key: 'sessions', label: 'Sessions' },
     { key: 'calls_per_session', label: 'Calls / session' },
@@ -71,6 +77,11 @@
     if (startDate === endDate) return formatDay(startDate);
     const includeYear = startMatch[1] !== endMatch[1];
     return `${formatDay(startDate, includeYear)} – ${formatDay(endDate, includeYear)}`;
+  }
+
+  function rollingWindowLabels(analytics) {
+    const name = ROLLING_WINDOW_NAMES[analytics?.projection_basis];
+    return name ? { current: `Last ${name}`, previous: `Prior ${name}` } : null;
   }
 
   function signedCount(value) {
@@ -230,18 +241,23 @@
     const details = analytics && typeof analytics === 'object' ? analytics : {};
     const comparison = details.comparison;
     const comparisonState = ctx && ctx.comparisonState;
-    renderSpendDrivers(comparison, ctx);
+    renderSpendDrivers(comparison, ctx, rollingWindowLabels(details));
 
     const current = comparison?.current || {};
     const previous = comparison?.previous || {};
     const delta = comparison?.delta || {};
     const changePct = comparison?.change_pct || {};
-    const currentRange = formatDateRange(current.start_date, current.end_date);
-    const previousRange = formatDateRange(previous.start_date, previous.end_date);
+    const rolling = comparison ? rollingWindowLabels(details) : null;
+    const currentRange = rolling ? '' : formatDateRange(current.start_date, current.end_date);
+    const previousRange = rolling ? '' : formatDateRange(previous.start_date, previous.end_date);
+    const currentHeading = rolling ? rolling.current : 'Current';
+    const previousHeading = rolling ? rolling.previous : 'Previous';
 
     if (ctx.comparisonSubtitle) {
       if (comparison) {
-        if (currentRange && previousRange) {
+        if (rolling) {
+          ctx.comparisonSubtitle.textContent = `${rolling.current} vs ${rolling.previous}`;
+        } else if (currentRange && previousRange) {
           ctx.comparisonSubtitle.textContent = `${currentRange} compared with the ${comparison.label} (${previousRange})`;
         } else if (previousRange) {
           ctx.comparisonSubtitle.textContent = `Compared with the ${comparison.label} (${previousRange})`;
@@ -333,7 +349,9 @@
       || Number(previous.call_count || 0) > 0
       || Number(previous.session_count || 0) > 0
     );
-    const captionText = currentRange && previousRange
+    const captionText = rolling
+      ? `${rolling.current} compared with ${rolling.previous}`
+      : currentRange && previousRange
       ? `Current period (${currentRange}) compared with ${comparison.label} (${previousRange})`
       : 'Current period compared with the previous period';
 
@@ -344,8 +362,8 @@
           <thead>
             <tr>
               <th scope="col">Metric</th>
-              <th scope="col" class="cell-right">Current${currentRange ? `<span class="comparison__range">${escapeHtml(currentRange)}</span>` : ''}</th>
-              <th scope="col" class="cell-right">Previous${previousRange ? `<span class="comparison__range">${escapeHtml(previousRange)}</span>` : ''}</th>
+              <th scope="col" class="cell-right">${escapeHtml(currentHeading)}${currentRange ? `<span class="comparison__range">${escapeHtml(currentRange)}</span>` : ''}</th>
+              <th scope="col" class="cell-right">${escapeHtml(previousHeading)}${previousRange ? `<span class="comparison__range">${escapeHtml(previousRange)}</span>` : ''}</th>
               <th scope="col" class="cell-right">Change</th>
             </tr>
           </thead>
@@ -369,10 +387,6 @@
     // Costs come from the API rounded to millionths of a dollar.
     const micros = Math.round(Math.abs(amount) * 1e6);
     return Math.sign(amount) * Math.round(micros / (10 ** (6 - precision))) / (10 ** precision);
-  }
-
-  function displayedCostUnits(formatted) {
-    return Math.round(Number(formatted.replace(/[$,]/g, '')) * DISPLAY_UNITS_PER_DOLLAR);
   }
 
   function roundedDriverUnits(delta) {
@@ -445,8 +459,9 @@
     )
       ? 2
       : currencyPrecision(deltaCost);
-    const scale = 10 ** targetPrecision;
-    const rounded = Math.sign(deltaCost) * Math.round(Math.abs(deltaCost) * scale);
+    // Round from integer micros so half-cent boundaries don't depend on float error.
+    const micros = Math.round(Math.abs(deltaCost) * 1e6);
+    const rounded = Math.sign(deltaCost) * Math.round(micros / (10 ** (6 - targetPrecision)));
     return rounded * (targetPrecision === 2 ? DISPLAY_UNITS_PER_CENT : 1);
   }
 
@@ -523,11 +538,13 @@
       </div>`;
   }
 
-  function renderSpendDrivers(comparison, ctx) {
+  function renderSpendDrivers(comparison, ctx, rolling = null) {
     const { driversSubtitle: subtitle, driversContent: content, comparisonState } = ctx;
     if (!content) return;
     if (subtitle) {
-      if (comparison) {
+      if (comparison && rolling) {
+        subtitle.textContent = `Change in estimated cost by model: ${rolling.current} vs ${rolling.previous}`;
+      } else if (comparison) {
         subtitle.textContent = `Change in estimated cost by model, compared with the ${comparison.label}`;
       } else if (comparisonState === 'loading') {
         subtitle.textContent = 'Comparing spend by model…';
@@ -567,7 +584,7 @@
     const decompositionHtml = buildSpendDecompositionHtml(comparison);
     const currentTotal = formatCurrency(comparison.current?.cost_cached_usd);
     const previousTotal = formatCurrency(comparison.previous?.cost_cached_usd);
-    const target = displayedCostUnits(currentTotal) - displayedCostUnits(previousTotal);
+    const target = decompositionTargetUnits(comparison);
     const top = rows.slice(0, DRIVER_LIMIT)
       .filter((row) => Math.abs(row.delta) >= DRIVER_MIN_CHANGE && roundedDriverUnits(row.delta).amount !== 0);
     if (!top.length && !target) {
