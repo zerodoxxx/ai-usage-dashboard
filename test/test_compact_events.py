@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import sys
+from array import array
+from base64 import b64decode, b64encode
 from datetime import datetime, timezone
 
 import pytest
@@ -143,3 +147,92 @@ def test_compact_events_behave_as_a_sequence(monkeypatch) -> None:
     for outside in (count, -count - 1):
         with pytest.raises(IndexError):
             events[outside]
+
+
+def test_private_cache_round_trip_rebinds_prices_and_preserves_event_data(monkeypatch) -> None:
+    events = _serialize(monkeypatch, compact=True, reported=True)["usage_events"]
+    catalog = aggregator.PRICING_CATALOG
+    encoded = json.dumps(events._cache_state(catalog, catalog.version), allow_nan=False)
+    assert "source_hash" not in encoded
+    rebound_catalog = object()
+    rebound_version = 99
+    loaded = CompactUsageEvents._from_cache_state(json.loads(encoded), rebound_catalog, rebound_version)
+
+    assert len(loaded) == len(events)
+    assert any("_priced_cost" in event for event in events)
+    for original, restored in zip(events, loaded, strict=True):
+        if "_priced_cost" in original:
+            _, _, cost_time, cost = original["_priced_cost"]
+            original["_priced_cost"] = (rebound_catalog, rebound_version, cost_time, cost)
+        assert restored == original
+
+
+def test_only_unsliced_events_with_current_price_memos_can_be_cached(monkeypatch) -> None:
+    events = _serialize(monkeypatch, compact=True)["usage_events"]
+    catalog = aggregator.PRICING_CATALOG
+    with pytest.raises(ValueError):
+        events.select(range(len(events)))._cache_state(catalog, catalog.version)
+    with pytest.raises(ValueError):
+        events._cache_state(object(), catalog.version)
+    with pytest.raises(ValueError):
+        events._cache_state(catalog, catalog.version + 1)
+
+    unmemoized = CompactUsageEvents.from_state(events.to_state())
+    packed = unmemoized._cache_state(catalog, catalog.version)
+    restored = CompactUsageEvents._from_cache_state(packed, catalog, catalog.version)
+    assert list(restored) == [
+        {key: value for key, value in event.items() if key != "_priced_cost"} for event in events
+    ]
+
+
+def test_private_cache_rejects_inconsistent_columns(monkeypatch) -> None:
+    events = _serialize(monkeypatch, compact=True)["usage_events"]
+    catalog = aggregator.PRICING_CATALOG
+    packed = events._cache_state(catalog, catalog.version)
+    ints = array("q")
+    ints.frombytes(b64decode(packed["ints"]))
+    ints[11] |= 1 << 20
+    for changes in (
+        {"byteorder": "big" if sys.byteorder == "little" else "little"},
+        {"count": len(events) + 1},
+        {"ints": "not-valid-base64!"},
+        {"ints": b64encode(ints.tobytes()).decode("ascii")},
+        {"floats": b64encode(b"\x00").decode("ascii")},
+        {"models": [True] * len(events)},
+        {"reported": [[len(events), [1.0, 2.0, 3.0]]]},
+        {"selection": [0]},
+    ):
+        with pytest.raises(ValueError):
+            CompactUsageEvents._from_cache_state(packed | changes, catalog, catalog.version)
+
+
+def test_packing_refuses_memos_from_different_revisions() -> None:
+    catalog = object()
+    cost = {"cost_cached_usd": 1.0, "cost_uncached_usd": 2.0, "savings_usd": 1.0}
+    rows = [({"_priced_cost": (catalog, version, None, cost)}, 1, None, None) for version in (1, 2)]
+    with pytest.raises(ValueError, match="pricing context"):
+        CompactUsageEvents.pack(rows, fallback_time=None)
+
+
+@pytest.mark.parametrize(
+    ("column", "bad_value"), [(0, float("inf")), (1, float("inf")), (2, float("nan")), (5, float("inf"))],
+)
+def test_private_cache_rejects_nonfinite_active_float_columns(monkeypatch, column, bad_value) -> None:
+    events = _serialize(monkeypatch, compact=True)["usage_events"]
+    catalog = aggregator.PRICING_CATALOG
+    packed = events._cache_state(catalog, catalog.version)
+    floats = array("d")
+    floats.frombytes(b64decode(packed["floats"]))
+    floats[column] = bad_value
+    corrupted = packed | {"floats": b64encode(floats.tobytes()).decode("ascii")}
+    with pytest.raises(ValueError, match="nonfinite"):
+        CompactUsageEvents._from_cache_state(corrupted, catalog, catalog.version)
+
+
+def test_private_cache_rejects_nonfinite_reported_costs(monkeypatch) -> None:
+    events = _serialize(monkeypatch, compact=True, reported=True)["usage_events"]
+    catalog = aggregator.PRICING_CATALOG
+    packed = events._cache_state(catalog, catalog.version)
+    corrupted = packed | {"reported": [[0, [float("nan"), None, None]]]}
+    with pytest.raises(ValueError, match="nonfinite"):
+        CompactUsageEvents._from_cache_state(corrupted, catalog, catalog.version)

@@ -7,7 +7,11 @@ import argparse
 import sys
 import threading
 import webbrowser
+from collections.abc import Callable
+from http.client import HTTPConnection, HTTPException
+from inspect import signature
 from pathlib import Path
+from time import monotonic
 
 # Ensure project root is in Python sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -17,10 +21,22 @@ if str(PROJECT_ROOT) not in sys.path:
 import uvicorn  # noqa: E402
 
 
+def _browser_host(host: str) -> str:
+    if host == "0.0.0.0":
+        return "127.0.0.1"
+    if host == "::":
+        return "::1"
+    return host
+
+
+def _dashboard_url(host: str, port: int) -> str:
+    authority = f"[{host}]" if ":" in host else host
+    return f"http://{authority}:{port}"
+
+
 def print_banner(host: str, port: int, reload: bool, auto_open: bool, display_host: str | None = None) -> None:
     """Print an attractive, informative startup banner to the console."""
-    target_host = display_host or ("127.0.0.1" if host in ("0.0.0.0", "::") else host)
-    url = f"http://{target_host}:{port}"
+    url = _dashboard_url(display_host or _browser_host(host), port)
     cyan = "\033[96m"
     green = "\033[92m"
     yellow = "\033[93m"
@@ -78,23 +94,77 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def _healthy(host: str, port: int, timeout: float) -> bool:
+    connection = HTTPConnection(host, port, timeout=timeout)
+    try:
+        connection.request("GET", "/api/health", headers={"Connection": "close"})
+        with connection.getresponse() as response:
+            return response.status == 200
+    except (OSError, HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def _open_when_ready(
+    host: str, port: int, stop: threading.Event, *,
+    listening: Callable[[], bool] | None = None, timeout: float = 60.0,
+) -> None:
+    deadline = monotonic() + timeout
+    delay = 0.02
+    while not stop.is_set() and (remaining := deadline - monotonic()) > 0:
+        if (listening is None or listening()) and _healthy(host, port, min(0.25, remaining)):
+            if stop.is_set():
+                return
+            try:
+                webbrowser.open(_dashboard_url(host, port))
+            except Exception as exc:
+                print(f"Warning: Failed to launch browser: {exc}")
+            return
+        stop.wait(min(delay, max(0, deadline - monotonic())))
+        delay = min(delay * 2, 0.25)
+
+
+def _start_browser_waiter(
+    host: str, port: int, stop: threading.Event, *, listening: Callable[[], bool] | None = None,
+) -> None:
+    threading.Thread(
+        target=_open_when_ready, args=(host, port, stop), kwargs={"listening": listening}, daemon=True,
+    ).start()
+
+
+def _serve_with_browser(host: str, port: int, *, reload_enabled: bool, display_host: str) -> None:
+    config = uvicorn.Config("src.app:app", host=host, port=port, reload=reload_enabled)
+    server = uvicorn.Server(config)
+    stop = threading.Event()
+    try:
+        if config.should_reload or config.workers > 1:
+            from uvicorn.supervisors import ChangeReload, Multiprocess
+
+            supervisor = ChangeReload if config.should_reload else Multiprocess
+            # Newer Uvicorn worker supervisors construct their own server.
+            options = {"target": server.run} if "target" in signature(supervisor).parameters else {}
+            # Reserve the port before polling. The supervisor passes it to its server process.
+            with config.bind_socket() as listener:
+                _start_browser_waiter(display_host, port, stop)
+                supervisor(config, sockets=[listener], **options).run()
+        else:
+            # Wait for Uvicorn to bind the port so a conflicting process cannot pass health.
+            _start_browser_waiter(display_host, port, stop, listening=lambda: server.started)
+            server.run()
+            if not server.started:
+                raise SystemExit(3)  # Uvicorn's startup failure exit status.
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+
+
 def main() -> None:
     """Run the server."""
     args = parse_args()
     reload_enabled = not args.no_reload
-    display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
-    dashboard_url = f"http://{display_host}:{args.port}"
-
-    if args.open:
-        def _open_tab() -> None:
-            try:
-                webbrowser.open(dashboard_url)
-            except Exception as exc:
-                print(f"Warning: Failed to launch browser: {exc}")
-
-        timer = threading.Timer(0.8, _open_tab)
-        timer.daemon = True
-        timer.start()
+    display_host = _browser_host(args.host)
 
     print_banner(
         host=args.host,
@@ -104,12 +174,10 @@ def main() -> None:
         display_host=display_host,
     )
 
-    uvicorn.run(
-        "src.app:app",
-        host=args.host,
-        port=args.port,
-        reload=reload_enabled,
-    )
+    if args.open:
+        _serve_with_browser(args.host, args.port, reload_enabled=reload_enabled, display_host=display_host)
+    else:
+        uvicorn.run("src.app:app", host=args.host, port=args.port, reload=reload_enabled)
 
 
 if __name__ == "__main__":

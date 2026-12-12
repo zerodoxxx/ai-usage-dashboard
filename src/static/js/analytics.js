@@ -180,7 +180,6 @@
    * @param {object} ctx element refs + selectedRangeLabel
    */
   function updateAnalytics(analytics, summary, ctx) {
-    const { formatCompactNumber } = window.DashboardUtils;
     const details = analytics && typeof analytics === 'object' ? analytics : {};
     const totals = summary && typeof summary === 'object' ? summary : {};
 
@@ -193,12 +192,6 @@
     }
     if (ctx.analyticsActiveDays) {
       ctx.analyticsActiveDays.textContent = Number(details.active_days || 0).toLocaleString();
-    }
-    if (ctx.analyticsAvgCost) {
-      ctx.analyticsAvgCost.textContent = formatCurrency(details.avg_cost_per_session_usd);
-    }
-    if (ctx.analyticsAvgTokens) {
-      ctx.analyticsAvgTokens.textContent = formatCompactNumber(Math.round(Number(details.avg_tokens_per_session || 0)));
     }
     if (ctx.analyticsMonthlyProjection) {
       const projectionAmount = details.projection_basis === 'current_month_run_rate'
@@ -223,14 +216,28 @@
         : 'No daily usage yet';
     }
 
-    renderTopSessions(
-      ctx.topSessionsTableBody,
-      details.top_sessions || [],
-      formatCurrency,
-      ctx.timezone,
-    );
-
+    updateSessionGroups(details, ctx);
     updateComparison(details, ctx);
+  }
+
+  function updateSessionGroups(details, ctx) {
+    const { formatCompactNumber } = window.DashboardUtils;
+    const { sessionGroupsState, topSessionsTableBody } = ctx;
+    const pending = sessionGroupsState === 'loading' || sessionGroupsState === 'error';
+    if (ctx.analyticsAvgCost) {
+      ctx.analyticsAvgCost.textContent = pending ? '–' : formatCurrency(details.avg_cost_per_session_usd);
+    }
+    if (ctx.analyticsAvgTokens) {
+      ctx.analyticsAvgTokens.textContent = pending
+        ? '–'
+        : formatCompactNumber(Math.round(Number(details.avg_tokens_per_session || 0)));
+    }
+    if (pending && topSessionsTableBody) {
+      const label = sessionGroupsState === 'error' ? "Couldn't load session details" : 'Loading session details…';
+      topSessionsTableBody.innerHTML = `<tr><td colspan="5" class="empty-state">${label}</td></tr>`;
+    } else {
+      renderTopSessions(topSessionsTableBody, details.top_sessions, formatCurrency, ctx.timezone);
+    }
   }
 
   /**
@@ -739,5 +746,6 @@
   window.DashboardAnalytics = {
     updateAnalytics,
     updateComparison,
+    updateSessionGroups,
   };
 })();

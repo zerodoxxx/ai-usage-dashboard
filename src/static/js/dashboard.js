@@ -47,6 +47,9 @@
   let committedUsage = null;
   // The dashboard never downloads the full sessions list; the Sessions tab pages its own.
   const USAGE_VIEW = 'summary';
+  const INSIGHTS_DEFER = ['comparison', 'session_groups'];
+  const BILL_DEFER = ['heatmap', ...INSIGHTS_DEFER];
+  const SESSION_GROUP_FIELDS = ['avg_cost_per_session_usd', 'avg_tokens_per_session', 'top_sessions'];
   const BILL_SUBSET_FIELDS = [
     'summary',
     'models',
@@ -64,7 +67,7 @@
   let insightsController = null;
   let insightsFetchState = null;
   let committedSnapshotId = 0;
-  const deferredErrors = { heatmap: false, comparison: false };
+  const deferredErrors = { heatmap: false, insights: false };
 
   function usageValidatorKey(request) {
     return JSON.stringify([request.tool, request.timeRange, request.start, request.end, USAGE_VIEW]);
@@ -80,10 +83,13 @@
 
   function committedDeferForData(data) {
     const deferred = deferredSections(data);
-    if (deferred.includes('heatmap') && deferred.includes('comparison')) return ['heatmap', 'comparison'];
-    if (deferred.includes('comparison')) return ['comparison'];
-    if (deferred.includes('heatmap')) return ['heatmap'];
-    return null;
+    const sections = BILL_DEFER.filter((section) => deferred.includes(section));
+    return sections.length > 0 ? sections : null;
+  }
+
+  function needsDeferredInsights(data) {
+    const deferred = deferredSections(data);
+    return INSIGHTS_DEFER.some((section) => deferred.includes(section));
   }
 
   function normalizeDeferList(defer) {
@@ -95,6 +101,12 @@
     return deepEqual(normalizeDeferList(a), normalizeDeferList(b));
   }
 
+  function supportedUsageDefer(defer) {
+    if (!defer || window.DashboardApi?.supportsSessionGroupDeferral?.() !== false) return defer;
+    const legacy = defer.filter((section) => section !== 'session_groups');
+    return legacy.length > 0 ? legacy : null;
+  }
+
   function selectUsageRequestFormat(request, isPoll, hasCommitted) {
     if (!isStagedRequest(request)) {
       const requestDefer = null;
@@ -103,19 +115,15 @@
       return { requestDefer, requestEtag, allowStale: formatMatches };
     }
     if (!isPoll || !hasCommitted) {
-      return { requestDefer: ['heatmap', 'comparison'], requestEtag: null, allowStale: false };
+      return { requestDefer: supportedUsageDefer(BILL_DEFER), requestEtag: null, allowStale: false };
     }
     if (committedUsage.stagingSupported === false) {
       const requestDefer = committedUsage.defer;
       return { requestDefer, requestEtag: committedUsage.etag, allowStale: true };
     }
-    let requestDefer;
-    if (!insightsOpen) {
-      const needsHeatmap = Array.isArray(committedUsage.defer) && committedUsage.defer.includes('heatmap');
-      requestDefer = needsHeatmap ? ['heatmap', 'comparison'] : ['comparison'];
-    } else {
-      requestDefer = committedUsage.defer;
-    }
+    const needsHeatmap = committedUsage.defer?.includes('heatmap');
+    const requestedSections = insightsOpen ? committedUsage.defer : (needsHeatmap ? BILL_DEFER : INSIGHTS_DEFER);
+    const requestDefer = supportedUsageDefer(requestedSections);
     const formatMatches = deferFormatsMatch(committedUsage.defer, requestDefer);
     const requestEtag = formatMatches ? committedUsage.etag : null;
     // Switching response formats hits a separate server cache entry that may hold an older bill.
@@ -163,11 +171,13 @@
     'projection_days',
   ]);
 
-  function analyticsWithoutVolatile(analytics) {
+  function analyticsWithoutVolatile(analytics, ignoreSessionGroups) {
     if (!analytics || typeof analytics !== 'object') return analytics;
     const copy = {};
     for (const key of Object.keys(analytics)) {
-      if (!STAGE_VOLATILE_ANALYTICS.has(key)) copy[key] = analytics[key];
+      if (STAGE_VOLATILE_ANALYTICS.has(key)) continue;
+      if (ignoreSessionGroups && SESSION_GROUP_FIELDS.includes(key)) continue;
+      copy[key] = analytics[key];
     }
     return copy;
   }
@@ -179,9 +189,11 @@
     for (const field of BILL_SUBSET_FIELDS) {
       if (!deepEqual(committedData[field], nextData[field])) return false;
     }
+    const ignoreSessionGroups = deferredSections(committedData).includes('session_groups')
+      || deferredSections(nextData).includes('session_groups');
     return deepEqual(
-      analyticsWithoutVolatile(committedData.analytics),
-      analyticsWithoutVolatile(nextData.analytics),
+      analyticsWithoutVolatile(committedData.analytics, ignoreSessionGroups),
+      analyticsWithoutVolatile(nextData.analytics, ignoreSessionGroups),
     );
   }
 
@@ -410,9 +422,9 @@
     };
   }
 
-  function comparisonStateForData(data) {
-    if (deferredSections(data).includes('comparison')) {
-      return deferredErrors.comparison ? 'error' : 'loading';
+  function insightsSectionState(data, section) {
+    if (deferredSections(data).includes(section)) {
+      return deferredErrors.insights ? 'error' : 'loading';
     }
     return 'ready';
   }
@@ -447,7 +459,8 @@
       models: data.models || [],
       selectedRangeLabel: `${rangeLabel}${timezoneSuffix}`,
       timezone: data.timezone || '',
-      comparisonState: comparisonStateForData(data),
+      comparisonState: insightsSectionState(data, 'comparison'),
+      sessionGroupsState: insightsSectionState(data, 'session_groups'),
     };
   }
 
@@ -477,10 +490,32 @@
     }
   }
 
-  function patchComparisonConsumer(data, request) {
-    if (window.DashboardAnalytics && typeof window.DashboardAnalytics.updateComparison === 'function') {
-      window.DashboardAnalytics.updateComparison(data.analytics || {}, buildAnalyticsContext(data, request));
+  function patchInsightsConsumers(data, request, { comparison = true, sessionGroups = true } = {}) {
+    const renderer = window.DashboardAnalytics;
+    if (!renderer) return;
+    const analytics = data.analytics || {};
+    const ctx = buildAnalyticsContext(data, request);
+    if (comparison && typeof renderer.updateComparison === 'function') {
+      renderer.updateComparison(analytics, ctx);
     }
+    if (sessionGroups && typeof renderer.updateSessionGroups === 'function') {
+      renderer.updateSessionGroups(analytics, ctx);
+    }
+  }
+
+  function patchSessionGroups(patched, data) {
+    const deferred = deferredSections(data).includes('session_groups');
+    if (deferred === deferredSections(patched).includes('session_groups')) return false;
+    const analytics = { ...patched.analytics };
+    for (const field of SESSION_GROUP_FIELDS) {
+      if (!deferred && data.analytics && Object.hasOwn(data.analytics, field)) {
+        analytics[field] = data.analytics[field];
+      } else {
+        delete analytics[field];
+      }
+    }
+    patched.analytics = analytics;
+    return true;
   }
 
   async function applyFullFallbackPayload(data, request, generation, etag) {
@@ -501,8 +536,8 @@
     renderUsagePayload(data, request, hasUsagePricing, false, etag || null, true);
     setupAutoRefresh();
     refreshSessionsAfterUsage();
-    if (insightsOpen && deferredSections(data).includes('comparison')) {
-      loadDeferredComparison(generation, request).catch((err) => console.error('Error loading comparison:', err));
+    if (insightsOpen && needsDeferredInsights(data)) {
+      loadDeferredInsights(generation, request).catch((err) => console.error('Error loading Insights:', err));
     }
   }
 
@@ -547,7 +582,7 @@
         {
           view: USAGE_VIEW,
           includeWindowBounds: false,
-          defer: ['comparison'],
+          defer: supportedUsageDefer(INSIGHTS_DEFER),
           signal: attemptController.signal,
         },
       );
@@ -722,6 +757,7 @@
                 comparison: data.analytics.comparison,
               };
             }
+            const sessionGroupsChanged = patchSessionGroups(patched, data);
             patchProjection(patched, data, request);
             if (Array.isArray(data.deferred) && data.deferred.length > 0) {
               patched.deferred = data.deferred;
@@ -729,6 +765,7 @@
               delete patched.deferred;
             }
             deferredErrors.heatmap = false;
+            if (!needsDeferredInsights(patched)) deferredErrors.insights = false;
             state.currentUsageData = patched;
             if (lastUsageRender) lastUsageRender = { ...lastUsageRender, data: patched };
             committedUsage = {
@@ -738,9 +775,11 @@
               stagingSupported: true,
             };
             patchHeatmapConsumers(patched, request);
-            if (comparisonResolved) {
-              deferredErrors.comparison = false;
-              patchComparisonConsumer(patched, request);
+            if (comparisonResolved || sessionGroupsChanged) {
+              patchInsightsConsumers(patched, request, {
+                comparison: comparisonResolved,
+                sessionGroups: sessionGroupsChanged,
+              });
             }
           } else {
             await applyFullFallbackPayload(data, request, generation, result.etag || null);
@@ -775,9 +814,9 @@
     }
   }
 
-  async function loadDeferredComparison(generation, request) {
+  async function loadDeferredInsights(generation, request) {
     if (!request || !isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
-    if (!state.currentUsageData || !deferredSections(state.currentUsageData).includes('comparison')) return;
+    if (!needsDeferredInsights(state.currentUsageData)) return;
     if (!window.DashboardApi || typeof window.DashboardApi.requestUsageStage !== 'function') return;
     const requestKey = usageValidatorKey(request);
     const snapshotId = committedSnapshotId;
@@ -789,9 +828,9 @@
     ) {
       return;
     }
-    if (deferredErrors.comparison) {
-      deferredErrors.comparison = false;
-      patchComparisonConsumer(state.currentUsageData, request);
+    if (deferredErrors.insights) {
+      deferredErrors.insights = false;
+      patchInsightsConsumers(state.currentUsageData, request);
     }
     if (insightsController) insightsController.abort();
     const controller = new AbortController();
@@ -810,7 +849,8 @@
         },
       );
       if (
-        !insightsOpen
+        controller.signal.aborted
+        || !insightsOpen
         || !isCurrentUsageRequest(generation)
         || !activeFilterMatches(request)
         || snapshotId !== committedSnapshotId
@@ -819,7 +859,7 @@
       }
       if (result.status !== 'ok') return;
 
-      // Full comparison response supersedes an in-flight stage-2 heatmap fetch.
+      // The full Insights response supersedes an in-flight stage-2 heatmap fetch.
       if (stage2Controller) {
         stage2Controller.abort();
         stage2Controller = null;
@@ -840,6 +880,7 @@
             comparison: data.analytics ? data.analytics.comparison : null,
           },
         };
+        const sessionGroupsChanged = patchSessionGroups(patched, data);
         patchProjection(patched, data, request);
         if (heatmapIncluded) {
           for (const field of HEATMAP_FIELDS) patched[field] = data[field];
@@ -853,7 +894,7 @@
         } else {
           delete patched.deferred;
         }
-        deferredErrors.comparison = false;
+        deferredErrors.insights = false;
         state.currentUsageData = patched;
         if (lastUsageRender) lastUsageRender = { ...lastUsageRender, data: patched };
         committedUsage = {
@@ -866,22 +907,23 @@
           deferredErrors.heatmap = false;
           patchHeatmapConsumers(patched, request);
         }
-        patchComparisonConsumer(patched, request);
+        patchInsightsConsumers(patched, request, { sessionGroups: sessionGroupsChanged });
       } else {
         await applyFullFallbackPayload(data, request, generation, result.etag || null);
       }
     } catch (err) {
       if (
-        (err && err.name === 'AbortError')
+        controller.signal.aborted
+        || (err && err.name === 'AbortError')
         || !isCurrentUsageRequest(generation)
         || !activeFilterMatches(request)
         || snapshotId !== committedSnapshotId
       ) {
         return;
       }
-      console.warn('Failed to fetch Insights comparison:', err);
-      deferredErrors.comparison = true;
-      if (state.currentUsageData) patchComparisonConsumer(state.currentUsageData, request);
+      console.warn('Failed to fetch Insights:', err);
+      deferredErrors.insights = true;
+      if (state.currentUsageData) patchInsightsConsumers(state.currentUsageData, request);
     } finally {
       if (insightsController === controller) {
         insightsController = null;
@@ -906,20 +948,20 @@
       return;
     }
     if (!state.appliedRequest || !state.currentUsageData) return;
-    // Defer comparison until an in-flight refresh or pending render commits its bill snapshot.
+    // Wait for an in-flight refresh or pending render to commit its bill snapshot.
     if (state.activeUsageRequest !== null || state.pendingRender) return;
-    if (deferredSections(state.currentUsageData).includes('comparison')) {
-      loadDeferredComparison(state.usageRequestGeneration, state.appliedRequest)
-        .catch((err) => console.error('Error loading comparison:', err));
+    if (needsDeferredInsights(state.currentUsageData)) {
+      loadDeferredInsights(state.usageRequestGeneration, state.appliedRequest)
+        .catch((err) => console.error('Error loading Insights:', err));
     }
   }
 
-  /** Start any deferred comparison and stage-2 heatmap fetches still missing from data. */
+  /** Start any deferred Insights and stage-2 heatmap fetches still missing from data. */
   function loadDeferredSections(data, generation, request) {
     const remaining = deferredSections(data);
-    if (insightsOpen && remaining.includes('comparison')) {
-      loadDeferredComparison(generation, request)
-        .catch((err) => console.error('Error loading comparison:', err));
+    if (insightsOpen && needsDeferredInsights(data)) {
+      loadDeferredInsights(generation, request)
+        .catch((err) => console.error('Error loading Insights:', err));
     }
     if (remaining.includes('heatmap')) {
       return runStage2Heatmap(generation, request);
@@ -930,7 +972,7 @@
   /**
    * A failed or skipped poll leaves any in-flight deferred fetch on a stale generation (its
    * response is discarded). Relaunch whatever the committed data still lacks, under the
-   * current generation. loadDeferredComparison/runStage2Heatmap abort and replace older
+   * current generation. loadDeferredInsights/runStage2Heatmap abort and replace older
    * requests, so at most one of each stays in flight.
    */
   function resumeDeferredSections(generation) {
@@ -1093,7 +1135,7 @@
     resetSessionsScopeIfChanged(request);
     updateStoreHealth(data.store);
     deferredErrors.heatmap = false;
-    deferredErrors.comparison = false;
+    deferredErrors.insights = false;
     // Keep badges and calendar labels current even when the data is unchanged.
     const calendarKey = usageCalendarKey(data.timezone);
     const committedDefer = committedDeferForData(data);

@@ -13,6 +13,7 @@
   let currentAbortController = null;
   let isFetching = false;
   let lastUsageResponse = null;
+  let sessionGroupDeferralSupported = true;
   const secondaryControllers = new Set();
 
   function abortSecondaryRequests() {
@@ -43,6 +44,45 @@
       if (customRange && customRange.end) query.set('end', customRange.end);
     }
     return query;
+  }
+
+  function rejectsSessionGroupDeferral(errorText) {
+    try {
+      const detail = JSON.parse(errorText)?.detail;
+      return typeof detail === 'string' && detail.startsWith("Unsupported defer value: 'session_groups'.");
+    } catch {
+      return false;
+    }
+  }
+
+  async function fetchUsageRepresentation(query, signal, etag) {
+    const defer = (query.get('defer') || '').split(',');
+    const legacyDefer = defer.filter((token) => token.trim().toLowerCase() !== 'session_groups');
+    let mayDowngrade = legacyDefer.length !== defer.length;
+
+    for (;;) {
+      if (mayDowngrade && !sessionGroupDeferralSupported) {
+        if (legacyDefer.length > 0) query.set('defer', legacyDefer.join(','));
+        else query.delete('defer');
+        // The validator and stale allowance belong to the original representation.
+        query.delete('allow_stale');
+        etag = null;
+        mayDowngrade = false;
+      }
+
+      const options = { signal, cache: 'no-store' };
+      if (etag) options.headers = { 'If-None-Match': etag };
+      const response = await fetch(`/api/usage?${query.toString()}`, options);
+      if (response.ok || response.status === 304) return response;
+      const errorText = await response.text();
+      if (!mayDowngrade || response.status !== 400 || !rejectsSessionGroupDeferral(errorText)) {
+        throw new Error(`API error ${response.status}: ${errorText}`);
+      }
+
+      // A page may still be open when the running dashboard switches versions.
+      sessionGroupDeferralSupported = false;
+      signal.throwIfAborted();
+    }
   }
 
   /**
@@ -164,15 +204,9 @@
       const query = buildUsageParams(tool, timeRange, customRange, {
         allowStale, view, includeWindowBounds, defer,
       });
-      const init = { signal: controller.signal, cache: 'no-store' };
-      if (etag) init.headers = { 'If-None-Match': etag };
-      const res = await fetch(`/api/usage?${query.toString()}`, init);
+      const res = await fetchUsageRepresentation(query, controller.signal, etag);
       if (res.status === 304) {
         return { status: 'not-modified' };
-      }
-      if (!res.ok) {
-        const errorText = await res.text();
-        throw new Error(`API error ${res.status}: ${errorText}`);
       }
       // Servers without ETag support always answer 200. Keep one body for an
       // exact comparison so a repeated response can reuse the parsed data.
@@ -198,7 +232,7 @@
   }
 
   /**
-   * Fetch a follow-up usage representation (stage 2 heatmap or Insights comparison)
+   * Fetch a follow-up usage representation (stage 2 heatmap or Insights)
    * without blocking or disturbing primary usage polling state.
    */
   async function requestUsageStage(
@@ -218,15 +252,9 @@
       const query = buildUsageParams(tool, timeRange, customRange, {
         allowStale: false, view, includeWindowBounds, defer,
       });
-      const init = { signal: controller.signal, cache: 'no-store' };
-      if (etag) init.headers = { 'If-None-Match': etag };
-      const res = await fetch(`/api/usage?${query.toString()}`, init);
+      const res = await fetchUsageRepresentation(query, controller.signal, etag);
       if (res.status === 304) {
         return { status: 'not-modified' };
-      }
-      if (!res.ok) {
-        const errorText = await res.text();
-        throw new Error(`API error ${res.status}: ${errorText}`);
       }
       const body = await res.text();
       const responseEtag = res.headers && typeof res.headers.get === 'function'
@@ -294,6 +322,7 @@
     getModelRates,
     requestUsage,
     requestUsageStage,
+    supportsSessionGroupDeferral: () => sessionGroupDeferralSupported,
     abortSecondaryRequests,
     requestSessions,
   };

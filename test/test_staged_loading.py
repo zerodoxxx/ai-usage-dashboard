@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -485,7 +486,7 @@ function createHarness() {
   };
 }
 
-function makeBillPayload(overrides = {}) {
+function makeUsagePayload(overrides = {}) {
   return {
     tool: 'all',
     time_range: 'month',
@@ -545,9 +546,19 @@ function makeBillPayload(overrides = {}) {
       __meta__: { source: 'litellm', stale: false, fetched_at: '2026-12-06T00:00:00Z' },
     },
     store: { database_exists: true, readable: true, providers: { codex: { sessions: 2, last_write_at: '2026-12-05T10:00:00Z' } } },
-    deferred: ['comparison', 'heatmap'],
     ...overrides,
   };
+}
+
+function makeBillPayload(overrides = {}) {
+  const payload = makeUsagePayload({
+    deferred: ['comparison', 'heatmap', 'session_groups'],
+    ...overrides,
+  });
+  delete payload.analytics.avg_cost_per_session_usd;
+  delete payload.analytics.avg_tokens_per_session;
+  delete payload.analytics.top_sessions;
+  return payload;
 }
 
 function makeHeatmapFields() {
@@ -580,13 +591,163 @@ function makeComparison() {
   };
 }
 
+async function scenarioDeferredSessionGroupsArriveWithComparison() {
+  const h = createHarness();
+  await h.start();
+
+  h.fetchCalls[0].resolveJson(
+    makeBillPayload(),
+    { etag: '"bill"' },
+  );
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.deepEqual(h.odometerCalls.boot, [12.5]);
+  assert.equal(h.elements['analytics-avg-cost'].textContent, '–');
+  assert.equal(h.elements['analytics-avg-tokens'].textContent, '–');
+  assert.match(h.elements['top-sessions-table-body'].innerHTML, /Loading session details/);
+  assert.match(h.fetchCalls[0].url, /defer=heatmap%2Ccomparison%2Csession_groups$/);
+  assert.match(h.fetchCalls[1].url, /defer=comparison%2Csession_groups$/);
+
+  h.fetchCalls[1].resolveJson(
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
+    { etag: '"heatmap"' },
+  );
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.equal(h.fetchCalls.length, 2);
+  assert.match(h.elements['daily-usage-heatmap'].innerHTML, /heatmap-calendar/);
+  assert.match(h.elements['top-sessions-table-body'].innerHTML, /Loading session details/);
+
+  h.openTab(2);
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 3);
+  assert.doesNotMatch(h.fetchCalls[2].url, /defer=/);
+  const full = makeFullPayload();
+  full.analytics.top_sessions = [{ title: 'Grouped session', tool: 'codex', total_tokens: 1500, cost_cached_usd: 12.5 }];
+  h.fetchCalls[2].resolveJson(full, { etag: '"full"' });
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 3);
+  assert.equal(h.elements['analytics-avg-cost'].textContent, '$6.25');
+  assert.equal(h.elements['analytics-avg-tokens'].textContent, '750');
+  assert.match(h.elements['top-sessions-table-body'].innerHTML, /Grouped session/);
+  assert.match(h.elements['comparison-content'].innerHTML, /Est\. cost/);
+  assert.equal(h.spyCounts.updateAnalytics, 1);
+  assert.equal(h.spyCounts.updateCharts, 1);
+}
+
+async function scenarioFullCalendarResponseIncludesSessionGroups() {
+  const h = createHarness();
+  await h.start();
+  h.fetchCalls[0].resolveJson(makeBillPayload());
+  await h.flushMicrotasks();
+
+  const full = makeFullPayload();
+  full.analytics.top_sessions = [{ title: 'Already loaded', tool: 'codex', cost_cached_usd: 12.5 }];
+  h.fetchCalls[1].resolveJson(full, { etag: '"full"' });
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.equal(h.spyCounts.updateAnalytics, 1);
+  assert.equal(h.spyCounts.updateCharts, 1);
+  assert.match(h.elements['top-sessions-table-body'].innerHTML, /Already loaded/);
+
+  h.openTab(2);
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 2);
+  assert.match(h.elements['comparison-content'].innerHTML, /Est\. cost/);
+}
+
+const unsupportedSessionGroups = {
+  detail: "Unsupported defer value: 'session_groups'. Expected one of: comparison, heatmap.",
+};
+
+async function scenarioOlderStagedServerRetriesUsingLegacyDefer() {
+  const h = createHarness();
+  await h.start();
+  const firstBill = h.fetchCalls[0];
+  assert.match(firstBill.url, /defer=heatmap%2Ccomparison%2Csession_groups$/);
+  firstBill.resolveJson(unsupportedSessionGroups, { status: 400 });
+  await h.flushMicrotasks();
+
+  assert.equal(h.fetchCalls.length, 2);
+  assert.match(h.fetchCalls[1].url, /defer=heatmap%2Ccomparison$/);
+  assert.equal(h.fetchCalls[1].signal, firstBill.signal);
+  h.fetchCalls[1].resolveJson(
+    makeUsagePayload({ deferred: ['comparison', 'heatmap'] }),
+    { etag: '"legacy-bill"' },
+  );
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.deepEqual(h.odometerCalls.boot, [12.5]);
+  assert.equal(h.elements['analytics-avg-cost'].textContent, '$6.25');
+
+  assert.equal(h.fetchCalls.length, 3);
+  assert.match(h.fetchCalls[2].url, /defer=comparison$/);
+  h.fetchCalls[2].resolveJson(
+    makeUsagePayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    { etag: '"legacy-calendar"' },
+  );
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.match(h.elements['daily-usage-heatmap'].innerHTML, /heatmap-calendar/);
+  assert.deepEqual(h.toasts, []);
+
+  await h.firePoll();
+  assert.equal(h.fetchCalls.length, 4);
+  assert.match(h.fetchCalls[3].url, /defer=comparison$/);
+  assert.match(h.fetchCalls[3].url, /allow_stale=true/);
+  assert.equal(h.fetchCalls[3].headers['If-None-Match'], '"legacy-calendar"');
+  h.fetchCalls[3].resolve304('"legacy-calendar"');
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 4);
+}
+
+async function scenarioLegacyRetryDropsConditionalValidator() {
+  const h = createHarness();
+  await h.start();
+  h.fetchCalls[0].resolveJson(makeBillPayload());
+  await h.flushMicrotasks();
+  h.fetchCalls[1].resolveJson(
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
+    { etag: '"new-calendar"' },
+  );
+  await h.flushMicrotasks();
+  h.flushIdle();
+
+  await h.firePoll();
+  assert.equal(h.fetchCalls.length, 3);
+  assert.match(h.fetchCalls[2].url, /allow_stale=true/);
+  assert.equal(h.fetchCalls[2].headers['If-None-Match'], '"new-calendar"');
+  h.fetchCalls[2].resolveJson(unsupportedSessionGroups, { status: 400 });
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 4);
+  assert.match(h.fetchCalls[3].url, /defer=comparison$/);
+  assert.doesNotMatch(h.fetchCalls[3].url, /allow_stale=/);
+  assert.equal(h.fetchCalls[3].headers['If-None-Match'], undefined);
+  assert.equal(h.fetchCalls[3].signal, h.fetchCalls[2].signal);
+}
+
+async function scenarioUnrelatedBadRequestIsNotRetried() {
+  const h = createHarness();
+  await h.start();
+  h.fetchCalls[0].resolveJson(makeFullPayload());
+  await h.flushMicrotasks();
+  h.manualRefresh();
+  await h.flushMicrotasks();
+  h.fetchCalls[1].resolveJson({ detail: 'Unsupported time range' }, { status: 400 });
+  await h.flushMicrotasks();
+
+  assert.equal(h.fetchCalls.length, 2);
+  assert.equal(h.toasts.length, 1);
+  assert.match(h.toasts[0].msg, /API error 400: .*Unsupported time range/);
+}
+
 async function scenarioBillThenStage2() {
   const h = createHarness();
   await h.start();
 
   assert.equal(h.fetchCalls.length, 1);
   assert.match(h.fetchCalls[0].url, /time_range=month/);
-  assert.match(h.fetchCalls[0].url, /defer=heatmap%2Ccomparison/);
+  assert.match(h.fetchCalls[0].url, /defer=heatmap%2Ccomparison%2Csession_groups$/);
 
   // Stage 1 lands: bill renders immediately; calendar and comparison show truthful placeholders.
   h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-1"' });
@@ -603,13 +764,13 @@ async function scenarioBillThenStage2() {
   assert.equal(h.skylineEmptyText(), 'Loading calendar…');
   assert.match(h.elements['comparison-content'].innerHTML, /Loading comparison…/);
 
-  // Stage 2 immediately fires with defer=comparison.
+  // Stage 2 immediately fires with defer=comparison,session_groups.
   assert.equal(h.fetchCalls.length, 2);
-  assert.match(h.fetchCalls[1].url, /defer=comparison$/);
+  assert.match(h.fetchCalls[1].url, /defer=comparison%2Csession_groups$/);
 
   // Stage 2 resolves with matching bill subset: patches ONLY heatmap consumers, no second animations.
   h.fetchCalls[1].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-1"' },
   );
   await h.flushMicrotasks();
@@ -631,15 +792,15 @@ async function scenarioBillThenStage2() {
   h.manualRefresh();
   await h.flushMicrotasks();
   assert.equal(h.fetchCalls.length, 3);
-  assert.match(h.fetchCalls[2].url, /defer=heatmap%2Ccomparison/);
+  assert.match(h.fetchCalls[2].url, /defer=heatmap%2Ccomparison%2Csession_groups$/);
   await h.firePoll();
   assert.equal(h.fetchCalls.length, 3);
   h.fetchCalls[2].resolveJson(makeBillPayload(), { etag: '"bill-2"' });
   await h.flushMicrotasks();
   assert.equal(h.fetchCalls.length, 4);
-  assert.match(h.fetchCalls[3].url, /defer=comparison$/);
+  assert.match(h.fetchCalls[3].url, /defer=comparison%2Csession_groups$/);
   h.fetchCalls[3].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-2"' },
   );
   await h.flushMicrotasks();
@@ -650,7 +811,7 @@ async function scenarioInsightsGroupedSessions() {
   const h = createHarness();
   await h.start();
 
-  const payload = makeBillPayload();
+  const payload = makeUsagePayload({ deferred: ['comparison', 'heatmap'] });
   payload.analytics.top_sessions = [
     {
       title: 'Driver session', tool: 'codex', model: 'gpt-6-luna', activity_at: '2026-12-05T10:00:00Z',
@@ -706,8 +867,7 @@ async function scenarioFilterChangeDiscardsStage2() {
   assert.match(h.fetchCalls[2].url, /time_range=7d/);
   assert.doesNotMatch(h.fetchCalls[2].url, /defer=/);
 
-  const full7d = makeBillPayload({ time_range: '7d', ...makeHeatmapFields() });
-  delete full7d.deferred;
+  const full7d = makeUsagePayload({ time_range: '7d', ...makeHeatmapFields() });
   h.fetchCalls[2].resolveJson(full7d, { etag: '"7d-1"' });
   await h.flushMicrotasks();
   h.flushIdle();
@@ -726,7 +886,7 @@ async function scenarioMismatchedSubsetFullRender() {
   assert.equal(h.fetchCalls.length, 2);
 
   // Stage 2 reports changed bill (write landed: cost_cached_usd increased to 19.75).
-  const changed = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] });
+  const changed = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] });
   changed.summary.cost_cached_usd = 19.75;
   h.fetchCalls[1].resolveJson(changed, { etag: '"hm-2"' });
   await h.flushMicrotasks();
@@ -746,8 +906,7 @@ async function scenarioOldServerSingleRender() {
   const h = createHarness();
   await h.start();
 
-  const fullPayload = makeBillPayload({ ...makeHeatmapFields() });
-  delete fullPayload.deferred;
+  const fullPayload = makeUsagePayload({ ...makeHeatmapFields() });
   fullPayload.analytics.comparison = makeComparison();
   h.fetchCalls[0].resolveJson(fullPayload, { etag: '"full-old"' });
   await h.flushMicrotasks();
@@ -790,20 +949,20 @@ async function scenarioStage2FailureAndPollRetry() {
   assert.match(h.elements['daily-usage-heatmap'].innerHTML, /Couldn't load calendar/);
   assert.equal(h.skylineEmptyText(), "Couldn't load calendar");
 
-  // Next poll sends committed bill representation (defer=heatmap,comparison) + ETag; 304 retries stage 2.
+  // Next poll sends committed bill representation (defer=heatmap,comparison,session_groups) + ETag; 304 retries stage 2.
   await h.firePoll();
   assert.equal(h.fetchCalls.length, 5);
   assert.match(h.fetchCalls[4].url, /allow_stale=true/);
-  assert.match(h.fetchCalls[4].url, /defer=heatmap%2Ccomparison/);
+  assert.match(h.fetchCalls[4].url, /defer=heatmap%2Ccomparison%2Csession_groups$/);
   assert.equal(h.fetchCalls[4].headers['If-None-Match'], '"bill-1"');
 
   h.fetchCalls[4].resolve304('"bill-1"');
   await h.flushMicrotasks();
 
   assert.equal(h.fetchCalls.length, 6);
-  assert.match(h.fetchCalls[5].url, /defer=comparison$/);
+  assert.match(h.fetchCalls[5].url, /defer=comparison%2Csession_groups$/);
   h.fetchCalls[5].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-1"' },
   );
   await h.flushMicrotasks();
@@ -830,7 +989,7 @@ async function scenarioInsightsBeforeStage2OrderA() {
 
   // Stage 2 lands first.
   h.fetchCalls[1].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-1"' },
   );
   await h.flushMicrotasks();
@@ -839,8 +998,7 @@ async function scenarioInsightsBeforeStage2OrderA() {
   assert.match(h.elements['comparison-content'].innerHTML, /Loading comparison…/);
 
   // Insights lands second: patches only comparison, does not re-run animations/charts.
-  const full = makeBillPayload({ ...makeHeatmapFields() });
-  delete full.deferred;
+  const full = makeUsagePayload({ ...makeHeatmapFields() });
   full.analytics.comparison = makeComparison();
   h.fetchCalls[2].resolveJson(full, { etag: '"full-1"' });
   await h.flushMicrotasks();
@@ -871,8 +1029,7 @@ async function scenarioInsightsBeforeStage2OrderB() {
   await h.flushMicrotasks();
   assert.equal(h.fetchCalls.length, 3);
 
-  const full = makeBillPayload({ ...makeHeatmapFields() });
-  delete full.deferred;
+  const full = makeUsagePayload({ ...makeHeatmapFields() });
   full.analytics.comparison = makeComparison();
   h.fetchCalls[2].resolveJson(full, { etag: '"full-1"' });
   await h.flushMicrotasks();
@@ -897,15 +1054,15 @@ async function scenarioInsightsFailureAndNonMonth() {
   h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-1"' });
   await h.flushMicrotasks();
   h.fetchCalls[1].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-1"' },
   );
   await h.flushMicrotasks();
 
-  // Poll after stage 2 uses defer=comparison and stage-2 ETag.
+  // Poll after stage 2 uses defer=comparison,session_groups and stage-2 ETag.
   await h.firePoll();
   assert.equal(h.fetchCalls.length, 3);
-  assert.match(h.fetchCalls[2].url, /defer=comparison/);
+  assert.match(h.fetchCalls[2].url, /defer=comparison%2Csession_groups$/);
   assert.equal(h.fetchCalls[2].headers['If-None-Match'], '"hm-1"');
   h.fetchCalls[2].resolve304('"hm-1"');
   await h.flushMicrotasks();
@@ -918,18 +1075,20 @@ async function scenarioInsightsFailureAndNonMonth() {
   await h.flushMicrotasks();
   assert.deepEqual(h.toasts, []);
   assert.match(h.elements['comparison-content'].innerHTML, /Couldn't load comparison/);
+  assert.match(h.elements['top-sessions-table-body'].innerHTML, /Couldn't load session details/);
+  assert.equal(h.elements['analytics-avg-cost'].textContent, '–');
 
   await h.firePoll();
   assert.equal(h.fetchCalls.length, 5);
   h.fetchCalls[4].resolve304('"hm-1"');
   await h.flushMicrotasks();
   assert.equal(h.fetchCalls.length, 6);
-  const full = makeBillPayload({ ...makeHeatmapFields() });
-  delete full.deferred;
+  const full = makeUsagePayload({ ...makeHeatmapFields() });
   full.analytics.comparison = makeComparison();
   h.fetchCalls[5].resolveJson(full, { etag: '"full-1"' });
   await h.flushMicrotasks();
   assert.match(h.elements['comparison-content'].innerHTML, /Est\. cost/);
+  assert.equal(h.elements['analytics-avg-cost'].textContent, '$6.25');
 
   // Non-month ranges send no defer.
   for (const range of ['30d', '7d', '24h', 'all']) {
@@ -938,8 +1097,7 @@ async function scenarioInsightsFailureAndNonMonth() {
     await h.flushMicrotasks();
     assert.equal(h.fetchCalls.length, before + 1);
     assert.doesNotMatch(h.fetchCalls[before].url, /defer=/);
-    const nonMonth = makeBillPayload({ time_range: range, ...makeHeatmapFields() });
-    delete nonMonth.deferred;
+    const nonMonth = makeUsagePayload({ time_range: range, ...makeHeatmapFields() });
     nonMonth.analytics.comparison = range === 'all' ? null : makeComparison();
     h.fetchCalls[before].resolveJson(nonMonth, { etag: `"${range}"` });
     await h.flushMicrotasks();
@@ -952,8 +1110,7 @@ async function scenarioStage2StaleGenerationDiscarded() {
   await h.start();
 
   // Complete initial boot with a full payload so activeUsageRequest clears and poll timer arms.
-  const initialFull = makeBillPayload({ ...makeHeatmapFields() });
-  delete initialFull.deferred;
+  const initialFull = makeUsagePayload({ ...makeHeatmapFields() });
   h.fetchCalls[0].resolveJson(initialFull, { etag: '"full-1"' });
   await h.flushMicrotasks();
   h.flushIdle();
@@ -972,7 +1129,7 @@ async function scenarioStage2StaleGenerationDiscarded() {
   await h.flushMicrotasks();
   h.flushIdle();
   assert.equal(h.fetchCalls.length, 3);
-  assert.match(h.fetchCalls[2].url, /defer=comparison$/);
+  assert.match(h.fetchCalls[2].url, /defer=comparison%2Csession_groups$/);
   assert.equal(h.spyCounts.updateHeatmap, 0);
   assert.equal(h.spyCounts.skylineUpdate, 2);
   assert.match(h.elements['daily-usage-heatmap'].innerHTML, /Loading calendar…/);
@@ -981,7 +1138,7 @@ async function scenarioStage2StaleGenerationDiscarded() {
   await h.firePoll();
   assert.equal(h.fetchCalls.length, 4);
   assert.equal(h.fetchCalls[2].aborted, false);
-  assert.match(h.fetchCalls[3].url, /defer=heatmap%2Ccomparison/);
+  assert.match(h.fetchCalls[3].url, /defer=heatmap%2Ccomparison%2Csession_groups$/);
 
   // Old stage 2 resolves with matching bill subset and distinct heatmap data before gen 3 commits.
   const staleHeatmap = {
@@ -1003,7 +1160,7 @@ async function scenarioStage2StaleGenerationDiscarded() {
     },
   };
   h.fetchCalls[2].resolveJson(
-    makeBillPayload({ ...staleHeatmap, deferred: ['comparison'] }),
+    makeBillPayload({ ...staleHeatmap, deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-stale"' },
   );
   await h.flushMicrotasks();
@@ -1017,8 +1174,7 @@ async function scenarioStage2StaleGenerationDiscarded() {
   assert.equal(h.skylineEmptyText(), 'Loading calendar…');
 
   // Generation 3 commits cleanly afterwards.
-  const freshFull = makeBillPayload({ ...makeHeatmapFields() });
-  delete freshFull.deferred;
+  const freshFull = makeUsagePayload({ ...makeHeatmapFields() });
   freshFull.summary.cost_cached_usd = 25.0;
   h.fetchCalls[3].resolveJson(freshFull, { etag: '"full-3"' });
   await h.flushMicrotasks();
@@ -1033,8 +1189,7 @@ async function scenarioPendingRenderStage2UsesProducingGeneration() {
   const h = createHarness();
   await h.start();
 
-  const initialFull = makeBillPayload({ ...makeHeatmapFields() });
-  delete initialFull.deferred;
+  const initialFull = makeUsagePayload({ ...makeHeatmapFields() });
   h.fetchCalls[0].resolveJson(initialFull, { etag: '"full-1"' });
   await h.flushMicrotasks();
   h.flushIdle();
@@ -1060,8 +1215,7 @@ async function scenarioPendingRenderStage2UsesProducingGeneration() {
   assert.equal(h.spyCounts.updateHeatmap, 0);
 
   // Generation 3 commits cleanly.
-  const freshFull = makeBillPayload({ ...makeHeatmapFields() });
-  delete freshFull.deferred;
+  const freshFull = makeUsagePayload({ ...makeHeatmapFields() });
   freshFull.summary.cost_cached_usd = 31.25;
   h.fetchCalls[2].resolveJson(freshFull, { etag: '"full-3"' });
   await h.flushMicrotasks();
@@ -1077,7 +1231,7 @@ async function scenarioPoll304DuringInsightsComparison() {
   h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-1"' });
   await h.flushMicrotasks();
   h.fetchCalls[1].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-1"' },
   );
   await h.flushMicrotasks();
@@ -1093,7 +1247,7 @@ async function scenarioPoll304DuringInsightsComparison() {
   // Poll fires (gen 2) and gets 304 before gen 1 comparison resolves.
   await h.firePoll();
   assert.equal(h.fetchCalls.length, 4);
-  assert.match(h.fetchCalls[3].url, /defer=comparison/);
+  assert.match(h.fetchCalls[3].url, /defer=comparison%2Csession_groups$/);
   h.fetchCalls[3].resolve304('"hm-1"');
   await h.flushMicrotasks();
 
@@ -1102,8 +1256,7 @@ async function scenarioPoll304DuringInsightsComparison() {
   assert.equal(h.fetchCalls.length, 5);
   assert.doesNotMatch(h.fetchCalls[4].url, /defer=/);
 
-  const full = makeBillPayload({ ...makeHeatmapFields() });
-  delete full.deferred;
+  const full = makeUsagePayload({ ...makeHeatmapFields() });
   full.analytics.comparison = makeComparison();
   h.fetchCalls[4].resolveJson(full, { etag: '"full-2"' });
   await h.flushMicrotasks();
@@ -1122,8 +1275,7 @@ async function scenarioPendingRenderReactivationWithInsightsOpen() {
   const h = createHarness();
   await h.start();
 
-  const initialFull = makeBillPayload({ ...makeHeatmapFields() });
-  delete initialFull.deferred;
+  const initialFull = makeUsagePayload({ ...makeHeatmapFields() });
   initialFull.analytics.comparison = makeComparison();
   h.fetchCalls[0].resolveJson(initialFull, { etag: '"full-1"' });
   await h.flushMicrotasks();
@@ -1146,20 +1298,19 @@ async function scenarioPendingRenderReactivationWithInsightsOpen() {
   assert.equal(h.fetchCalls.length, 4);
   const tailUrls = h.fetchCalls.slice(2).map((c) => c.url);
   assert.ok(tailUrls.some((u) => !u.includes('defer=')), 'Expected comparison fetch without defer');
-  assert.ok(tailUrls.some((u) => /defer=comparison$/.test(u)), 'Expected stage-2 heatmap fetch with defer=comparison');
+  assert.ok(tailUrls.some((u) => /defer=comparison%2Csession_groups$/.test(u)), 'Expected stage-2 heatmap fetch with defer=comparison,session_groups');
 
   const compCall = h.fetchCalls.slice(2).find((c) => !c.url.includes('defer='));
-  const hmCall = h.fetchCalls.slice(2).find((c) => /defer=comparison$/.test(c.url));
+  const hmCall = h.fetchCalls.slice(2).find((c) => /defer=comparison%2Csession_groups$/.test(c.url));
   hmCall.resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-2"' },
   );
   await h.flushMicrotasks();
   h.flushIdle();
   assert.match(h.elements['daily-usage-heatmap'].innerHTML, /heatmap-calendar/);
 
-  const full = makeBillPayload({ ...makeHeatmapFields() });
-  delete full.deferred;
+  const full = makeUsagePayload({ ...makeHeatmapFields() });
   full.analytics.comparison = makeComparison();
   compCall.resolveJson(full, { etag: '"full-2"' });
   await h.flushMicrotasks();
@@ -1171,8 +1322,7 @@ async function scenarioPoll304DuringPendingRenderStage2Heatmap() {
   const h = createHarness();
   await h.start();
 
-  const initialFull = makeBillPayload({ ...makeHeatmapFields() });
-  delete initialFull.deferred;
+  const initialFull = makeUsagePayload({ ...makeHeatmapFields() });
   h.fetchCalls[0].resolveJson(initialFull, { etag: '"full-1"' });
   await h.flushMicrotasks();
   h.flushIdle();
@@ -1186,7 +1336,7 @@ async function scenarioPoll304DuringPendingRenderStage2Heatmap() {
   await h.flushMicrotasks();
   h.flushIdle();
   assert.equal(h.fetchCalls.length, 3);
-  assert.match(h.fetchCalls[2].url, /defer=comparison$/);
+  assert.match(h.fetchCalls[2].url, /defer=comparison%2Csession_groups$/);
 
   // Poll gen 3 fires and gets 304 before gen 2 stage 2 resolves.
   await h.firePoll();
@@ -1197,9 +1347,9 @@ async function scenarioPoll304DuringPendingRenderStage2Heatmap() {
   // Superseded gen 2 stage 2 is aborted and gen 3 stage 2 restarts and patches heatmap.
   assert.equal(h.fetchCalls[2].aborted, true);
   assert.equal(h.fetchCalls.length, 5);
-  assert.match(h.fetchCalls[4].url, /defer=comparison$/);
+  assert.match(h.fetchCalls[4].url, /defer=comparison%2Csession_groups$/);
   h.fetchCalls[4].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-3"' },
   );
   await h.flushMicrotasks();
@@ -1214,7 +1364,7 @@ async function scenarioFullResponseRefreshesAppliedHeatmap() {
   h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-a"' });
   await h.flushMicrotasks();
   h.fetchCalls[1].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"calendar-a"' },
   );
   await h.flushMicrotasks();
@@ -1224,8 +1374,7 @@ async function scenarioFullResponseRefreshesAppliedHeatmap() {
   await h.flushMicrotasks();
 
   // Calendar-only change: bill subset equal, heatmap content differs.
-  const newer = makeBillPayload({ ...makeHeatmapFields() });
-  delete newer.deferred;
+  const newer = makeUsagePayload({ ...makeHeatmapFields() });
   newer.analytics.comparison = makeComparison();
   for (const day of [newer.heatmap_daily[0], newer.heatmap_by_model['codex|gpt-6-luna'][0], newer.heatmap_by_tool.codex[0]]) {
     day.total_tokens = 99;
@@ -1254,15 +1403,14 @@ async function scenarioFullResponseUnchangedHeatmapNoRerender() {
   h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-a"' });
   await h.flushMicrotasks();
   h.fetchCalls[1].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"calendar-a"' },
   );
   await h.flushMicrotasks();
   h.flushIdle();
   h.openTab(2);
   await h.flushMicrotasks();
-  const full = makeBillPayload({ ...makeHeatmapFields() });
-  delete full.deferred;
+  const full = makeUsagePayload({ ...makeHeatmapFields() });
   full.analytics.comparison = makeComparison();
   h.fetchCalls[2].resolveJson(full, { etag: '"full-a"' });
   await h.flushMicrotasks();
@@ -1276,7 +1424,7 @@ async function openInsightsWithComparisonInFlight(h) {
   h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill"' });
   await h.flushMicrotasks();
   h.fetchCalls[1].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"calendar"' },
   );
   await h.flushMicrotasks();
@@ -1290,8 +1438,7 @@ async function openInsightsWithComparisonInFlight(h) {
 const isComparisonUrl = (url) => !/defer=/.test(url);
 
 function makeFullPayload() {
-  const full = makeBillPayload({ ...makeHeatmapFields() });
-  delete full.deferred;
+  const full = makeUsagePayload({ ...makeHeatmapFields() });
   full.analytics.comparison = makeComparison();
   return full;
 }
@@ -1301,7 +1448,7 @@ async function runFailedPollRelaunch({ fail, autoRefreshOff = false, staleResolv
   await openInsightsWithComparisonInFlight(h);
   await h.firePoll();
   assert.equal(h.fetchCalls.length, 4);
-  assert.match(h.fetchCalls[3].url, /defer=comparison/);
+  assert.match(h.fetchCalls[3].url, /defer=comparison%2Csession_groups$/);
   if (autoRefreshOff) {
     h.elements['auto-refresh-toggle'].checked = false;
     h.elements['auto-refresh-toggle'].fire('change');
@@ -1339,7 +1486,7 @@ async function scenarioFailedManualRefreshRelaunchesStage2() {
   h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill"' });
   await h.flushMicrotasks();
   assert.equal(h.fetchCalls.length, 2);
-  assert.match(h.fetchCalls[1].url, /defer=comparison/);
+  assert.match(h.fetchCalls[1].url, /defer=comparison%2Csession_groups$/);
   h.manualRefresh();
   await h.flushMicrotasks();
   assert.equal(h.fetchCalls[1].aborted, true);
@@ -1347,10 +1494,10 @@ async function scenarioFailedManualRefreshRelaunchesStage2() {
   h.fetchCalls[2].resolveHttpError(500);
   await h.flushMicrotasks();
   assert.equal(h.fetchCalls.length, 4);
-  assert.match(h.fetchCalls[3].url, /defer=comparison/);
-  assert.equal(h.inFlight((u) => /defer=comparison/.test(u)), 1);
+  assert.match(h.fetchCalls[3].url, /defer=comparison%2Csession_groups$/);
+  assert.equal(h.inFlight((u) => /defer=comparison%2Csession_groups$/.test(u)), 1);
   h.fetchCalls[3].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"calendar"' },
   );
   await h.flushMicrotasks();
@@ -1366,7 +1513,7 @@ async function scenarioProjectionDriftNoRerender() {
   h.flushIdle();
 
   // Same usage, server clock advanced between stages: projections drift by a hair.
-  const drifted = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] });
+  const drifted = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] });
   drifted.analytics.projected_30d_usd = 75.000312;
   drifted.analytics.monthly_projection_usd = 75.000312;
   h.fetchCalls[1].resolveJson(drifted, { etag: '"hm-d"' });
@@ -1386,7 +1533,7 @@ async function scenarioProjectionDriftWithUsageChangeRerender() {
   await h.flushMicrotasks();
   h.flushIdle();
 
-  const changed = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] });
+  const changed = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] });
   changed.summary.cost_cached_usd = 19.75;
   changed.analytics.projected_30d_usd = 118.5;
   changed.analytics.monthly_projection_usd = 118.5;
@@ -1410,7 +1557,7 @@ async function scenarioPendingCalendarDoesNotBlockRefresh() {
 
   assert.deepEqual(h.odometerCalls.boot, [12.5]);
   assert.equal(h.fetchCalls.length, 2);
-  assert.match(h.fetchCalls[1].url, /defer=comparison$/);
+  assert.match(h.fetchCalls[1].url, /defer=comparison%2Csession_groups$/);
   assert.equal(h.fetchCalls[1].settled, false);
   assert.equal(h.hasRefreshTimer(), true);
 
@@ -1418,7 +1565,7 @@ async function scenarioPendingCalendarDoesNotBlockRefresh() {
   await h.firePoll();
   assert.equal(h.fetchCalls.length, 3);
   assert.match(h.fetchCalls[2].url, /allow_stale=true/);
-  assert.match(h.fetchCalls[2].url, /defer=heatmap%2Ccomparison/);
+  assert.match(h.fetchCalls[2].url, /defer=heatmap%2Ccomparison%2Csession_groups$/);
   assert.equal(h.fetchCalls[2].headers['If-None-Match'], '"bill-1"');
 
   // 304 not-modified also keeps refresh timer scheduled independent of the resumed calendar fetch.
@@ -1426,13 +1573,13 @@ async function scenarioPendingCalendarDoesNotBlockRefresh() {
   await h.flushMicrotasks();
   assert.equal(h.hasRefreshTimer(), true);
   assert.equal(h.fetchCalls.length, 4);
-  assert.match(h.fetchCalls[3].url, /defer=comparison$/);
+  assert.match(h.fetchCalls[3].url, /defer=comparison%2Csession_groups$/);
 
   // Stale gen-1 calendar arriving later is ignored.
   const staleHeatmap = makeHeatmapFields();
   staleHeatmap.heatmap_daily[0].total_tokens = 8888;
   h.fetchCalls[1].resolveJson(
-    makeBillPayload({ ...staleHeatmap, deferred: ['comparison'] }),
+    makeBillPayload({ ...staleHeatmap, deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-stale"' },
   );
   await h.flushMicrotasks();
@@ -1441,7 +1588,7 @@ async function scenarioPendingCalendarDoesNotBlockRefresh() {
 
   // Gen-2 calendar resolves cleanly.
   h.fetchCalls[3].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-2"' },
   );
   await h.flushMicrotasks();
@@ -1470,7 +1617,7 @@ async function scenarioCalendarTimeoutRetryAndError() {
 
   await h.fireTimer(isBackoffTimer);
   assert.equal(h.fetchCalls.length, 3);
-  assert.match(h.fetchCalls[2].url, /defer=comparison$/);
+  assert.match(h.fetchCalls[2].url, /defer=comparison%2Csession_groups$/);
 
   // Attempt 1 times out -> waits for backoff before final retry 2.
   await h.fireTimer(isTimeoutTimer);
@@ -1479,7 +1626,7 @@ async function scenarioCalendarTimeoutRetryAndError() {
 
   await h.fireTimer(isBackoffTimer);
   assert.equal(h.fetchCalls.length, 4);
-  assert.match(h.fetchCalls[3].url, /defer=comparison$/);
+  assert.match(h.fetchCalls[3].url, /defer=comparison%2Csession_groups$/);
 
   // Attempt 2 times out -> bounded retries exhausted, enters deferred error state without toast.
   await h.fireTimer(isTimeoutTimer);
@@ -1500,7 +1647,7 @@ async function scenarioCalendarTimeoutRetryAndError() {
   await h.flushMicrotasks();
   assert.equal(h.fetchCalls.length, 6);
   h.fetchCalls[5].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-recovered"' },
   );
   await h.flushMicrotasks();
@@ -1515,7 +1662,7 @@ async function scenarioPollAfterClosingInsightsDefersComparison() {
   h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-1"' });
   await h.flushMicrotasks();
   h.fetchCalls[1].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-1"' },
   );
   await h.flushMicrotasks();
@@ -1542,11 +1689,11 @@ async function scenarioPollAfterClosingInsightsDefersComparison() {
   h.openTab(0);
   await h.firePoll();
   assert.equal(h.fetchCalls.length, 5);
-  assert.match(h.fetchCalls[4].url, /defer=comparison$/);
+  assert.match(h.fetchCalls[4].url, /defer=comparison%2Csession_groups$/);
   assert.equal(h.fetchCalls[4].headers['If-None-Match'], undefined);
 
   h.fetchCalls[4].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-2"' },
   );
   await h.flushMicrotasks();
@@ -1555,10 +1702,10 @@ async function scenarioPollAfterClosingInsightsDefersComparison() {
   assert.match(h.elements['daily-usage-heatmap'].innerHTML, /heatmap-calendar/);
   assert.match(h.elements['comparison-content'].innerHTML, /Loading comparison…/);
 
-  // Subsequent poll while Insights stays closed uses defer=comparison and its matching ETag.
+  // Subsequent poll while Insights stays closed uses defer=comparison,session_groups and its matching ETag.
   await h.firePoll();
   assert.equal(h.fetchCalls.length, 6);
-  assert.match(h.fetchCalls[5].url, /defer=comparison$/);
+  assert.match(h.fetchCalls[5].url, /defer=comparison%2Csession_groups$/);
   assert.equal(h.fetchCalls[5].headers['If-None-Match'], '"hm-2"');
   h.fetchCalls[5].resolve304('"hm-2"');
   await h.flushMicrotasks();
@@ -1582,7 +1729,7 @@ async function scenarioPollAfterClosingInsightsRequiresFreshOnFormatSwitch() {
   h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-1"' });
   await h.flushMicrotasks();
   h.fetchCalls[1].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-1"' },
   );
   await h.flushMicrotasks();
@@ -1600,28 +1747,28 @@ async function scenarioPollAfterClosingInsightsRequiresFreshOnFormatSwitch() {
   h.flushIdle();
   assert.deepEqual(h.odometerCalls.update, [19.75]);
 
-  // Close Insights and fire a poll: it switches from defer=null to defer=comparison,
+  // Close Insights and fire a poll: it switches from defer=null to defer=comparison,session_groups,
   // so it must drop the old ETag AND omit allow_stale=true to avoid serving an older cached $12.50 response.
   h.openTab(0);
   await h.firePoll();
   assert.equal(h.fetchCalls.length, 4);
-  assert.match(h.fetchCalls[3].url, /defer=comparison$/);
+  assert.match(h.fetchCalls[3].url, /defer=comparison%2Csession_groups$/);
   assert.equal(h.fetchCalls[3].headers['If-None-Match'], undefined);
   assert.doesNotMatch(h.fetchCalls[3].url, /allow_stale=true/);
 
-  // Fresh defer=comparison response keeps the $19.75 bill and commits its format + ETag.
-  const freshStaged = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] });
+  // Fresh defer=comparison,session_groups response keeps the $19.75 bill and commits its format + ETag.
+  const freshStaged = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] });
   freshStaged.summary.cost_cached_usd = 19.75;
   h.fetchCalls[3].resolveJson(freshStaged, { etag: '"hm-2"' });
   await h.flushMicrotasks();
   h.flushIdle();
   assert.deepEqual(h.odometerCalls.update, [19.75, 19.75]);
 
-  // Next poll stays on defer=comparison (same format), so allow_stale=true and If-None-Match resume.
+  // Next poll stays on defer=comparison,session_groups (same format), so allow_stale=true and If-None-Match resume.
   await h.firePoll();
   assert.equal(h.fetchCalls.length, 5);
   assert.match(h.fetchCalls[4].url, /allow_stale=true/);
-  assert.match(h.fetchCalls[4].url, /defer=comparison$/);
+  assert.match(h.fetchCalls[4].url, /defer=comparison%2Csession_groups$/);
   assert.equal(h.fetchCalls[4].headers['If-None-Match'], '"hm-2"');
 }
 
@@ -1633,7 +1780,7 @@ async function scenarioInsightsOpenedMidRefreshDefersUntilBillCommits() {
   h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-1"' });
   await h.flushMicrotasks();
   h.fetchCalls[1].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-1"' },
   );
   await h.flushMicrotasks();
@@ -1651,7 +1798,7 @@ async function scenarioInsightsOpenedMidRefreshDefersUntilBillCommits() {
   assert.equal(h.fetchCalls.length, 3);
 
   // Refreshed $19.75 bill arrives -> calendar and comparison are requested against the $19.75 snapshot.
-  const refreshedBill = makeBillPayload({ deferred: ['comparison', 'heatmap'] });
+  const refreshedBill = makeBillPayload();
   refreshedBill.summary.cost_cached_usd = 19.75;
   h.fetchCalls[2].resolveJson(refreshedBill, { etag: '"bill-2"' });
   await h.flushMicrotasks();
@@ -1660,12 +1807,12 @@ async function scenarioInsightsOpenedMidRefreshDefersUntilBillCommits() {
   assert.deepEqual(h.odometerCalls.update, [19.75]);
   assert.equal(h.fetchCalls.length, 5);
   const compCall = h.fetchCalls.slice(3).find((c) => !c.url.includes('defer='));
-  const hmCall = h.fetchCalls.slice(3).find((c) => /defer=comparison$/.test(c.url));
+  const hmCall = h.fetchCalls.slice(3).find((c) => /defer=comparison%2Csession_groups$/.test(c.url));
   assert.ok(compCall, 'Expected comparison fetch after refreshed bill commits');
   assert.ok(hmCall, 'Expected calendar fetch after refreshed bill commits');
   assert.equal(hmCall.aborted, false);
 
-  const hmPayload = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] });
+  const hmPayload = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] });
   hmPayload.summary.cost_cached_usd = 19.75;
   hmCall.resolveJson(hmPayload, { etag: '"hm-2"' });
   await h.flushMicrotasks();
@@ -1689,7 +1836,7 @@ async function scenarioInsightsOpenedMidPoll304StartsComparison() {
   h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-1"' });
   await h.flushMicrotasks();
   h.fetchCalls[1].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-1"' },
   );
   await h.flushMicrotasks();
@@ -1725,7 +1872,7 @@ async function scenarioStage2HeatmapUpdatesProjectionBeforeSavingEtag() {
   assert.equal(h.elements['analytics-projection-basis'].textContent, 'Current-month daily average × 30');
 
   // Stage 2 heatmap returns matching bill subset with updated $50 projection, basis, and new ETag.
-  const hm50 = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] });
+  const hm50 = makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] });
   hm50.analytics.projected_30d_usd = 50.0;
   hm50.analytics.monthly_projection_usd = 50.0;
   hm50.analytics.projection_basis = '30d_run_rate';
@@ -1757,7 +1904,7 @@ async function scenarioComparisonUpdatesProjectionBeforeSavingEtag() {
   h.fetchCalls[0].resolveJson(makeBillPayload(), { etag: '"bill-75"' });
   await h.flushMicrotasks();
   h.fetchCalls[1].resolveJson(
-    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison'] }),
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
     { etag: '"hm-75"' },
   );
   await h.flushMicrotasks();
@@ -1801,14 +1948,14 @@ async function scenarioStaleComparisonDroppedAfterPollCommitsNewerBill() {
   h.openTab(2);
   await h.flushMicrotasks();
   assert.equal(h.fetchCalls.length, 3);
-  assert.match(h.fetchCalls[1].url, /defer=comparison/);
+  assert.match(h.fetchCalls[1].url, /defer=comparison%2Csession_groups$/);
   assert.doesNotMatch(h.fetchCalls[2].url, /defer=/);
 
   // Stage-2 heatmap resolves with a newer full payload ($19.75, snapshot 2, same gen 1)
   // via fallback render, with comparison included.
-  const baseBill = makeBillPayload();
+  const baseBill = makeUsagePayload();
   const bill2 = {
-    ...makeBillPayload({
+    ...makeUsagePayload({
       summary: {
         ...baseBill.summary,
         cost_cached_usd: 19.75,
@@ -1816,6 +1963,7 @@ async function scenarioStaleComparisonDroppedAfterPollCommitsNewerBill() {
       },
       analytics: {
         ...baseBill.analytics,
+        top_sessions: [{ title: 'Current session data', tool: 'codex', cost_cached_usd: 19.75 }],
         comparison: {
           ...makeComparison(),
           current: { cost_cached_usd: 19.75, total_tokens: 1500, call_count: 5 },
@@ -1824,7 +1972,6 @@ async function scenarioStaleComparisonDroppedAfterPollCommitsNewerBill() {
     }),
     ...makeHeatmapFields(),
   };
-  delete bill2.deferred;
   h.fetchCalls[1].resolveJson(bill2, { etag: '"bill-2"' });
   await h.flushMicrotasks();
   h.flushIdle();
@@ -1833,15 +1980,24 @@ async function scenarioStaleComparisonDroppedAfterPollCommitsNewerBill() {
   assert.equal(h.fetchCalls[2].aborted, false);
 
   // Old comparison response ($12.50, gen 1, snapshot 1) resolves last and must be dropped.
-  h.fetchCalls[2].resolveJson(makeFullPayload(), { etag: '"full-1"' });
+  const old = makeFullPayload();
+  old.analytics.top_sessions = [{ title: 'Superseded session data', tool: 'codex', cost_cached_usd: 12.5 }];
+  h.fetchCalls[2].resolveJson(old, { etag: '"full-1"' });
   await h.flushMicrotasks();
 
   assert.deepEqual(h.odometerCalls.update, [19.75]);
   assert.match(h.elements['comparison-content'].innerHTML, /Est\. cost/);
   assert.match(h.elements['daily-usage-heatmap'].innerHTML, /heatmap-calendar/);
+  assert.match(h.elements['top-sessions-table-body'].innerHTML, /Current session data/);
+  assert.doesNotMatch(h.elements['top-sessions-table-body'].innerHTML, /Superseded session data/);
 }
 
 const scenarios = {
+  deferredSessionGroupsArriveWithComparison: scenarioDeferredSessionGroupsArriveWithComparison,
+  fullCalendarResponseIncludesSessionGroups: scenarioFullCalendarResponseIncludesSessionGroups,
+  olderStagedServerRetriesUsingLegacyDefer: scenarioOlderStagedServerRetriesUsingLegacyDefer,
+  legacyRetryDropsConditionalValidator: scenarioLegacyRetryDropsConditionalValidator,
+  unrelatedBadRequestIsNotRetried: scenarioUnrelatedBadRequestIsNotRetried,
   billThenStage2: scenarioBillThenStage2,
   insightsGroupedSessions: scenarioInsightsGroupedSessions,
   filterChangeDiscardsStage2: scenarioFilterChangeDiscardsStage2,
@@ -1889,6 +2045,11 @@ scenarios[scenario]().then(
 @pytest.mark.parametrize(
     "scenario",
     [
+        "deferredSessionGroupsArriveWithComparison",
+        "fullCalendarResponseIncludesSessionGroups",
+        "olderStagedServerRetriesUsingLegacyDefer",
+        "legacyRetryDropsConditionalValidator",
+        "unrelatedBadRequestIsNotRetried",
         "billThenStage2",
         "insightsGroupedSessions",
         "filterChangeDiscardsStage2",
@@ -1937,3 +2098,12 @@ def test_staged_loading_scenario(scenario: str) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"ok": True}
+
+
+def test_insights_averages_show_placeholders_before_usage_loads() -> None:
+    template = Path(__file__).resolve().parents[1] / "src" / "templates" / "index.html"
+    html = template.read_text(encoding="utf-8")
+    for field in ("analytics-avg-cost", "analytics-avg-tokens"):
+        average = re.search(rf'<dd\b[^>]*\bid="{field}"[^>]*>([^<]*)</dd>', html)
+        assert average is not None
+        assert average.group(1).strip() == "–"

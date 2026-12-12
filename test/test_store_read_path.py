@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -14,6 +15,7 @@ from src.parsers import codex as codex_parser
 from src.parsers import file_cache
 from src.parsers.claude import ClaudeCodeSource
 from src.parsers.contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession
+from src import usage_store
 from src.usage_store import write_usage_sessions
 
 
@@ -228,6 +230,40 @@ def _seed_all_providers() -> dict[str, UsageSession]:
     for provider, session in sessions.items():
         assert write_usage_sessions(provider, [session]) == 1
     return sessions
+
+
+def test_session_display_fields_match_full_reads_without_loading_events() -> None:
+    sessions = _seed_all_providers()
+    with sqlite3.connect(usage_store.resolve_db_path()) as connection:
+        connection.execute("UPDATE sessions SET metadata_json = '{}' WHERE provider = 'antigravity'")
+
+    for provider, seeded in sessions.items():
+        stored_id = seeded.id if provider == "antigravity" else f"{provider}:{seeded.id}"
+        other_provider = "antigravity" if provider != "antigravity" else "codex"
+        other_id = (
+            sessions[other_provider].id if other_provider == "antigravity"
+            else f"{other_provider}:{sessions[other_provider].id}"
+        )
+        authoritative, = usage_store.read_usage_sessions(provider, session_ids=[stored_id])
+        assert authoritative.events
+        assert authoritative.metadata == {
+            "estimated": provider == "antigravity",
+            "token_source": "estimated" if provider == "antigravity" else "reported",
+        }
+        # Place the match after a full batch of missing or foreign ids.
+        missing_ids = [f"missing-{index}" for index in range(500)]
+        assert usage_store._read_session_display_fields(provider, [other_id, *missing_ids, stored_id]) == {
+            stored_id: (authoritative.title, authoritative.metadata),
+        }
+
+
+def test_session_display_fields_fall_back_for_missing_or_unreadable_store(tmp_path: Path) -> None:
+    path = tmp_path / "unreadable.db"
+    ids = ["codex:missing"]
+    assert usage_store._read_session_display_fields("codex", ids, db_path=path) == {}
+    assert not path.exists()
+    path.write_text("not a SQLite database")
+    assert usage_store._read_session_display_fields("codex", ids, db_path=path) == {}
 
 
 def _poison_home_with_provider_logs(home: Path) -> None:

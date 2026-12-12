@@ -217,6 +217,41 @@ def _session_at(session_id, timestamp):
     return session
 
 
+def test_month_etag_matches_after_restart_cache_restore(monkeypatch, aggregation_clock):
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
+    monkeypatch.setenv("AI_USAGE_STAGED", "1")
+    write_usage_sessions("codex", [_session_at("first", aggregation_clock.current - timedelta(days=2))])
+    query = (
+        "/api/usage?tool=all&time_range=month&view=summary&include_window_bounds=false"
+        "&include_cost_breakdown=true&defer=comparison,heatmap,session_groups"
+    )
+    aggregate = Mock(wraps=aggregator._aggregate_usage_history)
+    monkeypatch.setattr(aggregator, "_aggregate_usage_history", aggregate)
+    with TestClient(app_module.app) as client:
+        first = client.get(query)
+        assert first.status_code == 200
+        assert aggregate.call_count == 1
+        aggregator._MONTH_CACHE_WRITER.submit(lambda: None).result(timeout=5)
+        full_query = "/api/usage?tool=all&time_range=month&view=full&include_window_bounds=false"
+        first_full = client.get(full_query)
+        assert first_full.status_code == 200
+        aggregation_count = aggregate.call_count
+        with aggregator._SESSION_CACHE_LOCK:
+            aggregator._SESSION_CACHE.clear()
+            aggregator._SESSION_ENTRY_CACHE.clear()
+        monkeypatch.setattr(aggregator, "_MONTH_CACHE_CHECKED", None)
+        with app_module._USAGE_RESPONSE_CACHE_LOCK:
+            app_module._USAGE_RESPONSE_CACHE.clear()
+
+        restored = client.get(query, headers={"If-None-Match": first.headers["etag"]})
+        assert aggregate.call_count == aggregation_count
+        assert restored.status_code == 304
+        assert restored.headers["etag"] == first.headers["etag"]
+        restored_full = client.get(full_query, headers={"If-None-Match": first_full.headers["etag"]})
+        assert restored_full.status_code == 304
+        assert restored_full.headers["etag"] == first_full.headers["etag"]
+
+
 def test_all_time_reuses_aggregation_across_minutes(monkeypatch, aggregation_clock):
     aggregation_clock.current -= timedelta(hours=1)
     write_usage_sessions("codex", [_session_at("first", aggregation_clock.current - timedelta(days=2))])
@@ -574,7 +609,7 @@ def test_prewarm_and_first_defer_request_share_one_build(monkeypatch, defer_stor
     monkeypatch.setattr(app_module, "get_tool_usage", build)
     dashboard_query = (
         "tool=all&time_range=month&view=summary&include_window_bounds=false"
-        "&include_cost_breakdown=true&defer=heatmap,comparison"
+        "&include_cost_breakdown=true&defer=heatmap,comparison,session_groups"
     )
     with _count_result_waiters(monkeypatch) as (waiters, reached), _blocked_refresh(monkeypatch) as (started, release):
         with ThreadPoolExecutor(max_workers=2) as workers:
@@ -587,8 +622,76 @@ def test_prewarm_and_first_defer_request_share_one_build(monkeypatch, defer_stor
             prewarm.result(timeout=5)
             response = first.result(timeout=5)
     assert build.call_count == 1
-    assert [tuple(sorted(call.kwargs.get("defer", ()))) for call in build.call_args_list] == [("comparison", "heatmap")]
-    assert response.get("deferred") == ["comparison", "heatmap"]
+    assert build.call_args.kwargs["defer"] == ("comparison", "heatmap", "session_groups")
+    assert response.get("deferred") == ["comparison", "heatmap", "session_groups"]
+    assert "top_sessions" not in response["analytics"]
+
+
+@pytest.mark.parametrize("retry_until_stable", [True, False])
+def test_restart_cache_waits_for_a_stable_bill_to_be_published(
+    monkeypatch, defer_store, retry_until_stable,
+) -> None:
+    client = defer_store
+    real_usage = app_module.get_tool_usage
+    real_set_result = app_module._UsageJob.set_result
+    builds = 0
+    completed = []
+    queued = []
+
+    def usage_then_write(*args, **kwargs):
+        nonlocal builds
+        payload = real_usage(*args, **kwargs)
+        builds += 1
+        if builds == 1 or not retry_until_stable:
+            write_usage_sessions("codex", [_session(f"while-building-{builds}")])
+        return payload
+
+    def record_result(job, body):
+        real_set_result(job, body)
+        completed.append((job, body))
+
+    def record_submission(write):
+        if not completed:
+            queued.append((False, False, False))
+            return
+        job, body = completed[-1]
+        published = app_module._USAGE_RESPONSE_CACHE.get(job.key.view)
+        queued.append((
+            job.done(),
+            published is not None and (published.body, published.etag) == body,
+            write.is_current(),
+        ))
+
+    monkeypatch.setattr(app_module, "get_tool_usage", usage_then_write)
+    monkeypatch.setattr(app_module._UsageJob, "set_result", record_result)
+    monkeypatch.setattr(aggregator, "_queue_month_cache_write", record_submission)
+    response = client.get(
+        "/api/usage?tool=all&time_range=month&view=summary&include_window_bounds=false"
+        "&include_cost_breakdown=true&defer=heatmap,comparison,session_groups"
+    )
+    assert response.status_code == 200
+    assert response.headers["etag"] == completed[-1][1].etag
+    if retry_until_stable:
+        assert builds == 2
+        assert queued == [(True, True, True)]
+    else:
+        assert builds == app_module._USAGE_BUILD_ATTEMPTS
+        assert queued == []
+
+
+def test_restart_cache_submission_failure_keeps_the_bill_available(monkeypatch, defer_store) -> None:
+    submit = Mock(side_effect=OSError("simulated cache worker submission failure"))
+    monkeypatch.setattr(aggregator._MONTH_CACHE_WRITER, "submit", submit)
+    client = defer_store
+    query = (
+        "tool=all&time_range=month&view=summary&include_window_bounds=false"
+        "&include_cost_breakdown=true&defer=heatmap,comparison,session_groups"
+    )
+
+    first = _usage(client, query)
+    assert _usage(client, query) == first
+    submit.assert_called_once()
+    assert not app_module._USAGE_RESPONSE_JOBS
 
 
 def test_revision_retry_keeps_defer_forwarded(monkeypatch, defer_store) -> None:

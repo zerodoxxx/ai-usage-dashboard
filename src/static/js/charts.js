@@ -12,6 +12,8 @@
   'use strict';
 
   const FONT_FAMILY = 'Archivo, ui-sans-serif, system-ui, sans-serif';
+  const CHART_SCRIPT_URL = 'https://cdn.jsdelivr.net/npm/chart.js@4.5.1/dist/chart.umd.min.js';
+  const CHART_SCRIPT_INTEGRITY = 'sha384-jb8JQMbMoBUzgWatfe6COACi2ljcDdZQ2OxczGA3bGNeWe+6DChMTBJemed7ZnvJ';
   const EMPTY_TEXT = 'No usage in this period';
   const METRIC_STORAGE_KEY = 'aiud.heatmapMetric';
   const HEATMAP_METRICS = ['cost', 'tokens', 'calls'];
@@ -48,6 +50,7 @@
 
   let palette = {};
   let initialized = false;
+  let chartLibraryLoading = true;
   let chartAnimationDefaults = null;
   let receivedPayload = false;
   let drawScheduled = false;
@@ -326,6 +329,46 @@
     }, { once: true });
   }
 
+  function loadChartLibrary() {
+    function settled() {
+      chartLibraryLoading = false;
+      if (typeof Chart !== 'undefined') {
+        applyChartDefaults();
+        watchDevicePixelRatio();
+      }
+      scheduleDraw();
+    }
+    if (typeof Chart !== 'undefined') {
+      settled();
+      return;
+    }
+    // Canvas charts can wait for the CDN while dashboard data and HTML charts render.
+    const script = document.createElement('script');
+    script.async = true;
+    script.integrity = CHART_SCRIPT_INTEGRITY;
+    script.crossOrigin = 'anonymous';
+    script.addEventListener('load', settled, { once: true });
+    script.addEventListener('error', settled, { once: true });
+    script.src = CHART_SCRIPT_URL;
+    document.head.appendChild(script);
+  }
+
+  function activateDashboardFont() {
+    // The stylesheet starts with non-matching media so it cannot block first paint.
+    const stylesheet = byId('dashboard-font');
+    if (!stylesheet) return;
+    const activate = () => { stylesheet.media = 'all'; };
+    document.fonts?.addEventListener('loadingdone', () => {
+      // Remeasure canvas text now that the async web font has loaded.
+      Object.values(charts).forEach((inst) => {
+        if (inst) inst.fontRefreshPending = true;
+      });
+      scheduleDraw();
+    });
+    if (stylesheet.sheet) activate();
+    else stylesheet.addEventListener('load', activate, { once: true });
+  }
+
   function refreshTheme() {
     readPalette();
     applyChartDefaults();
@@ -374,6 +417,13 @@
       frame.classList.remove('is-empty');
       if (note) note.remove();
     }
+  }
+
+  function canDrawCanvas(canvas) {
+    if (!canvas || chartLibraryLoading) return false;
+    if (typeof Chart !== 'undefined') return true;
+    setFrameEmpty(canvas, true, 'Chart unavailable');
+    return false;
   }
 
   function describeCanvas(canvas, text) {
@@ -1092,7 +1142,7 @@
 
     const canvas = canvasFor('chart-daily');
     let hover = -1;
-    if (canvas && typeof Chart !== 'undefined') {
+    if (canDrawCanvas(canvas)) {
       const empty = !days.some((day) => day.cost > 0 || day.calls > 0 || day.tokens > 0);
       setFrameEmpty(canvas, empty);
       canvas.setAttribute('aria-label', 'Daily spend and API calls lines over token volume bars');
@@ -1147,7 +1197,7 @@
     if (titleEl) titleEl.textContent = `Activity by hour (${localTimeZoneLabel(data.timezone)})`;
 
     const canvas = canvasFor('chart-hourly-activity');
-    if (!canvas || typeof Chart === 'undefined') return;
+    if (!canDrawCanvas(canvas)) return;
 
     const labels = Array.from({ length: 24 }, (_, i) => `${String(i).padStart(2, '0')}:00`);
     const tokens = new Array(24).fill(0);
@@ -1242,7 +1292,7 @@
 
   function updateCacheChart(data) {
     const canvas = canvasFor('chart-cache-trend');
-    if (!canvas || typeof Chart === 'undefined') return;
+    if (!canDrawCanvas(canvas)) return;
     const days = normalizeTimeline(data.timeline);
     const multiYear = spansYears(days);
     setFrameEmpty(canvas, !days.some((day) => day.cacheRate !== null));
@@ -1550,13 +1600,11 @@
     renderDonutText(split);
 
     const canvas = canvasFor('chart-cost-by-tool');
-    if (!canvas) return;
+    if (!canDrawCanvas(canvas)) return;
     const unpriced = metric === 'cost' && !rows.length
       && (num(data.summary?.total_tokens) > 0 || aggregateByTool(data, 'tokens').length > 0);
     setFrameEmpty(canvas, !rows.length, unpriced
       ? 'No priced usage in this period. Switch to Tokens to see volume.' : EMPTY_TEXT);
-    if (typeof Chart === 'undefined') return;
-
     let inst = discardIfStale('donut', canvas);
     if (!inst) {
       const ui = { pointer: null };
@@ -2445,7 +2493,7 @@
   }
 
   function canSchedule(section, active) {
-    if (!section.intersecting) return false;
+    if (!section.intersecting || (section.key && chartLibraryLoading)) return false;
     if (!active) return Boolean(section.pending?.allowInactive);
     return section.pending || section.focusPending || needsRefresh(section);
   }
@@ -2473,7 +2521,7 @@
       forceNoAnimation = !pending.animate;
       try {
         section.render(pending.data, pending.ctx, latestFocus);
-        section.drawn = true;
+        section.drawn = !section.key || typeof Chart !== 'undefined';
       } finally {
         forceNoAnimation = false;
       }
@@ -2549,8 +2597,8 @@
     if (initialized) return;
     initialized = true;
     readPalette();
-    applyChartDefaults();
     observeSections();
+    if (sections.some((section) => section.key && section.target)) loadChartLibrary();
     heatmapState.metric = loadChartChoice(METRIC_STORAGE_KEY, HEATMAP_METRICS, 'cost');
     bindSegmentedControl(byId('heatmap-metric'), 'metric', heatmapState.metric, setHeatmapMetric);
     splitMode = loadChartChoice(SPLIT_STORAGE_KEY, Object.keys(SPLIT_MODES), 'cost-tool');
@@ -2559,18 +2607,8 @@
     haikuBasis = loadChartChoice(HAIKU_BASIS_STORAGE_KEY, HAIKU_BASES, 'include');
     bindSegmentedControl(byId('haiku-basis'), 'basis', haikuBasis, setHaikuBasis);
     document.addEventListener('themechange', refreshTheme);
-    watchDevicePixelRatio();
     window.addEventListener('scroll', () => hideTooltip(), { passive: true });
-    if (document.fonts && document.fonts.ready) {
-      // Canvas text needs the web font before the first measured draw; redraw once it is ready.
-      document.fonts.ready.then(() => {
-        sections.forEach((section) => {
-          const inst = charts[section.key];
-          if (inst) inst.fontRefreshPending = true;
-        });
-        scheduleDraw();
-      });
-    }
+    activateDashboardFont();
   }
 
   function updateCharts(data, ctx) {

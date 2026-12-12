@@ -128,7 +128,7 @@ managed_process() {
 healthy() {
   local pid="$1" port="$2"
   lsof -nP -a -p "$pid" -iTCP:"$port" -sTCP:LISTEN -t >/dev/null 2>&1 &&
-    curl --silent --fail --max-time 1 "http://127.0.0.1:$port/api/health" >/dev/null 2>&1
+    curl -q --noproxy '*' --silent --fail --max-time 1 "http://127.0.0.1:$port/api/health" >/dev/null 2>&1
 }
 
 show_running() {
@@ -396,7 +396,9 @@ if [[ -z "$pid" ]]; then
   exit 1
 fi
 
-for _ in {1..120}; do
+readiness_started=$SECONDS
+readiness_attempt=0
+while (( SECONDS - readiness_started < 60 )); do
   if ! kill -0 "$pid" 2>/dev/null; then
     echo "Dashboard failed to start. See $LOG_FILE" >&2
     cleanup_owned_markers "$pid"
@@ -407,7 +409,16 @@ for _ in {1..120}; do
     open_browser "$PORT"
     exit 0
   fi
-  sleep 0.5
+  if (( readiness_attempt < 8 )); then
+    sleep 0.05
+  elif (( readiness_attempt < 16 )); then
+    sleep 0.1
+  elif (( readiness_attempt < 24 )); then
+    sleep 0.25
+  else
+    sleep 0.5
+  fi
+  readiness_attempt=$((readiness_attempt + 1))
 done
 
 echo "Dashboard did not become ready within 60 seconds. See $LOG_FILE" >&2

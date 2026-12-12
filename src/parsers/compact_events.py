@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import sys
 from array import array
+from base64 import b64decode, b64encode
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from math import isfinite
 from typing import Any, overload
 
 _TTFT_KINDS = ("recorded", "derived", "turn")
@@ -74,6 +76,8 @@ def _pack_provenance(row: Mapping[str, Any]) -> int:
 
 
 _MEMO_FLAG_MASK = _MEMO | _MEMO_REPORTED | _TIME_DEPENDENT | _MEMO_SPLIT
+_KIND_MASK = 3 << _KIND_SHIFT
+_EVENT_FLAG_MASK = _MEMO_FLAG_MASK | _TIMED | _TTFT | _KIND_MASK | _PROVENANCE_MASK
 
 
 def _clear_memo_columns(ints: array, floats: array, row_count: int) -> None:
@@ -86,6 +90,21 @@ def _clear_memo_columns(ints: array, floats: array, row_count: int) -> None:
             ints[flag_offset] &= ~_MEMO_FLAG_MASK
             float_offset = row_index * _FLOAT_STRIDE + 2
             floats[float_offset:float_offset + 7] = memo_reset
+
+
+def _decode_cache_column(data: Any, typecode: str, length: int) -> array:
+    column = array(typecode)
+    byte_count = length * column.itemsize
+    if type(data) is not str or len(data) != ((byte_count + 2) // 3) * 4:
+        raise ValueError("CompactUsageEvents cache column length mismatch")
+    try:
+        raw = b64decode(data, validate=True)
+    except ValueError as exc:
+        raise ValueError("CompactUsageEvents cache column is not base64") from exc
+    if len(raw) != byte_count:
+        raise ValueError("CompactUsageEvents cache column byte length mismatch")
+    column.frombytes(raw)
+    return column
 
 
 class CompactUsageEvents(Sequence):
@@ -143,6 +162,7 @@ class CompactUsageEvents(Sequence):
         reported: dict[int, tuple[Any, Any, Any]] = {}
         catalog: Any = None
         version: Any = None
+        has_memos = False
         nan = float("nan")
         for index, (row, call_count, timing, ttft) in enumerate(rows):
             flags = _pack_provenance(row) << _PROVENANCE_SHIFT
@@ -161,7 +181,10 @@ class CompactUsageEvents(Sequence):
             if memo is not None:
                 memo_catalog, memo_version, cost_time, cost = memo
                 if cost_time is None or cost_time == ((row.get("timestamp") or fallback_time),):
+                    if has_memos and (catalog is not memo_catalog or version != memo_version):
+                        raise ValueError("CompactUsageEvents cannot mix event pricing contexts")
                     catalog, version = memo_catalog, memo_version
+                    has_memos = True
                     flags |= _MEMO
                     if cost_time is not None:
                         flags |= _TIME_DEPENDENT
@@ -308,6 +331,68 @@ class CompactUsageEvents(Sequence):
             raise IndexError("event index out of range")
         return self._event_at(self._selection[position] if self._selection is not None else position)
 
+    def _cache_state(self, catalog: Any, version: Any) -> dict[str, Any]:
+        """Encode unsliced events for a local cache keyed by effective prices."""
+        if self._selection is not None or self._placed is not None:
+            raise ValueError("CompactUsageEvents cache cannot store a view")
+        has_memos = self._pricing_catalog is not None or self._pricing_version is not None
+        if has_memos and (self._pricing_catalog is not catalog or self._pricing_version != version):
+            raise ValueError("CompactUsageEvents cache pricing context mismatch")
+        return {
+            "byteorder": sys.byteorder,
+            "count": self._count,
+            "ints": b64encode(self._ints.tobytes()).decode("ascii"),
+            "floats": b64encode(self._floats.tobytes()).decode("ascii"),
+            "timestamps": list(self._timestamps),
+            "models": list(self._models),
+            "reported": list(self._reported.items()),
+            "fallback_time": self._fallback_time,
+        }
+
+    @classmethod
+    def _from_cache_state(
+        cls, state: Mapping[str, Any], catalog: Any, version: Any,
+    ) -> "CompactUsageEvents":
+        """Decode local state after the caller validates its pricing fingerprint."""
+        if not isinstance(state, Mapping) or state.get("byteorder") != sys.byteorder:
+            raise ValueError("CompactUsageEvents cache byte order mismatch")
+        if "selection" in state or "placed" in state:
+            raise ValueError("CompactUsageEvents cache cannot store a view")
+        count = state.get("count")
+        if type(count) is not int or count < 0:
+            raise ValueError("CompactUsageEvents cache count must be a non-negative int")
+        ints = _decode_cache_column(state.get("ints"), "q", count * _INT_STRIDE)
+        floats = _decode_cache_column(state.get("floats"), "d", count * _FLOAT_STRIDE)
+        for row_index, flags in enumerate(ints[_INT_STRIDE - 1::_INT_STRIDE]):
+            if (
+                flags & ~_EVENT_FLAG_MASK
+                or ((flags & _KIND_MASK) >> _KIND_SHIFT) >= len(_TTFT_KINDS)
+                or (flags & _MEMO_FLAG_MASK and not flags & _MEMO)
+            ):
+                raise ValueError("CompactUsageEvents cache contains invalid event flags")
+            start = row_index * _FLOAT_STRIDE
+            cost_end = start + (_FLOAT_STRIDE if flags & _MEMO_SPLIT else 5)
+            if (
+                (flags & _TIMED and not isfinite(floats[start]))
+                or (flags & _TTFT and not isfinite(floats[start + 1]))
+                or (flags & _MEMO and not all(map(isfinite, floats[start + 2:cost_end])))
+            ):
+                raise ValueError("CompactUsageEvents cache contains a nonfinite active event value")
+        raw_reported = state.get("reported")
+        if not isinstance(raw_reported, list):
+            raise ValueError("CompactUsageEvents cache reported costs must be a list")
+        try:
+            reported = dict(raw_reported)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("CompactUsageEvents cache reported costs contain invalid entries") from exc
+        if len(reported) != len(raw_reported):
+            raise ValueError("CompactUsageEvents cache reported costs contain duplicate indices")
+        return cls._decode_state(
+            {**state, "ints": ints, "floats": floats, "reported": reported,
+             "timestamps": state.get("timestamps"), "models": state.get("models")},
+            pricing=(catalog, version),
+        )
+
     def to_state(self) -> dict[str, Any]:
         """Return a data-only state mapping without pricing catalog or memo refs."""
         ints = array("q", self._ints)
@@ -329,6 +414,12 @@ class CompactUsageEvents(Sequence):
     @classmethod
     def from_state(cls, state: Mapping[str, Any]) -> "CompactUsageEvents":
         """Rebuild a CompactUsageEvents instance from ``to_state()`` without memo state."""
+        return cls._decode_state(state)
+
+    @classmethod
+    def _decode_state(
+        cls, state: Mapping[str, Any], *, pricing: tuple[Any, Any] | None = None,
+    ) -> "CompactUsageEvents":
         if not isinstance(state, Mapping):
             raise TypeError("CompactUsageEvents state must be a mapping")
         count = state["count"]
@@ -367,8 +458,9 @@ class CompactUsageEvents(Sequence):
         if len(floats) != n_events * _FLOAT_STRIDE:
             raise ValueError("CompactUsageEvents floats array length mismatch")
 
-        # Never carry pricing memo flags/values into reconstructed instances.
-        _clear_memo_columns(ints, floats, n_events)
+        # Public state has no price fingerprint and cannot preserve memos.
+        if pricing is None:
+            _clear_memo_columns(ints, floats, n_events)
 
         raw_selection = state.get("selection")
         selection: array | None
@@ -406,6 +498,13 @@ class CompactUsageEvents(Sequence):
                 v is not None and type(v) not in (int, float) for v in vals[1:]
             ):
                 raise ValueError("CompactUsageEvents reported values must be numbers or None")
+            if pricing is not None:
+                try:
+                    finite = all(v is None or isfinite(v) for v in vals)
+                except OverflowError:
+                    finite = False
+                if not finite:
+                    raise ValueError("CompactUsageEvents cache contains a nonfinite reported cost")
             reported[idx] = (vals[0], vals[1], vals[2])
 
         fallback_time = state.get("fallback_time")
@@ -423,9 +522,10 @@ class CompactUsageEvents(Sequence):
                     raise ValueError("CompactUsageEvents placed entry invalid")
                 placed[idx] = ts
 
+        catalog, version = pricing or (None, None)
         return cls(
             count, ints, floats, timestamps, models, reported,
-            None, None, fallback_time, selection, placed,
+            catalog, version, fallback_time, selection, placed,
         )
 
     def __repr__(self) -> str:

@@ -24,14 +24,13 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><style>rect%7Bfill:%2317191C%7D@media (prefers-color-scheme:dark)%7Brect%7Bfill:%23EDEAE3%7D%7D</style><rect x='1' y='7' width='3.5' height='8' rx='1'/><rect x='6.25' y='1' width='3.5' height='14' rx='1'/><rect x='11.5' y='4.5' width='3.5' height='10.5' rx='1'/></svg>">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&display=swap">
+  <link id="dashboard-font" rel="stylesheet" media="print" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&display=swap">
   <link rel="stylesheet" href="/static/css/dashboard.css">
   <link rel="stylesheet" href="/static/css/charts.css">
   <link rel="stylesheet" href="/static/css/register.css">
   <link rel="stylesheet" href="/static/css/receipt.css">
   <link rel="stylesheet" href="/static/css/skyline.css">
   <link rel="stylesheet" href="/static/css/linked.css">
-  <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.5.1/dist/chart.umd.min.js" integrity="sha384-jb8JQMbMoBUzgWatfe6COACi2ljcDdZQ2OxczGA3bGNeWe+6DChMTBJemed7ZnvJ" crossorigin="anonymous"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -427,12 +426,12 @@
           </div>
           <div class="stat">
             <dt class="stat__label">Average cost per session</dt>
-            <dd id="analytics-avg-cost" class="stat__value">$0.00</dd>
+            <dd id="analytics-avg-cost" class="stat__value">–</dd>
             <dd class="stat__detail">Cached-rate estimate</dd>
           </div>
           <div class="stat">
             <dt class="stat__label">Average tokens per session</dt>
-            <dd id="analytics-avg-tokens" class="stat__value">0</dd>
+            <dd id="analytics-avg-tokens" class="stat__value">–</dd>
             <dd class="stat__detail">Across filtered sessions</dd>
           </div>
           <div class="stat">
