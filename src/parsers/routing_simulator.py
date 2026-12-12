@@ -494,6 +494,12 @@ def _extract_session_contributions(
                 ev_cost_source = "reported"
                 ev_pricing_status = "reported"
 
+            if ev_reported is not None:
+                if ev_cached is None:
+                    ev_cached = ev_reported
+                if ev_uncached is None:
+                    ev_uncached = ev_reported
+
             if ev_cached is not None:
                 cost_sums[0] += ev_cached
             if ev_uncached is not None:

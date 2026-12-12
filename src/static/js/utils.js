@@ -90,8 +90,12 @@
       return { valid: false, error: 'Target configuration must be an object.' };
     }
     // Blank/whitespace input must be rejected before Number() turns it into 0.
-    const isBlank = (value) => typeof value === 'string' && value.trim() === '';
-    if (isBlank(raw.minPct) || isBlank(raw.maxPct)) {
+    // Only finite numbers and non-blank numeric strings are accepted (null/boolean/array are not).
+    const isMissing = (value) => !(
+      (typeof value === 'number' && Number.isFinite(value))
+      || (typeof value === 'string' && value.trim() !== '')
+    );
+    if (isMissing(raw.minPct) || isMissing(raw.maxPct)) {
       return { valid: false, error: 'Enter both minimum and maximum percentages.' };
     }
     const minPct = Number(raw.minPct);

@@ -613,6 +613,68 @@ const scenarios = {
     assert.equal(h.mounts['readout-haiku'].textContent, '10.0%');
     assert.equal(h.mounts['card-haiku-subtext'].textContent, 'Of all Claude tokens, below the 20–40% target');
   },
+
+  nullPercentages() {
+    const { validateAllocationTarget } = createHarness().window.DashboardUtils;
+    const bad = [
+      { minPct: null, maxPct: 70 },
+      { minPct: 60, maxPct: null },
+      { minPct: undefined, maxPct: 70 },
+      { minPct: true, maxPct: 70 },
+      { minPct: 60, maxPct: false },
+      { minPct: [], maxPct: 70 },
+      { minPct: 60, maxPct: [70] },
+    ];
+    for (const raw of bad) {
+      const result = validateAllocationTarget({ models: [], ...raw });
+      assert.equal(result.valid, false, `expected rejection for ${JSON.stringify(raw)}`);
+    }
+    assert.equal(
+      validateAllocationTarget({ models: [], minPct: null, maxPct: 70 }).error,
+      'Enter both minimum and maximum percentages.',
+    );
+    assert.equal(validateAllocationTarget({ models: [], minPct: '0', maxPct: 70 }).valid, true);
+    assert.equal(validateAllocationTarget({ models: [], minPct: 0, maxPct: '70' }).valid, true);
+  },
+
+  cachedExceedsTotalClamped() {
+    const h = createHarness();
+    const payload = {
+      timeline: [{ date: '2026-09-01' }],
+      model_index: { h: { model: 'Claude Haiku 4.5' }, s: { model: 'Claude Sonnet 4' } },
+      timeline_by_model: {
+        h: [{ total_tokens: 50, cached_input: 80 }],
+        s: [{ total_tokens: 100, cached_input: 0 }],
+      },
+      models: [
+        { model: 'Claude Haiku 4.5', total_tokens: 50, cached_input: 80 },
+        { model: 'Claude Sonnet 4', total_tokens: 100, cached_input: 0 },
+      ],
+    };
+    h.window.DashboardCharts.updateCharts(payload, { tool: 'all' });
+    h.mounts['haiku-basis'].fire('click', { target: h.basisButtons[1] });
+    // Haiku has no non-cache tokens (clamped to 0), so its share is 0 / 100, never negative.
+    assert.equal(h.mounts['readout-haiku'].textContent, '0.0%');
+  },
+
+  trimmedModelNamesMatchSelection() {
+    const saved = JSON.stringify({ preset: 'custom', models: ['claude-haiku-4'], minPct: 10, maxPct: 90 });
+    const h = createHarness({ storedRaw: saved });
+    const payload = {
+      timeline: [{ date: '2026-09-01' }],
+      model_index: { h: { model: 'claude-haiku-4 ' }, s: { model: 'Claude Sonnet 4' } },
+      timeline_by_model: {
+        h: [{ total_tokens: 50, cached_input: 0 }],
+        s: [{ total_tokens: 50, cached_input: 0 }],
+      },
+      models: [
+        { model: 'claude-haiku-4 ', total_tokens: 50, cached_input: 0 },
+        { model: 'Claude Sonnet 4', total_tokens: 50, cached_input: 0 },
+      ],
+    };
+    h.window.DashboardCharts.updateCharts(payload, { tool: 'all' });
+    assert.equal(h.mounts['readout-haiku'].textContent, '50.0%');
+  },
 };
 
 Promise.resolve(scenarios[scenario]()).catch((err) => {
@@ -657,6 +719,18 @@ def test_invalid_data_and_corrupt_storage_resilience() -> None:
 
 def test_blank_percentage_inputs_rejected_and_literal_zero_accepted() -> None:
     _run_node("blankPercentages")
+
+
+def test_null_and_non_numeric_percentages_rejected() -> None:
+    _run_node("nullPercentages")
+
+
+def test_cached_input_exceeding_total_tokens_is_clamped_to_zero() -> None:
+    _run_node("cachedExceedsTotalClamped")
+
+
+def test_untrimmed_model_name_matches_trimmed_selection() -> None:
+    _run_node("trimmedModelNamesMatchSelection")
 
 
 def test_rerender_on_filter_and_disclosure_accessibility() -> None:

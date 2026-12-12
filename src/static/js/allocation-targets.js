@@ -82,7 +82,7 @@
   }
 
   function shareTokens(row, excludeCache) {
-    return num(row && row.total_tokens) - (excludeCache ? num(row && row.cached_input) : 0);
+    return Math.max(0, num(row && row.total_tokens) - (excludeCache ? num(row && row.cached_input) : 0));
   }
 
   function formatPctLabel(value) {
@@ -158,7 +158,7 @@
     const { modelTier } = utils();
     const selectedSet = new Set(target.models);
     const series = Object.entries(data.timeline_by_model || {}).map(([key, values]) => {
-      const modelName = String((data.model_index && data.model_index[key] && data.model_index[key].model) || '');
+      const modelName = String((data.model_index && data.model_index[key] && data.model_index[key].model) || '').trim();
       const tier = modelTier ? modelTier(modelName) : null;
       return { modelName, tier, values: Array.isArray(values) ? values : [] };
     }).filter(({ tier }) => (!claudeOnly || Boolean(tier)));
@@ -283,7 +283,7 @@
     let rawDenominatorTokens = 0;
 
     for (const model of models) {
-      const name = String((model && model.model) || '');
+      const name = String((model && model.model) || '').trim();
       const tier = modelTier ? modelTier(name) : null;
       if (claudeOnly && !tier) continue;
       const tokens = shareTokens(model, excludeCache);

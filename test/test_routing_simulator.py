@@ -952,3 +952,20 @@ def test_provider_qualified_unpriced_source_with_reported_cost_routes_per_provid
     assert result["routed"]["total_tokens"] == 100_000
     assert result["routed"]["baseline_cost_usd"] == pytest.approx(2.0)
     assert result["excluded"]["by_reason"]["unknown_source_price"]["total_tokens"] == 900_000
+
+
+def test_event_reported_cost_without_cached_cost_is_not_double_counted_in_residual():
+    from src.parsers.routing_simulator import _extract_session_contributions
+
+    session = _session(
+        "claude", "s1", "claude-sonnet-4",
+        uncached_input=100, call_count=2,
+        reported_cost_usd=1.0, cost_uncached_usd=1.0,
+        usage_events=[_event("claude-sonnet-4", uncached_input=60, reported_cost_usd=0.6)],
+    )
+    contribs, has_events = _extract_session_contributions([session], ["driver"])
+
+    assert has_events
+    assert sum(c.reported_cost_usd or 0.0 for c in contribs) == pytest.approx(1.0)
+    assert sum(c.cost_cached_usd or 0.0 for c in contribs) == pytest.approx(1.0)
+    assert sum(c.cost_uncached_usd or 0.0 for c in contribs) == pytest.approx(1.0)
