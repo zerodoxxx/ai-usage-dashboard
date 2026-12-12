@@ -11,10 +11,12 @@ import time
 import urllib.request
 import urllib.error
 from pathlib import Path
+from unittest.mock import Mock
 import uvicorn
 
 import src.app as app_module
 from src.app import NO_STORE_HEADERS, _static_asset_version, version_static_assets
+from src.parsers import aggregator
 from src.usage_store import write_usage_sessions
 from test_store_read_path import TestClient, _make_session
 from tests_agy_support import write_conversation
@@ -132,7 +134,7 @@ def test_prewarm_usage_caches_prioritizes_the_dashboard_default(monkeypatch) -> 
     monkeypatch.setattr(app_module, "_get_usage_response", get_usage_response)
     app_module._prewarm_usage_caches()
 
-    assert calls == [("all", "month", False, False, True, ("comparison", "heatmap"))]
+    assert calls == [("all", "month", False, False, True, ("comparison", "heatmap", "session_groups"))]
 
 
 def _defer_usage_client(monkeypatch, calls: list[tuple[str, ...]]) -> TestClient:
@@ -179,6 +181,34 @@ def test_usage_defer_tokens_are_normalised_and_forwarded(monkeypatch) -> None:
     assert calls == [("comparison", "heatmap")]
 
 
+def test_staged_month_omits_session_groups_until_insights_requests_them(monkeypatch) -> None:
+    group = Mock(wraps=aggregator._session_group_analytics)
+    monkeypatch.setattr(aggregator, "_session_group_analytics", group)
+    client = _defer_usage_client(monkeypatch, [])
+    month = "/api/usage?tool=all&time_range=month&view=summary&include_window_bounds=false"
+    legacy_url = f"{month}&defer=heatmap,comparison"
+    group_fields = {"avg_cost_per_session_usd", "avg_tokens_per_session", "top_sessions"}
+
+    bill = client.get(f"{legacy_url},session_groups")
+    calendar = client.get(f"{month}&defer=comparison,session_groups")
+    assert bill.status_code == calendar.status_code == 200
+    assert bill.json()["deferred"] == ["comparison", "heatmap", "session_groups"]
+    assert calendar.json()["deferred"] == ["comparison", "session_groups"]
+    assert "heatmap_daily" in calendar.json()
+    assert group_fields.isdisjoint(bill.json()["analytics"])
+    assert group_fields.isdisjoint(calendar.json()["analytics"])
+    group.assert_not_called()
+
+    legacy = client.get(legacy_url, headers={"If-None-Match": bill.headers["etag"]})
+    insights = client.get(month)
+    assert legacy.status_code == insights.status_code == 200
+    assert legacy.headers["etag"] != bill.headers["etag"]
+    assert group.call_count == 2
+    assert "deferred" not in insights.json()
+    for field in group_fields:
+        assert insights.json()["analytics"][field] == legacy.json()["analytics"][field]
+
+
 def test_usage_rejects_unknown_defer_token(monkeypatch) -> None:
     client = _defer_usage_client(monkeypatch, [])
 
@@ -192,10 +222,11 @@ def test_usage_staging_off_ignores_defer(monkeypatch) -> None:
     calls: list[tuple[str, ...]] = []
     client = _defer_usage_client(monkeypatch, calls)
 
-    response = client.get("/api/usage?tool=all&time_range=month&defer=heatmap,comparison,bogus")
+    response = client.get("/api/usage?tool=all&time_range=month&defer=heatmap,comparison,session_groups,bogus")
 
     assert response.status_code == 200
     assert "deferred" not in response.json()
+    assert "top_sessions" in response.json()["analytics"]
     assert calls == [()]
 
 
@@ -250,7 +281,7 @@ def test_dashboard_lifespan_prewarms_usage_caches(monkeypatch) -> None:
     with TestClient(app_module.app) as client:
         dashboard_response = client.get(
             "/api/usage?tool=all&time_range=month&view=summary&include_window_bounds=false"
-            "&include_cost_breakdown=true&defer=heatmap,comparison"
+            "&include_cost_breakdown=true&defer=heatmap,comparison,session_groups"
         )
         assert [call[2]["time_range"] for call in calls if call[0] == "get_tool_usage"] == ["month"]
         response = client.get("/api/usage?view=summary&include_window_bounds=false")

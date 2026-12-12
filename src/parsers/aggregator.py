@@ -43,7 +43,7 @@ _SESSION_CACHE_LIMIT = 6
 _FIXED_RANGE_CACHE_LIMIT = 2
 _ROLLING_RANGE_CACHE_LIMIT = 2
 _BOUNDED_READS = True
-_DEFER_VALUES = frozenset({"heatmap", "comparison"})
+_DEFER_VALUES = frozenset({"heatmap", "comparison", "session_groups"})
 _COST_SPLIT_KEYS = ("cache_read", "cache_write", "input", "output")
 _CostSplit = tuple[float, ...]
 
@@ -80,13 +80,14 @@ def _normalize_defer(defer: Iterable[str]) -> frozenset[str]:
     """Validate and normalize requested deferred payload sections."""
     if isinstance(defer, (str, bytes)):
         raise ValueError(
-            f"Unsupported defer argument: {defer!r}. Expected an iterable of 'comparison', 'heatmap'."
+            f"Unsupported defer argument: {defer!r}. "
+            "Expected an iterable of 'comparison', 'heatmap', or 'session_groups'."
         )
     normalized: set[str] = set()
     for item in defer:
         if not isinstance(item, str) or item not in _DEFER_VALUES:
             raise ValueError(
-                f"Unsupported defer value: {item!r}. Expected one of: comparison, heatmap."
+                f"Unsupported defer value: {item!r}. Expected one of: comparison, heatmap, session_groups."
             )
         normalized.add(item)
     return frozenset(normalized)
@@ -2710,6 +2711,7 @@ def _filter_usage_data(
         end,
         snapshot=snapshot,
         include_comparison="comparison" not in normalized_defer,
+        include_session_groups="session_groups" not in normalized_defer,
     )
     if normalized_defer:
         result["deferred"] = sorted(normalized_defer)
@@ -3719,8 +3721,9 @@ def get_tool_usage(
     Set ``include_sessions=False`` to return per-tool costs in place of session
     rows while keeping the full analytics.
     Set ``include_cost_breakdown=True`` to include attributable cost by token type.
-    Set ``defer`` to any subset of ``("heatmap", "comparison")`` to omit those
-    sections on bounded ranges; ignored for ``all`` and closed ``custom`` ranges.
+    Set ``defer`` to any subset of ``("heatmap", "comparison", "session_groups")``
+    to omit those sections on bounded ranges. Deferral is ignored for ``all``
+    and closed ``custom`` ranges.
     """
     from ..usage_store import read_store_health
 

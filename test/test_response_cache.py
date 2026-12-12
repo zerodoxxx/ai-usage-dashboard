@@ -574,7 +574,7 @@ def test_prewarm_and_first_defer_request_share_one_build(monkeypatch, defer_stor
     monkeypatch.setattr(app_module, "get_tool_usage", build)
     dashboard_query = (
         "tool=all&time_range=month&view=summary&include_window_bounds=false"
-        "&include_cost_breakdown=true&defer=heatmap,comparison"
+        "&include_cost_breakdown=true&defer=heatmap,comparison,session_groups"
     )
     with _count_result_waiters(monkeypatch) as (waiters, reached), _blocked_refresh(monkeypatch) as (started, release):
         with ThreadPoolExecutor(max_workers=2) as workers:
@@ -587,8 +587,9 @@ def test_prewarm_and_first_defer_request_share_one_build(monkeypatch, defer_stor
             prewarm.result(timeout=5)
             response = first.result(timeout=5)
     assert build.call_count == 1
-    assert [tuple(sorted(call.kwargs.get("defer", ()))) for call in build.call_args_list] == [("comparison", "heatmap")]
-    assert response.get("deferred") == ["comparison", "heatmap"]
+    assert build.call_args.kwargs["defer"] == ("comparison", "heatmap", "session_groups")
+    assert response.get("deferred") == ["comparison", "heatmap", "session_groups"]
+    assert "top_sessions" not in response["analytics"]
 
 
 def test_revision_retry_keeps_defer_forwarded(monkeypatch, defer_store) -> None:

@@ -59,7 +59,7 @@ class _UsageResponse(NamedTuple):
 
 
 _UsageQuery = tuple[str, str, str | None, str | None, bool, bool, bool, tuple[str, ...]]
-_ALLOWED_DEFER_TOKENS = frozenset({"heatmap", "comparison"})
+_ALLOWED_DEFER_TOKENS = frozenset({"heatmap", "comparison", "session_groups"})
 _USAGE_RESPONSE_CACHE: OrderedDict[tuple[Any, ...], _UsageResponse] = OrderedDict()
 _USAGE_RESPONSE_CACHE_LOCK = RLock()
 _USAGE_RESPONSE_CACHE_LIMIT = 16
@@ -158,7 +158,10 @@ def _staging_enabled() -> bool:
 
 def _normalize_defer_tokens(defer: Iterable[str]) -> tuple[str, ...]:
     if isinstance(defer, (str, bytes)):
-        raise ValueError(f"Unsupported defer argument: {defer!r}. Expected an iterable of 'comparison', 'heatmap'.")
+        raise ValueError(
+            f"Unsupported defer argument: {defer!r}. "
+            "Expected an iterable of 'comparison', 'heatmap', or 'session_groups'."
+        )
     tokens = {str(item) for item in defer}
     unknown = sorted(tokens - _ALLOWED_DEFER_TOKENS)
     if unknown:
@@ -408,7 +411,7 @@ async def _sync_t3_agy(capture: T3AntigravityCapture, stop: asyncio.Event) -> No
 
 def _prewarm_usage_caches() -> None:
     # Match the dashboard's initial month bill view; the API default is 30 days.
-    defer_options = {"defer": ("comparison", "heatmap")} if _staging_enabled() else {}
+    defer_options = {"defer": ("comparison", "heatmap", "session_groups")} if _staging_enabled() else {}
     _get_usage_response(
         "all", "month", include_sessions=False, include_window_bounds=False,
         include_cost_breakdown=True, **defer_options,
