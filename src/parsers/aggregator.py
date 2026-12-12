@@ -1915,7 +1915,11 @@ def _get_rolling_history(
     with snapshot.history_lock:
         cached = snapshot.rolling_ranges.get(key)
         if cached is None or not (
-            cached.membership.matches(cutoff, current) and cached.plausibility.is_current(current)
+            # A reused month may have been computed without the extra older
+            # sessions now in this snapshot. Only trust it at the same cutoff.
+            (time_range != "month" or cached.membership.start == cutoff)
+            and cached.membership.matches(cutoff, current)
+            and cached.plausibility.is_current(current)
         ):
             membership = _WindowMembership(cutoff, current)
             plausibility = _UsageTimeBounds()
@@ -3577,6 +3581,30 @@ def _find_matching_snapshot(
     return None
 
 
+def _inherit_month_history(snapshot: _PricedSessions, revision: tuple[Any, ...]) -> None:
+    """Seed a wider bounded snapshot with completed month histories from the same revision."""
+    coverage = snapshot.coverage_start
+    if coverage is None:
+        # An unbounded result may have used the fallback read and merge path.
+        return
+    for donor_key, donor in reversed(_SESSION_CACHE.items()):
+        donor_coverage = donor.coverage_start
+        if donor_key[:4] != revision or donor_coverage is None or donor_coverage <= coverage:
+            continue
+        # The session cache lock is already held. A history build in flight
+        # should not block the cache for other requests.
+        if not donor.history_lock.acquire(blocking=False):
+            continue
+        try:
+            for key, cached in reversed(donor.rolling_ranges.items()):
+                if key[1] == "month" and cached.membership.start >= donor_coverage:
+                    snapshot.rolling_ranges.setdefault(key, cached)
+                    if len(snapshot.rolling_ranges) == _ROLLING_RANGE_CACHE_LIMIT:
+                        return
+        finally:
+            donor.history_lock.release()
+
+
 def _read_cached_priced_sessions(
     sources,
     roots,
@@ -3617,7 +3645,9 @@ def _read_cached_priced_sessions(
             if _store_signature(sources) == signature:
                 key = (signature, PRICING_CATALOG, PRICING_CATALOG.version, tz_name, actual_coverage)
                 _discard_superseded_snapshots(key)
-                snapshot = _SESSION_CACHE[key] = _PricedSessions(sessions, coverage_start=actual_coverage)
+                snapshot = _PricedSessions(sessions, coverage_start=actual_coverage)
+                _inherit_month_history(snapshot, key[:4])
+                _SESSION_CACHE[key] = snapshot
                 if len(_SESSION_CACHE) > _SESSION_CACHE_LIMIT:
                     _SESSION_CACHE.popitem(last=False)
             return sessions, snapshot

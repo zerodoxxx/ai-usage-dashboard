@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -435,6 +436,93 @@ def test_month_with_defer_fetches_fewer_sessions_than_full(monkeypatch: pytest.M
     assert "claude-code:claude-heatmap" not in fetched_deferred
     assert "codex:old-beyond-horizon" not in fetched_deferred
     assert len(fetched_deferred) < len(fetched_full)
+
+
+def test_month_history_reused_for_wider_heatmap_and_comparison(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    now = datetime(2026, 3, 15, 12, tzinfo=timezone.utc)
+    db_path = tmp_path / "stages.db"
+    monkeypatch.setenv("AI_USAGE_DB_PATH", str(db_path))
+    _seed_parity_fixture(db_path, now)
+    _freeze_clock(monkeypatch, now, "UTC")
+    aggregate = Mock(wraps=aggregator._aggregate_usage_history)
+    monkeypatch.setattr(aggregator, "_aggregate_usage_history", aggregate)
+
+    def month(defer=()):
+        return aggregator.get_tool_usage(
+            "all", time_range="month", include_sessions=False, include_cost_breakdown=True, defer=defer,
+        )
+
+    bill = month(("heatmap", "comparison"))
+    with_heatmap = month(("comparison",))
+    with_comparison = month()
+    assert aggregate.call_count == 1
+    assert bill["summary"] == with_heatmap["summary"] == with_comparison["summary"]
+    assert any(row["call_count"] for row in with_heatmap["heatmap_daily"] if row["date"] < "2026-03-01")
+    assert with_comparison["analytics"]["comparison"] is not None
+
+    aggregator._SESSION_CACHE.clear()
+    assert with_heatmap == month(("comparison",))
+    aggregator._SESSION_CACHE.clear()
+    assert with_comparison == month()
+
+
+@pytest.mark.parametrize("change", ("write", "future-event", "month-rollover"))
+def test_month_history_rebuilds_when_inputs_change(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change: str,
+) -> None:
+    now = datetime(2026, 3, 15, 12, tzinfo=timezone.utc)
+    db_path = tmp_path / "changed.db"
+    monkeypatch.setenv("AI_USAGE_DB_PATH", str(db_path))
+    _seed_parity_fixture(db_path, now)
+    _freeze_clock(monkeypatch, now, "UTC")
+    aggregate = Mock(wraps=aggregator._aggregate_usage_history)
+    monkeypatch.setattr(aggregator, "_aggregate_usage_history", aggregate)
+
+    def month(defer):
+        return aggregator.get_tool_usage("all", time_range="month", defer=defer, now=now)
+
+    bill = month(("heatmap", "comparison"))
+    if change == "write":
+        write_usage_sessions("codex", [
+            UsageSession(
+                id="added", tool="codex", model="gpt-6-luna", activity_at=now,
+                usage=TokenUsage(input_tokens=100), call_count=1,
+            ),
+        ], db_path)
+    elif change == "future-event":
+        now += timedelta(days=5, minutes=1)
+    else:
+        now = datetime(2026, 4, 1, 12, tzinfo=timezone.utc)
+
+    widened = month(("comparison",))
+    assert aggregate.call_count == 2
+    assert widened["summary"]["total_tokens"] != bill["summary"]["total_tokens"]
+    aggregator._SESSION_CACHE.clear()
+    assert widened == month(("comparison",))
+
+
+def test_month_history_with_no_usage_does_not_survive_clock_rewind(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    now = datetime(2026, 3, 1, 12, tzinfo=timezone.utc)
+    db_path = tmp_path / "rewind.db"
+    monkeypatch.setenv("AI_USAGE_DB_PATH", str(db_path))
+    _freeze_clock(monkeypatch, now, "UTC")
+    write_usage_sessions("codex", [
+        UsageSession(
+            id="feb-only", tool="codex", model="gpt-6-luna", activity_at=now - timedelta(days=10),
+            usage=TokenUsage(input_tokens=100), call_count=1,
+        ),
+    ], db_path)
+
+    march = aggregator.get_tool_usage("all", time_range="month", defer=("heatmap", "comparison"), now=now)
+    assert march["summary"]["total_tokens"] == 0
+    february = aggregator.get_tool_usage(
+        "all", time_range="month", defer=("comparison",), now=now - timedelta(days=1),
+    )
+    assert february["summary"]["total_tokens"] == 100
 
 
 def test_invalid_defer_raises_value_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
