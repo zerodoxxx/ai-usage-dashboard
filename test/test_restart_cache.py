@@ -174,6 +174,29 @@ def test_ignores_invalid_cache_and_publishes_atomically(monthly_entries, monkeyp
     assert cache.load(markers).keys() == entries.keys()
 
 
+def test_only_cache_publication_waits_for_sqlite_recovery(monthly_entries, monkeypatch):
+    db_path, _, catalog, tz, markers, entries = monthly_entries
+    cache = restart_cache.MonthCache(db_path, catalog, catalog.version, tz)
+    assert cache.save(entries)
+
+    connect = sqlite3.connect
+    configured_timeouts = []
+
+    def record_connection(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        configured_timeouts.append(connection.execute("PRAGMA busy_timeout").fetchone()[0])
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", record_connection)
+    cache = restart_cache.MonthCache(db_path, catalog, catalog.version, tz)
+    assert cache.load(markers).keys() == markers.keys()
+    assert configured_timeouts == [0, 0]
+
+    configured_timeouts.clear()
+    assert cache.save(entries)
+    assert configured_timeouts == [100, 100]
+
+
 def test_checksums_do_not_hide_invalid_values_in_matching_rows(monthly_entries):
     db_path, cache_home, catalog, tz, markers, entries = monthly_entries
     cache = restart_cache.MonthCache(db_path, catalog, catalog.version, tz)

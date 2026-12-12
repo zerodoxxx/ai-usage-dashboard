@@ -27,6 +27,7 @@ _FORMAT_VERSION = 1
 _CACHE_FILENAME = "priced-month.cache"
 _MAX_CACHE_BYTES = 16 * 1024 * 1024
 _HEADER_BYTES = 256
+_WRITE_BUSY_TIMEOUT = 0.1
 
 # Preserve the scalar fields emitted by UsageSession and session pricing. The
 # source store supplies IDs, display titles, and arbitrary metadata on reads.
@@ -154,13 +155,13 @@ def _cache_path() -> Path:
     return root.absolute() / "ai-usage-dashboard" / _CACHE_FILENAME
 
 
-def _db_identity(path: Path) -> tuple:
+def _db_identity(path: Path, *, timeout: float = 0) -> tuple:
     identity = path.stat()
     if not stat.S_ISREG(identity.st_mode):
         raise ValueError("The database must be a regular file")
     # DDL can change the meaning of a marker without changing its fields.
     # A read-only connection sees schema changes committed to the WAL as well.
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)) as connection:
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=timeout)) as connection:
         schema = connection.execute("PRAGMA schema_version").fetchone()[0]
         version = connection.execute("PRAGMA user_version").fetchone()[0]
     birth = getattr(identity, "st_birthtime_ns", getattr(identity, "st_birthtime", None))
@@ -221,11 +222,11 @@ class MonthCache:
         except (OSError, sqlite3.Error, RuntimeError, ValueError):
             return
 
-    def _current(self) -> bool:
+    def _current(self, *, timeout: float = 0) -> bool:
         return bool(
             self._prefix
             and self._catalog.version == self._version
-            and _db_identity(self._db_path) == self._identity
+            and _db_identity(self._db_path, timeout=timeout) == self._identity
             and self._catalog.version == self._version
         )
 
@@ -370,7 +371,9 @@ class MonthCache:
                             body.extend(record)
                 except _DATA_ERRORS:
                     pass
-            if (entries and not body) or not self._current():
+            # The writer can wait briefly for SQLite WAL recovery without
+            # holding up the bill. Constructor and load checks stay nonblocking.
+            if (entries and not body) or not self._current(timeout=_WRITE_BUSY_TIMEOUT):
                 return False
             self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             if _private_directory(self._path.parent):
@@ -386,7 +389,7 @@ class MonthCache:
                 temporary = Path(output.name)
                 output.write(self._prefix + _digest(body) + b"\n")
                 output.write(body)
-            if not self._current() or (is_current is not None and not is_current()):
+            if not self._current(timeout=_WRITE_BUSY_TIMEOUT) or (is_current is not None and not is_current()):
                 return False
             os.replace(temporary, self._path)
             return True
