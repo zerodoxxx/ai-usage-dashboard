@@ -249,6 +249,15 @@ def _normalize(value: str | None) -> str:
     return value.strip().casefold() if isinstance(value, str) else ""
 
 
+_GPT_VERSION_RE = re.compile(r"gpt[-\s]?(\d+(?:\.\d+)*)")
+
+
+def _gpt_version(normalized: str) -> str | None:
+    """Explicit GPT version (e.g. ``6.3`` in ``gpt-6.3-astra``); dated suffixes are ignored."""
+    match = _GPT_VERSION_RE.search(normalized)
+    return match.group(1) if match else None
+
+
 _PROVIDER_ALIASES: dict[str, str] = {
     "agy": "antigravity", "antigravity": "antigravity", "gemini": "antigravity", "google": "antigravity",
     "claude": "claude", "claude-code": "claude", "anthropic": "claude",
@@ -534,8 +543,14 @@ class PricingCatalog:
             ]
         if not matches:
             fuzzy: list[tuple[PricingEntry, str, int]] = []
+            requested_version = _gpt_version(normalized_model)
             for entry, canonical, aliases in entries:
                 if entry.exact_only:
+                    continue
+                # A bare family alias (e.g. "astra") must not absorb a different explicit
+                # GPT version (gpt-6.3-astra) into the entry for another one (gpt-6-astra).
+                entry_version = _gpt_version(canonical)
+                if requested_version and entry_version and requested_version != entry_version:
                     continue
                 for key_normalized in (canonical, *aliases):
                     if key_normalized and key_normalized in normalized_model:

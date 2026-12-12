@@ -6,11 +6,17 @@ import functools
 import json
 import shutil
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 from src import app as app_module
+from src import pricing as pricing_module
+from src.parsers import aggregator
+from src.parsers.contracts import TokenUsage, UsageEvent, UsageSession
+from src.parsers.source_registry import SourceRegistry
+from src.pricing import PricingCatalog
 
 
 def test_usage_response_contains_pricing_applied_during_aggregation(
@@ -45,6 +51,60 @@ def test_usage_response_contains_pricing_applied_during_aggregation(
     assert events == ["refresh", "aggregate", ("payload", False)]
     assert payload["pricing"] == active_catalog
     assert payload["pricing"]["__meta__"]["models"] == {"gpt-6-sol": "discovered"}
+
+
+def test_dashboard_aggregation_keeps_astra_versions_separate_and_prices_exact_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timestamp = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    rate_catalog = PricingCatalog()
+    rate_catalog.register(
+        "codex", "gpt-6-astra",
+        uncached_input=2.0, cached_input=0.2, output=10.0,
+        aliases=("astra",),
+    )
+    monkeypatch.setattr(aggregator, "PRICING_CATALOG", rate_catalog)
+    monkeypatch.setattr(pricing_module, "PRICING_CATALOG", rate_catalog)
+
+    class FixedSource:
+        key = "codex"
+        aliases: tuple[str, ...] = ()
+
+        def extract_sessions(self, root=None) -> list[UsageSession]:
+            return [
+                UsageSession(
+                    id=model,
+                    tool="codex",
+                    provider="codex",
+                    model=model,
+                    title=model,
+                    created_at=timestamp,
+                    activity_at=timestamp,
+                    usage=TokenUsage(input_tokens=1_000, output_tokens=100),
+                    events=[UsageEvent(
+                        timestamp=timestamp,
+                        model=model,
+                        usage=TokenUsage(input_tokens=1_000, output_tokens=100),
+                        event_id=model,
+                    )],
+                )
+                for model in ("gpt-6-astra", "gpt-6.3-astra")
+            ]
+
+    result = aggregator.get_tool_usage(
+        "codex", time_range="all", registry=SourceRegistry((FixedSource(),)),
+    )
+
+    rows = {row["model"]: row for row in result["models"]}
+    assert set(rows) == {"gpt-6-astra", "gpt-6.3-astra"}
+    assert {model: row["total_tokens"] for model, row in rows.items()} == {
+        "gpt-6-astra": 1_100,
+        "gpt-6.3-astra": 1_100,
+    }
+    assert rows["gpt-6-astra"]["pricing_status"] == "known"
+    assert rows["gpt-6-astra"]["est_cost_cached_usd"] > 0
+    assert rows["gpt-6.3-astra"]["pricing_status"] in {"unpriced", "unknown"}
+    assert rows["gpt-6.3-astra"]["est_cost_cached_usd"] == 0.0
 
 
 NODE_DASHBOARD_HARNESS = r"""
