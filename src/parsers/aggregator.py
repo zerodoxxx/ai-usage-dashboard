@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import date, datetime, timedelta, timezone
 _REAL_DATETIME = datetime
 from decimal import Decimal
@@ -1347,6 +1347,13 @@ class _RollingUsage(NamedTuple):
     history: _UsageHistory
 
 
+_MONTH_HISTORY_KEY = ("all", "month", None)
+_MONTH_HISTORY_DATA = frozenset({
+    "tool", "timezone", "summary", "_cost_split_usd", "models",
+    "hourly_timeline", "weekday_hour", "unpriced_models",
+})
+
+
 class _HeatmapUsage(NamedTuple):
     daily: list[dict[str, Any]]
     model_days: dict[str, dict[str, dict[str, Any]]]
@@ -1358,6 +1365,7 @@ class _HeatmapUsage(NamedTuple):
 class _PricedSessions:
     sessions: list[dict[str, Any]]
     coverage_start: datetime | None = None
+    restart_month: _RollingUsage | None = None
     all_time: tuple[str, _UsageHistory, _UsageTimeBounds] | None = None
     fixed_ranges: OrderedDict[tuple[str, datetime, datetime], tuple[dict[str, Any], dict[str, Any]]] = field(
         default_factory=OrderedDict,
@@ -1390,6 +1398,44 @@ def _build_usage_data(
         reference_now = reference_now.replace(tzinfo=local_tz)
     history = _aggregate_usage_history(sessions, tool, reference_now)
     return _render_usage_history(history, window_start, window_end, local_tz)
+
+
+def _blank_model_row(model_key: tuple[str, str], tool: str, provider: str) -> dict[str, Any]:
+    _, model = model_key
+    return {
+        "key": "|".join(model_key),
+        "model": model,
+        "canonical_model": model,
+        "tool": tool,
+        "provider": provider,
+        "call_count": 0,
+        "session_ids": set(),
+        "uncached_input": 0,
+        "cached_input": 0,
+        "cache_write": 0,
+        "total_input": 0,
+        "output": 0,
+        "reasoning_output": 0,
+        "total_tokens": 0,
+        "cache_hit_rate": 0.0,
+        "est_cost_cached_usd": 0.0,
+        "est_cost_uncached_usd": 0.0,
+        "est_savings_usd": 0.0,
+        "tps": None,
+        "tps_median": None,
+        "tps_p10": None,
+        "tps_p90": None,
+        "tps_calls": 0,
+        "tps_output_tokens": 0,
+        "tps_duration_seconds": 0.0,
+        "tps_status": "unavailable",
+        "ttft_median_seconds": None,
+        "ttft_p10_seconds": None,
+        "ttft_p90_seconds": None,
+        "ttft_samples": 0,
+        "ttft_status": "unavailable",
+        "ttft_kinds": set(),
+    }
 
 
 def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[str, Any]]:
@@ -1426,40 +1472,11 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[st
                 contribution_cost_source = "estimated"
             else:
                 contribution_cost_source = "unavailable"
-            model = models_map.setdefault(model_key, {
-                "key": "|".join(model_key),
-                "model": canonical_model,
-                "canonical_model": canonical_model,
-                "tool": tool_value,
-                "provider": contribution_provider or tool_value,
-                "call_count": 0,
-                "session_ids": set(),
-                "uncached_input": 0,
-                "cached_input": 0,
-                "cache_write": 0,
-                "total_input": 0,
-                "output": 0,
-                "reasoning_output": 0,
-                "total_tokens": 0,
-                "cache_hit_rate": 0.0,
-                "est_cost_cached_usd": 0.0,
-                "est_cost_uncached_usd": 0.0,
-                "est_savings_usd": 0.0,
-                "tps": None,
-                "tps_median": None,
-                "tps_p10": None,
-                "tps_p90": None,
-                "tps_calls": 0,
-                "tps_output_tokens": 0,
-                "tps_duration_seconds": 0.0,
-                "tps_status": "unavailable",
-                "ttft_median_seconds": None,
-                "ttft_p10_seconds": None,
-                "ttft_p90_seconds": None,
-                "ttft_samples": 0,
-                "ttft_status": "unavailable",
-                "ttft_kinds": set(),
-            })
+            model = models_map.get(model_key)
+            if model is None:
+                model = models_map[model_key] = _blank_model_row(
+                    model_key, tool_value, contribution_provider or tool_value,
+                )
             if model["tool"] != tool_value:
                 model["tool"] = "all"
             calls = int(contribution["call_count"])
@@ -1930,14 +1947,155 @@ def _get_rolling_history(
             and cached.plausibility.is_current(current)
         ):
             membership = _WindowMembership(cutoff, current)
-            plausibility = _UsageTimeBounds()
             selected = _filter_sessions_between(snapshot.sessions, cutoff, current, membership=membership)
-            history = _aggregate_usage_history(selected, tool, current, plausibility)
-            cached = snapshot.rolling_ranges[key] = _RollingUsage(membership, plausibility, history)
+            restored = snapshot.restart_month if key == _MONTH_HISTORY_KEY else None
+            if restored is not None:
+                snapshot.restart_month = None
+            if (
+                restored is not None
+                and restored.membership.start == cutoff
+                and restored.membership.matches(cutoff, current)
+                and restored.plausibility.is_current(current)
+                and all(
+                    getattr(restored.membership, bound) == getattr(membership, bound)
+                    for bound in ("last_before", "first_inside", "last_inside", "first_after")
+                )
+                and restored.history.data["summary"]["session_count"] == len(selected)
+            ):
+                # Rebuild display rows from current data, keeping the same order
+                # as fresh aggregation. They are never part of the disk record.
+                selected.sort(key=_session_response_sort_key, reverse=True)
+                restored.history.data["sessions"] = [_strip_usage_events(session) for session in selected]
+                cached = restored
+            else:
+                plausibility = _UsageTimeBounds()
+                history = _aggregate_usage_history(selected, tool, current, plausibility)
+                cached = _RollingUsage(membership, plausibility, history)
+            snapshot.rolling_ranges[key] = cached
         snapshot.rolling_ranges.move_to_end(key)
         if len(snapshot.rolling_ranges) > _ROLLING_RANGE_CACHE_LIMIT:
             snapshot.rolling_ranges.popitem(last=False)
         return cached.history
+
+
+def _encode_month_history(rolling: _RollingUsage) -> dict[str, Any]:
+    def encode_bounds(bounds: _WindowMembership | _UsageTimeBounds) -> dict[str, Any]:
+        values = ((item.name, getattr(bounds, item.name)) for item in fields(bounds))
+        return {name: value.isoformat() if isinstance(value, _REAL_DATETIME) else value for name, value in values}
+
+    history = rolling.history
+    return {
+        "membership": encode_bounds(rolling.membership),
+        "plausibility": encode_bounds(rolling.plausibility),
+        "data": {name: value for name, value in history.data.items() if name in _MONTH_HISTORY_DATA},
+        "days": history.days,
+        "model_days": history.model_days,
+        "tool_days": history.tool_days,
+    }
+
+
+def _decode_month_history(record: dict[str, Any] | None, local_tz) -> _RollingUsage | None:
+    """Check cached shapes before installing history into a live snapshot."""
+    if record is None:
+        return None
+
+    def bounds_values(bounds_type, values):
+        if not isinstance(values, dict) or values.keys() != {item.name for item in fields(bounds_type)}:
+            raise ValueError("Invalid month history bounds")
+        decoded = {}
+        for name, value in values.items():
+            if name != "include_end" and value is not None:
+                timestamp = _REAL_DATETIME.fromisoformat(value)
+                if timestamp.tzinfo is None:
+                    raise ValueError("Month history bounds need a timezone")
+                value = timestamp.astimezone(local_tz)
+            decoded[name] = value
+        return decoded
+
+    def valid_value(value, expected):
+        if expected is None and value is None:
+            return True
+        if expected is None or type(expected) is float:
+            return type(value) in (int, float)
+        if isinstance(expected, dict):
+            return valid_row(value, expected)
+        return type(value) is type(expected)
+
+    def valid_row(row, shape):
+        return isinstance(row, dict) and row.keys() == shape.keys() and all(
+            valid_value(row[key], expected) for key, expected in shape.items()
+        )
+
+    def valid_series(series, shape):
+        return isinstance(series, dict) and all(
+            isinstance(days, dict) and all(valid_row(row, shape) for row in days.values())
+            for days in series.values()
+        )
+
+    try:
+        membership = _WindowMembership(**bounds_values(_WindowMembership, record["membership"]))
+        if (
+            membership.include_end is not True or membership.start is None or membership.end is None
+            or membership.end < membership.start or not membership.matches(membership.start, membership.end)
+        ):
+            return None
+        plausibility = _UsageTimeBounds(**bounds_values(_UsageTimeBounds, record["plausibility"]))
+        if not plausibility.is_current(membership.end):
+            return None
+        data = record["data"]
+        if (
+            not isinstance(data, dict) or data.keys() != _MONTH_HISTORY_DATA
+            or data["tool"] != "all" or data["timezone"] != timezone_name(local_tz)
+        ):
+            return None
+        summary_shape = _blank_day_row()
+        del summary_shape["date"]
+        summary_shape.update({
+            "total_cost_usd": 0.0, "unpriced_model_count": 0, "cost_complete": False, "unpriced_models": [],
+            "estimate_coverage": {"estimated_tokens": 0, "total_tokens": 0, "estimated_pct": None, "unknown_tokens": 0},
+        })
+        model_shape = _blank_model_row(("", ""), "", "")
+        del model_shape["session_ids"]
+        model_shape.update({
+            "ttft_kinds": [], "session_count": 0, "tools": [], "pricing_status": "", "cost_source": "",
+            "cost_available": False, "priced": False, "unpriced": False, "token_source": "", "estimated": False,
+        })
+        summary, models, unpriced = data["summary"], data["models"], data["unpriced_models"]
+        tool_shape = {**_blank_tool_day(), "tool": ""}
+        unpriced_shape = {"model": "", "provider": "", "pricing_status": ""}
+        if (
+            not valid_row(summary, summary_shape) or not all(type(name) is str for name in summary["unpriced_models"])
+            or not isinstance(models, list) or not all(
+                valid_row(row, model_shape)
+                and all(type(kind) is str for kind in row["ttft_kinds"])
+                and all(valid_row(tool, tool_shape) for tool in row["tools"])
+                for row in models
+            )
+            or not isinstance(unpriced, list) or not all(valid_row(row, unpriced_shape) for row in unpriced)
+        ):
+            return None
+        split = data["_cost_split_usd"]
+        if not isinstance(split, list) or len(split) != len(_COST_SPLIT_KEYS) or any(type(x) is not float for x in split):
+            return None
+        hours, weekdays = data["hourly_timeline"], data["weekday_hour"]
+        if (
+            not isinstance(hours, list) or len(hours) != 24
+            or not all(valid_row(row, _blank_hour_row(i)) for i, row in enumerate(hours))
+            or not isinstance(weekdays, list) or len(weekdays) != 7 * 24
+            or not all(valid_row(row, _blank_weekday_hour_row(*divmod(i, 24))) for i, row in enumerate(weekdays))
+        ):
+            return None
+        days, model_days, tool_days = record["days"], record["model_days"], record["tool_days"]
+        if (
+            not isinstance(days, dict) or not all(valid_row(row, _blank_day_row()) for row in days.values())
+            or not valid_series(model_days, _blank_model_day()) or not valid_series(tool_days, _blank_tool_day())
+        ):
+            return None
+        return _RollingUsage(
+            membership, plausibility, _UsageHistory({**data, "_cost_split_usd": tuple(split)}, days, model_days, tool_days),
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
 
 
 def _previous_time_bounds(
@@ -3276,6 +3434,12 @@ class _MonthCacheWrite(NamedTuple):
             _LOGGER.exception("Could not schedule a priced month cache write")
 
 
+@dataclass
+class _MonthCachePlan:
+    restored: tuple[tuple[Any, ...], _RollingUsage] | None = None
+    write: _MonthCacheWrite | None = None
+
+
 # The write runs after aggregation and never takes the priced-session cache lock.
 # One queued replacement is enough even when several bills rebuild during writes.
 _MONTH_CACHE_WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="usage-month-cache")
@@ -3454,11 +3618,11 @@ def _read_priced_sessions(
     coverage_start: datetime | None = None,
     achieved_coverage: list[datetime | None] | None = None,
     signature: tuple[Any, ...] | None = None,
-    month_writes: list[_MonthCacheWrite] | None = None,
+    month_plan: _MonthCachePlan | None = None,
 ) -> list[dict[str, Any]]:
     if incremental:
         sessions = _read_priced_sessions_incremental(
-            sources, coverage_start=coverage_start, signature=signature, month_writes=month_writes,
+            sources, coverage_start=coverage_start, signature=signature, month_plan=month_plan,
         )
         if sessions is not None:
             if achieved_coverage is not None:
@@ -3548,7 +3712,7 @@ def _read_priced_sessions_incremental(
     *,
     coverage_start: datetime | None = None,
     signature: tuple[Any, ...] | None = None,
-    month_writes: list[_MonthCacheWrite] | None = None,
+    month_plan: _MonthCachePlan | None = None,
 ) -> list[dict[str, Any]] | None:
     """Serialize only sessions whose store marker or pricing context changed.
 
@@ -3648,7 +3812,7 @@ def _read_priced_sessions_incremental(
                 provider = str(source.provider or source.session_tool or "") or None
                 apply_used_model_rates({(_model_provider(model, provider), model) for model in models})
 
-    month_path = next(iter(identities)) if month_writes is not None and recent_since and len(identities) == 1 else None
+    month_path = next(iter(identities)) if month_plan is not None and recent_since and len(identities) == 1 else None
     month_cache = None
     month_markers: dict[_MonthEntryKey, tuple] = {}
     disk_matches = False
@@ -3735,7 +3899,7 @@ def _read_priced_sessions_incremental(
             ]:
                 del _SESSION_ENTRY_CACHE[cached_key]
         _SESSION_ENTRY_CACHE.update(entries)
-        if month_path is not None and month_writes is not None:
+        if month_path is not None and month_plan is not None:
             state = ((month_path, identities[month_path], ctx_applied), month_markers)
             with _MONTH_CACHE_WRITE_LOCK:
                 changed = state != _MONTH_CACHE_CHECKED
@@ -3745,11 +3909,16 @@ def _read_priced_sessions_incremental(
                 if month_cache is None or restore_ctx != ctx_applied:
                     month_cache = MonthCache(Path(month_path), PRICING_CATALOG, ctx_applied[1], dashboard_tz)
                     disk_matches = False
-                if not disk_matches:
-                    month_writes.append(_MonthCacheWrite(
-                        next(_MONTH_CACHE_WRITE_SEQUENCE), month_cache, Path(month_path), signature[0][2:],
-                        {(key[1], key[2]): entry for key, entry in entries.items()}, state,
-                    ))
+                if disk_matches and len(restored) == len(month_markers):
+                    history = _decode_month_history(month_cache.history, dashboard_tz)
+                    if history is not None:
+                        month_plan.restored = (ctx_applied, history)
+                # Prepare a replacement even on a full priced hit. Current
+                # window validation may still reject the saved aggregate.
+                month_plan.write = _MonthCacheWrite(
+                    next(_MONTH_CACHE_WRITE_SEQUENCE), month_cache, Path(month_path), signature[0][2:],
+                    {(key[1], key[2]): entry for key, entry in entries.items()}, state,
+                )
 
     result: list[dict[str, Any]] = []
     for _source, _db_path, _all_keys, recent_keys in plans:
@@ -3829,7 +3998,7 @@ def _read_cached_priced_sessions(
     *,
     store_readable: bool,
     coverage_start: datetime | None = None,
-    month_writes: list[_MonthCacheWrite] | None = None,
+    month_plan: _MonthCachePlan | None = None,
 ) -> tuple[list[dict[str, Any]], _PricedSessions | None]:
     if not _BOUNDED_READS:
         coverage_start = None
@@ -3857,7 +4026,7 @@ def _read_cached_priced_sessions(
                 coverage_start=coverage_start,
                 achieved_coverage=achieved,
                 signature=signature,
-                month_writes=month_writes,
+                month_plan=month_plan,
             )
             actual_coverage = achieved[0] if achieved else None
             snapshot = None
@@ -3867,6 +4036,10 @@ def _read_cached_priced_sessions(
                 key = (signature, PRICING_CATALOG, PRICING_CATALOG.version, tz_name, actual_coverage)
                 _discard_superseded_snapshots(key)
                 snapshot = _PricedSessions(sessions, coverage_start=actual_coverage)
+                if month_plan is not None and month_plan.restored is not None:
+                    context, restored = month_plan.restored
+                    if context == (id(key[1]), key[2], key[3]):
+                        snapshot.restart_month = restored
                 _inherit_month_history(snapshot, key[:4])
                 _SESSION_CACHE[key] = snapshot
                 if len(_SESSION_CACHE) > _SESSION_CACHE_LIMIT:
@@ -3961,22 +4134,25 @@ def get_tool_usage(
     coverage_start = _required_coverage_start(
         time_range_normalized, current_now, start, end, normalized_defer,
     )
-    month_writes: list[_MonthCacheWrite] | None = None
+    month_plan = None
     if (
         coverage_start is not None
         and result_tool == "all"
         and time_range_normalized == "month"
+        and start is None
+        and end is None
         and not include_sessions
         and include_cost_breakdown
         and {"comparison", "heatmap"} <= normalized_defer
         and len(sources) == len(_BUILTIN_STORE_SOURCES)
         and all(source in _BUILTIN_STORE_SOURCES for source in sources)
     ):
-        month_writes = []
+        month_plan = _MonthCachePlan()
     sessions, snapshot = _read_cached_priced_sessions(
         sources, roots, store_readable=health["readable"], coverage_start=coverage_start,
-        month_writes=month_writes,
+        month_plan=month_plan,
     )
+    month_write = month_plan.write if month_plan is not None else None
 
     try:
         result = _filter_usage_data(
@@ -3992,11 +4168,18 @@ def get_tool_usage(
         )
         result["store"] = _dashboard_store_status(health)
     except BaseException:
-        if month_writes:
-            month_writes[0].discard()
+        if month_write is not None:
+            month_write.discard()
         raise
-    if month_writes:
-        _submit_or_hold_month_cache_write(month_writes[0])
+    if month_write is not None:
+        if snapshot is not None:
+            with snapshot.history_lock:
+                rolling = snapshot.rolling_ranges.get(_MONTH_HISTORY_KEY)
+                if rolling is not None:
+                    if month_plan.restored is not None and rolling is month_plan.restored[1]:
+                        return result
+                    month_write.cache.history = _encode_month_history(rolling)
+        _submit_or_hold_month_cache_write(month_write)
     return result
 
 
