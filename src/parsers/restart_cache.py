@@ -1,4 +1,4 @@
-"""Private, disposable cache of the monthly view's priced sessions."""
+"""Private, disposable cache of the monthly view's priced sessions and totals."""
 
 from __future__ import annotations
 
@@ -53,6 +53,13 @@ _OPTIONAL = {
 }
 _SESSION_DATA_FIELDS = _SCALARS | {"_cost_split_usd", "_usage_bounds", "usage_events"}
 _REQUIRED = _SESSION_DATA_FIELDS - _OPTIONAL
+_HISTORY_FIELDS = {"membership", "plausibility", "data", "days", "model_days", "tool_days"}
+_HISTORY_SERIES = {"timeline_by_model", "timeline_by_tool"}
+_HISTORY_DATA_FIELDS = _HISTORY_SERIES | {
+    "tool", "timezone", "summary", "_cost_split_usd", "models", "timeline",
+    "hourly_timeline", "weekday_hour", "unpriced_models",
+}
+_PRIVATE_FIELDS = {"id", "title", "metadata", "sessions", "session_id", "session_ids", "usage_events"}
 _DATA_ERRORS = (KeyError, TypeError, ValueError, OverflowError, RecursionError)
 _IO_ERRORS = (OSError, sqlite3.Error, ValueError, NotImplementedError)
 
@@ -102,6 +109,39 @@ def _validate_session_fields(session: Any) -> None:
             valid = type(value) is str
         if not valid:
             raise ValueError("Invalid cached scalar field")
+
+
+def _public_history_values(value: Any, dynamic_keys: int = 0) -> bool:
+    if isinstance(value, dict):
+        if not dynamic_keys and value.keys() & _PRIVATE_FIELDS:
+            return False
+        return all(
+            type(key) is str and _public_history_values(item, max(0, dynamic_keys - 1))
+            for key, item in value.items()
+        )
+    if dynamic_keys:
+        return False
+    if isinstance(value, (list, tuple)):
+        return all(map(_public_history_values, value))
+    return value is None or type(value) in {str, bool} or _number(value)
+
+
+def _valid_history(history: Any) -> bool:
+    if not isinstance(history, dict) or history.keys() != _HISTORY_FIELDS:
+        return False
+    if not all(isinstance(value, dict) for value in history.values()):
+        return False
+    data = history["data"]
+    # Model names, tool names, and dates are keys in the series, not private fields.
+    return (
+        data.keys() <= _HISTORY_DATA_FIELDS
+        and all(_public_history_values(value, int(key in _HISTORY_SERIES)) for key, value in data.items())
+        and _public_history_values(history["membership"])
+        and _public_history_values(history["plausibility"])
+        and _public_history_values(history["days"], 1)
+        and _public_history_values(history["model_days"], 2)
+        and _public_history_values(history["tool_days"], 2)
+    )
 
 
 def _digest(blob: bytes | bytearray) -> bytes:
@@ -161,6 +201,7 @@ class MonthCache:
 
     def __init__(self, db_path: Path, catalog: PricingCatalog, version: int, tz: tzinfo) -> None:
         self.matches_loaded_candidates = False
+        self.history: dict[str, Any] | None = None
         self._catalog = catalog
         self._version = version
         self._tz = tz
@@ -211,6 +252,7 @@ class MonthCache:
 
     def load(self, candidates: dict[_Key, tuple]) -> dict[_Key, _Restored]:
         self.matches_loaded_candidates = False
+        self.history = None
         if not self._prefix or not _supports_private_cache():
             return {}
         try:
@@ -219,9 +261,16 @@ class MonthCache:
                 return {}
             by_hash = {_digest(_json_bytes(key)): key for key in candidates}
             loaded = {}
-            lines = body.splitlines()
-            for line in lines:
+            session_count = 0
+            history_count = 0
+            history_data = b""
+            for line in body.splitlines():
                 key_hash, _, data = line.partition(b" ")
+                if key_hash == b"history":
+                    history_count += 1
+                    history_data = data
+                    continue
+                session_count += 1
                 if (key := by_hash.get(key_hash)) is None:
                     continue
                 try:
@@ -232,7 +281,14 @@ class MonthCache:
                     continue
             if self._catalog.version != self._version:
                 return {}
-            self.matches_loaded_candidates = len(loaded) == len(candidates) == len(lines)
+            self.matches_loaded_candidates = len(loaded) == len(candidates) == session_count
+            if self.matches_loaded_candidates and history_count == 1:
+                try:
+                    history = json.loads(history_data, parse_float=_json_float, parse_constant=_json_float)
+                    if _valid_history(history):
+                        self.history = history
+                except _DATA_ERRORS:
+                    pass
             return loaded
         except _IO_ERRORS:
             return {}
@@ -296,14 +352,24 @@ class MonthCache:
             return False
         try:
             body = bytearray()
+            saved = 0
             # If a large month exhausts the limit, favor the most recent sessions.
             for key, entry in sorted(entries.items(), key=lambda item: item[1].sort_key, reverse=True):
                 try:
                     line = self._encode_entry(key, entry)
                 except _DATA_ERRORS:
                     continue
-                if len(body) + len(line) + _HEADER_BYTES <= _MAX_CACHE_BYTES:
+                if line and len(body) + len(line) + _HEADER_BYTES <= _MAX_CACHE_BYTES:
                     body.extend(line)
+                    saved += 1
+            if saved == len(entries) and self.history is not None:
+                try:
+                    if _valid_history(self.history):
+                        record = b"history " + _json_bytes(self.history) + b"\n"
+                        if len(body) + len(record) + _HEADER_BYTES <= _MAX_CACHE_BYTES:
+                            body.extend(record)
+                except _DATA_ERRORS:
+                    pass
             if (entries and not body) or not self._current():
                 return False
             self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

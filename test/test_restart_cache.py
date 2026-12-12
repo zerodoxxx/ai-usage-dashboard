@@ -203,6 +203,100 @@ def test_checksums_do_not_hide_invalid_values_in_matching_rows(monthly_entries):
         assert not cache.matches_loaded_candidates
 
 
+def _monthly_history(entries, tz):
+    now = datetime(2026, 11, 2, tzinfo=tz)
+    history = aggregator._aggregate_usage_history(
+        [entry.serialized for entry in entries.values()], "all", now,
+    )
+    data = {key: value for key, value in history.data.items() if key != "sessions"}
+    return json.loads(json.dumps({
+        "membership": {"start": now.replace(day=1).isoformat(), "end": now.isoformat(), "include_end": True},
+        "plausibility": {},
+        "data": data,
+        "days": history.days,
+        "model_days": history.model_days,
+        "tool_days": history.tool_days,
+    }))
+
+
+def test_month_history_requires_every_current_priced_entry(monthly_entries):
+    db_path, cache_home, catalog, tz, markers, entries = monthly_entries
+    history = _monthly_history(entries, tz)
+    # Model names and date keys are data, even when they happen to match an internal field name.
+    history["model_days"]["title"] = history["model_days"].get("openai|gpt-6-luna", {})
+    writer = restart_cache.MonthCache(db_path, catalog, catalog.version, tz)
+    writer.history = history
+    assert writer.save(entries)
+    cache_path, = (cache_home / "ai-usage-dashboard").iterdir()
+    assert stat.S_IMODE(cache_path.stat().st_mode) == 0o600
+    assert b"private" not in cache_path.read_bytes()
+
+    reader = restart_cache.MonthCache(db_path, catalog, catalog.version, tz)
+    assert reader.history is None
+    assert reader.load(markers).keys() == markers.keys()
+    assert reader.matches_loaded_candidates
+    assert reader.history == history
+
+    key = next(iter(markers))
+    changed = {**markers, key: ("new marker", *markers[key][1:])}
+    for candidates in (changed, {other: marker for other, marker in markers.items() if other != key}):
+        assert reader.load(candidates).keys() == markers.keys() - {key}
+        assert not reader.matches_loaded_candidates
+        assert reader.history is None
+
+    assert writer.save({**entries, key: entries[key]._replace(ctx=())})
+    assert reader.load(markers).keys() == markers.keys() - {key}
+    assert not reader.matches_loaded_candidates
+    assert reader.history is None
+
+
+def test_unusable_month_history_preserves_valid_prices(monthly_entries, monkeypatch):
+    db_path, cache_home, catalog, tz, markers, entries = monthly_entries
+    cache = restart_cache.MonthCache(db_path, catalog, catalog.version, tz)
+    assert cache.save(entries)
+    cache_path, = (cache_home / "ai-usage-dashboard").iterdir()
+    without_history = cache_path.read_bytes()
+    assert cache.load(markers).keys() == markers.keys()
+    assert cache.matches_loaded_candidates
+    assert cache.history is None
+
+    history = _monthly_history(entries, tz)
+    cache.history = {**history, "data": {**history["data"], "sessions": [{"title": "private title"}]}}
+    assert cache.save(entries)
+    assert b"history " not in cache_path.read_bytes()
+    assert b"private title" not in cache_path.read_bytes()
+
+    cache.history = {**history, "data": {**history["data"], "summary": {"title": "private title"}}}
+    assert cache.save(entries)
+    assert b"history " not in cache_path.read_bytes()
+    assert b"private title" not in cache_path.read_bytes()
+
+    cache.history = history
+    with monkeypatch.context() as env:
+        env.setattr(restart_cache, "_MAX_CACHE_BYTES", len(without_history) + restart_cache._HEADER_BYTES)
+        assert cache.save(entries)
+        assert cache.load(markers).keys() == markers.keys()
+        assert cache.matches_loaded_candidates
+        assert cache.history is None
+
+    header, _, body = without_history.partition(b"\n")
+    original_history = b"history " + json.dumps(history).encode() + b"\n"
+    history["data"]["summary"]["total_tokens"] = "NONFINITE"
+    bad_number = b"history " + json.dumps(history).encode() + b"\n"
+    for invalid in (
+        b"history {\n",
+        bad_number.replace(b'"NONFINITE"', b"NaN"),
+        bad_number.replace(b'"NONFINITE"', b"1e999"),
+        original_history * 2,
+    ):
+        changed = body + invalid
+        checksum = hashlib.sha256(changed).hexdigest().encode()
+        cache_path.write_bytes(header.rsplit(b" ", 1)[0] + b" " + checksum + b"\n" + changed)
+        assert cache.load(markers).keys() == markers.keys()
+        assert cache.matches_loaded_candidates
+        assert cache.history is None
+
+
 @pytest.mark.parametrize("name", ["geteuid", "O_NOFOLLOW", "O_NONBLOCK"])
 def test_bypasses_disk_cache_without_posix_privacy_primitives(monthly_entries, monkeypatch, name):
     db_path, cache_home, catalog, tz, markers, entries = monthly_entries
