@@ -2241,9 +2241,13 @@
   }
 
   function updateHaikuShare(data) {
+    lastHaikuPayload = data;
+    if (window.DashboardAllocationTargets && typeof window.DashboardAllocationTargets.render === 'function') {
+      window.DashboardAllocationTargets.render(data);
+      return;
+    }
     const value = byId('readout-haiku');
     if (!value) return;
-    lastHaikuPayload = data;
     const excludeCache = haikuBasis === 'exclude';
     const { modelTier, formatCompactNumber, HAIKU_TARGET } = utils();
     const models = data.models || [];
@@ -2588,6 +2592,9 @@
       };
     }
     scheduleDraw();
+    if (window.DashboardAllocationTargets && typeof window.DashboardAllocationTargets.render === 'function') {
+      guard('allocation-targets', () => window.DashboardAllocationTargets.render(payload));
+    }
   }
 
   function updateHeatmap(data, ctx) {

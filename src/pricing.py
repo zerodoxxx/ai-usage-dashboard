@@ -1175,6 +1175,25 @@ def _background_pricing_refresh(path: Path) -> None:
         logging.getLogger(__name__).exception("Background pricing refresh failed")
 
 
+def load_local_pricing(
+    *,
+    cache_path: str | Path | None = None,
+    ttl_seconds: int = PRICING_TTL_SECONDS,
+) -> dict[str, Any]:
+    """Activate locally cached LiteLLM pricing or bundled fallback without network I/O."""
+    path = Path(cache_path).expanduser() if cache_path is not None else pricing_cache_path()
+    state_key = str(path.resolve())
+    with _PRICING_STATE_LOCK:
+        now = datetime.now(timezone.utc).timestamp()
+        if cache_path is None and _ACTIVE_PRICING_CACHE_KEY is not None and state_key != _ACTIVE_PRICING_CACHE_KEY:
+            if not path.is_file():
+                return dict(_PRICING_STATES.get(_ACTIVE_PRICING_CACHE_KEY, _new_pricing_state()))
+        state = _PRICING_STATES.get(state_key)
+        if state is not None and state.get("initialized") and not _PRICING_INDEX_BY_KEY.get(state_key) and path.is_file():
+            state["initialized"] = False
+        return dict(_bootstrap_pricing(path, state_key, now, ttl_seconds))
+
+
 def schedule_pricing_refresh() -> None:
     """Activate local pricing and start a single background refresh if due."""
     global _PRICING_REFRESH_THREAD
@@ -1382,6 +1401,6 @@ __all__ = [
     "is_deepseek_peak_utc", "to_utc_datetime",
     "normalize_provider", "resolve_cost_strict", "resolve_pricing_strict",
     "LITELLM_PRICING_URL", "PRICING_TTL_SECONDS", "pricing_cache_path",
-    "refresh_pricing", "schedule_pricing_refresh", "apply_used_model_rates", "pricing_metadata",
+    "refresh_pricing", "schedule_pricing_refresh", "load_local_pricing", "apply_used_model_rates", "pricing_metadata",
     "active_pricing_payload",
 ]

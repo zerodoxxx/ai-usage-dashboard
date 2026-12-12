@@ -376,9 +376,10 @@ button {
   font-size: 12px;
 }
 
-.capture-status__chip.is-stale {
-  background: var(--warn-bg);
-  color: var(--ink);
+.capture-status__chip.is-inactive {
+  background: var(--surface);
+  color: var(--ink-3);
+  box-shadow: inset 0 0 0 1px var(--line);
 }
 
 .store-health-banner {
@@ -1830,6 +1831,41 @@ th[aria-sort="ascending"] .model-sort__chevron {
   color: var(--ink-3);
 }
 
+.comparison__range {
+  display: block;
+  color: var(--ink-3);
+  font-size: 11px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.comparison__delta {
+  margin-right: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.comparison__pct {
+  color: var(--ink-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.comparison__note {
+  margin-top: 8px;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.estimate-coverage {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
 .data-table tbody th {
   position: static;
   height: 44px;
@@ -1914,6 +1950,31 @@ th[aria-sort="ascending"] .model-sort__chevron {
   color: var(--ink);
   font-size: 13px;
   font-weight: 600;
+}
+
+.drivers__decomposition {
+  margin-bottom: 16px;
+}
+
+.drivers--factors .drivers__factor {
+  min-width: 120px;
+  white-space: nowrap;
+}
+
+.drivers__warning {
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--warn-bg);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.drivers__method {
+  margin: 8px 0 0;
+  color: var(--ink-3);
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 @media (max-width: 767px) {

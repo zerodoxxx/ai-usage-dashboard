@@ -1,0 +1,503 @@
+"""HTTP boundary tests for GET /api/routing-simulation."""
+
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+import src.app as app_module
+from src.parsers import aggregator, session_lineage
+from src.parsers.contracts import TokenUsage, UsageEvent, UsageSession
+from src.pricing import MODEL_PRICING, PRICING_CATALOG
+from src.usage_store import resolve_db_path, write_usage_sessions
+from test_store_read_path import TestClient, _make_session
+
+
+@pytest.fixture(autouse=True)
+def isolate_routing_api_state(monkeypatch):
+    monkeypatch.setattr(app_module, "refresh_pricing", lambda: None)
+    real_key = app_module.usage_cache_key
+
+    def fixed_minute(*args, **kwargs):
+        key = real_key(*args, **kwargs)
+        return key._replace(minute=1) if key is not None else None
+
+    monkeypatch.setattr(app_module, "usage_cache_key", fixed_minute)
+    app_module._USAGE_RESPONSE_CACHE.clear()
+    aggregator._SESSION_CACHE.clear()
+    aggregator._SESSION_ENTRY_CACHE.clear()
+    aggregator._STORE_STATUS_CACHE.clear()
+    session_lineage._PARENTS_CACHE = None
+    yield
+    app_module._USAGE_RESPONSE_CACHE.clear()
+    aggregator._SESSION_CACHE.clear()
+    aggregator._SESSION_ENTRY_CACHE.clear()
+    aggregator._STORE_STATUS_CACHE.clear()
+    session_lineage._PARENTS_CACHE = None
+
+
+def _session_with_events(
+    tool: str,
+    session_id: str,
+    title: str,
+    model: str,
+    events: list[tuple[str, int, int, int, datetime]],
+    *,
+    reported_cost: float | None = None,
+) -> UsageSession:
+    event_objs = []
+    uncached = cached = output = total = 0
+    for idx, (ev_model, ev_uncached, ev_cached, ev_output, ev_time) in enumerate(events):
+        ev_input = ev_uncached + ev_cached
+        ev_total = ev_input + ev_output
+        uncached += ev_uncached
+        cached += ev_cached
+        output += ev_output
+        total += ev_total
+        event_objs.append(UsageEvent(
+            timestamp=ev_time,
+            usage=TokenUsage(
+                input_tokens=ev_input,
+                cached_input_tokens=ev_cached,
+                output_tokens=ev_output,
+                total_tokens=ev_total,
+            ),
+            model=ev_model,
+            event_id=f"{session_id}:ev-{idx}",
+        ))
+    first_ts = min(ts for *_, ts in events)
+    last_ts = max(ts for *_, ts in events)
+    provider = "claude" if tool == "claude-code" else tool
+    base = _make_session(
+        tool,
+        session_id,
+        title,
+        model,
+        input_tokens=uncached + cached,
+        cached_tokens=cached,
+        output_tokens=output,
+        reported_cost=reported_cost,
+    )
+    return replace(
+        base,
+        provider=provider,
+        created_at=first_ts,
+        start_time=first_ts,
+        end_time=last_ts,
+        activity_at=last_ts,
+        call_count=len(event_objs),
+        events=event_objs,
+    )
+
+
+def _assert_no_identifiers_or_events(payload: dict, forbidden_strings: list[str]) -> None:
+    serialized = json.dumps(payload, sort_keys=True)
+    assert "usage_events" not in serialized
+    for token in forbidden_strings:
+        assert token not in serialized
+
+
+def test_routing_options_returns_observed_models_and_hides_identifiers(monkeypatch) -> None:
+    with TestClient(app_module.app) as client:
+        empty_res = client.get("/api/routing-simulation")
+    assert empty_res.status_code == 200
+    assert "no-store" in empty_res.headers.get("cache-control", "")
+    empty_payload = empty_res.json()
+    assert empty_payload["source_models"] == []
+    assert len(empty_payload["destination_models"]) > 0
+    assert any(row["canonical_model"] == "Claude Haiku 4.5" for row in empty_payload["destination_models"])
+
+    now = datetime.now(timezone.utc)
+    drv = _session_with_events(
+        "claude-code",
+        "secret-driver-id-1",
+        "Confidential Driver Title",
+        "Claude Opus 4.6",
+        [("claude-opus-4-6", 1_000_000, 0, 200_000, now - timedelta(hours=2))],
+    )
+    sub = _session_with_events(
+        "claude-code",
+        "secret-subagent-id-2",
+        "Confidential Subagent Title",
+        "Claude Opus 4.6",
+        [("claude-opus-4-6", 500_000, 0, 100_000, now - timedelta(hours=1))],
+    )
+    codex = _session_with_events(
+        "codex",
+        "secret-codex-id-3",
+        "Confidential Codex Title",
+        "gpt-6-luna",
+        [("gpt-6-luna", 1_000_000, 0, 1_000_000, now - timedelta(hours=1))],
+    )
+    write_usage_sessions("claude-code", [drv, sub])
+    write_usage_sessions("codex", [codex])
+    monkeypatch.setattr(
+        session_lineage,
+        "read_session_parents",
+        lambda: {("claude-code", "secret-subagent-id-2"): ("claude-code", "secret-driver-id-1")},
+    )
+
+    with TestClient(app_module.app) as client:
+        res = client.get("/api/routing-simulation?time_range=all")
+    assert res.status_code == 200
+    payload = res.json()
+    _assert_no_identifiers_or_events(
+        payload,
+        [
+            "secret-driver-id-1",
+            "secret-subagent-id-2",
+            "secret-codex-id-3",
+            "Confidential Driver Title",
+            "Confidential Subagent Title",
+            "Confidential Codex Title",
+        ],
+    )
+    by_model = {row["canonical_model"]: row for row in payload["source_models"]}
+    assert by_model["Claude Opus 4.6"]["total_tokens"] == 1_800_000
+    assert by_model["Claude Opus 4.6"]["call_count"] == 2
+    assert by_model["Claude Opus 4.6"]["roles"] == ["driver", "subagent"]
+    assert by_model["gpt-6-luna"]["total_tokens"] == 2_000_000
+    assert by_model["gpt-6-luna"]["roles"] == ["driver"]
+
+
+def test_routing_scenario_role_filtering_and_lineage_failure_fallback(monkeypatch) -> None:
+    now = datetime.now(timezone.utc)
+    drv = _session_with_events(
+        "claude-code",
+        "drv-role-1",
+        "Driver Session",
+        "Claude Opus 4.6",
+        [("claude-opus-4-6", 1_000_000, 0, 200_000, now - timedelta(hours=3))],
+    )
+    sub = _session_with_events(
+        "claude-code",
+        "sub-role-2",
+        "Subagent Session",
+        "Claude Opus 4.6",
+        [("claude-opus-4-6", 500_000, 0, 100_000, now - timedelta(hours=2))],
+    )
+    codex = _session_with_events(
+        "codex",
+        "codex-role-3",
+        "Codex Session",
+        "gpt-6-luna",
+        [("gpt-6-luna", 1_000_000, 0, 1_000_000, now - timedelta(hours=1))],
+    )
+    write_usage_sessions("claude-code", [drv, sub])
+    write_usage_sessions("codex", [codex])
+    monkeypatch.setattr(
+        session_lineage,
+        "read_session_parents",
+        lambda: {("claude-code", "sub-role-2"): ("claude-code", "drv-role-1")},
+    )
+
+    with TestClient(app_module.app) as client:
+        driver_res = client.get(
+            "/api/routing-simulation?time_range=all&source_model=Claude+Opus+4.6"
+            "&destination_model=Claude+Haiku+4.5&role=driver"
+        )
+        sub_res = client.get(
+            "/api/routing-simulation?time_range=all&source_model=Claude+Opus+4.6"
+            "&destination_model=Claude+Haiku+4.5&role=subagent"
+        )
+        all_res = client.get(
+            "/api/routing-simulation?time_range=all&source_model=Claude+Opus+4.6"
+            "&destination_model=Claude+Haiku+4.5"
+        )
+
+    assert driver_res.status_code == sub_res.status_code == all_res.status_code == 200
+    driver_data = driver_res.json()
+    sub_data = sub_res.json()
+    all_data = all_res.json()
+
+    for payload in (driver_data, sub_data, all_data):
+        _assert_no_identifiers_or_events(
+            payload,
+            ["drv-role-1", "sub-role-2", "codex-role-3", "Driver Session", "Subagent Session", "Codex Session"],
+        )
+
+    assert driver_data["ok"] is True
+    assert driver_data["role"] == "driver"
+    assert driver_data["lineage_available"] is True
+    assert driver_data["routed"]["total_tokens"] == 1_200_000
+    assert driver_data["routed"]["baseline_cost_usd"] == pytest.approx(10.0)
+    assert driver_data["routed"]["simulated_cost_usd"] == pytest.approx(2.0)
+    assert driver_data["untouched"]["cost_usd"] == pytest.approx(5.6)
+    assert driver_data["savings_usd"] == pytest.approx(8.0)
+
+    assert sub_data["ok"] is True
+    assert sub_data["role"] == "subagent"
+    assert sub_data["routed"]["total_tokens"] == 600_000
+    assert sub_data["routed"]["baseline_cost_usd"] == pytest.approx(5.0)
+    assert sub_data["routed"]["simulated_cost_usd"] == pytest.approx(1.0)
+    assert sub_data["untouched"]["cost_usd"] == pytest.approx(10.6)
+    assert sub_data["savings_usd"] == pytest.approx(4.0)
+
+    assert all_data["ok"] is True
+    assert all_data["role"] == "all"
+    assert all_data["routed"]["total_tokens"] == 1_800_000
+    assert all_data["savings_usd"] == pytest.approx(12.0)
+
+    # Lineage read failure falls back to parents=None instead of 500 or guessing roles.
+    def fail_lineage():
+        raise RuntimeError("lineage db unreadable")
+
+    monkeypatch.setattr(session_lineage, "read_session_parents", fail_lineage)
+    with TestClient(app_module.app) as client:
+        opts_no_lineage = client.get("/api/routing-simulation?time_range=all")
+        all_no_lineage = client.get(
+            "/api/routing-simulation?time_range=all&source_model=Claude+Opus+4.6"
+            "&destination_model=Claude+Haiku+4.5&role=all"
+        )
+        driver_no_lineage = client.get(
+            "/api/routing-simulation?time_range=all&source_model=Claude+Opus+4.6"
+            "&destination_model=Claude+Haiku+4.5&role=driver"
+        )
+
+    assert opts_no_lineage.status_code == 200
+    assert all(row["roles"] == [] for row in opts_no_lineage.json()["source_models"])
+
+    assert all_no_lineage.status_code == 200
+    assert all_no_lineage.json()["ok"] is True
+    assert all_no_lineage.json()["lineage_available"] is False
+
+    assert driver_no_lineage.status_code == 200
+    assert driver_no_lineage.json()["ok"] is False
+    assert driver_no_lineage.json()["status"] == "insufficient_input"
+    assert driver_no_lineage.json()["lineage_available"] is False
+    assert "missing_lineage" in driver_no_lineage.json()["reasons"]
+
+
+def test_routing_mixed_model_session_uses_unstripped_events(monkeypatch) -> None:
+    now = datetime.now(timezone.utc)
+    mixed_sub = _session_with_events(
+        "claude-code",
+        "mixed-sub-1",
+        "Mixed Subagent",
+        "Claude Opus 4.6",
+        [
+            ("claude-opus-4-6", 1_000_000, 0, 200_000, now - timedelta(hours=2)),
+            ("claude-haiku-4-5", 500_000, 0, 100_000, now - timedelta(hours=1)),
+        ],
+    )
+    write_usage_sessions("claude-code", [mixed_sub])
+    monkeypatch.setattr(
+        session_lineage,
+        "read_session_parents",
+        lambda: {("claude-code", "mixed-sub-1"): ("claude-code", "missing-driver")},
+    )
+
+    with TestClient(app_module.app) as client:
+        opts = client.get("/api/routing-simulation?time_range=all").json()
+        sim = client.get(
+            "/api/routing-simulation?time_range=all&source_model=Claude+Opus+4.6"
+            "&destination_model=Claude+Sonnet+4.6&role=subagent"
+        ).json()
+
+    by_model = {row["canonical_model"]: row for row in opts["source_models"]}
+    assert set(by_model) == {"Claude Opus 4.6", "Claude Haiku 4.5"}
+    assert by_model["Claude Opus 4.6"]["total_tokens"] == 1_200_000
+    assert by_model["Claude Haiku 4.5"]["total_tokens"] == 600_000
+
+    assert sim["ok"] is True
+    assert sim["status"] == "ok"
+    assert sim["data_source"] == "sessions"
+    assert sim["routed"]["total_tokens"] == 1_200_000
+    assert sim["routed"]["baseline_cost_usd"] == pytest.approx(10.0)
+    assert sim["routed"]["simulated_cost_usd"] == pytest.approx(6.0)
+    assert sim["untouched"]["total_tokens"] == 600_000
+    assert sim["untouched"]["cost_usd"] == pytest.approx(1.0)
+    assert sim["savings_usd"] == pytest.approx(4.0)
+
+
+def test_routing_filter_parity_with_dashboard_usage(monkeypatch) -> None:
+    pinned_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(aggregator, "_resolve_now", lambda now=None: pinned_now if now is None else now)
+
+    claude_recent = _session_with_events(
+        "claude-code",
+        "c-2h",
+        "Claude 2h",
+        "Claude Opus 4.6",
+        [("claude-opus-4-6", 1_000_000, 0, 200_000, pinned_now - timedelta(hours=2))],
+    )
+    codex_week = _session_with_events(
+        "codex",
+        "x-3d",
+        "Codex 3d",
+        "gpt-6-luna",
+        [("gpt-6-luna", 1_000_000, 0, 500_000, pinned_now - timedelta(days=3))],
+    )
+    # Single session whose events straddle the custom range [2026-11-15, 2026-11-25].
+    agy_straddle = _session_with_events(
+        "antigravity",
+        "a-straddle",
+        "AGY Straddle",
+        "gemini-3.8-flash",
+        [
+            ("gemini-3.8-flash", 400_000, 0, 100_000, datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)),
+            ("gemini-3.8-flash", 800_000, 0, 200_000, datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)),
+        ],
+    )
+    write_usage_sessions("claude-code", [claude_recent])
+    write_usage_sessions("codex", [codex_week])
+    write_usage_sessions("antigravity", [agy_straddle])
+    monkeypatch.setattr(session_lineage, "read_session_parents", lambda: {})
+
+    queries = [
+        ("tool=all", "Claude Opus 4.6", "Claude Haiku 4.5"),
+        ("tool=all&time_range=all", "Claude Opus 4.6", "Claude Haiku 4.5"),
+        ("tool=all&time_range=30d", "Claude Opus 4.6", "Claude Haiku 4.5"),
+        ("tool=all&time_range=7d", "gpt-6-luna", "gpt-6-astra"),
+        ("tool=all&time_range=24h", "Claude Opus 4.6", "Claude Haiku 4.5"),
+        ("tool=all&time_range=month", "Claude Opus 4.6", "Claude Haiku 4.5"),
+        ("tool=codex&time_range=30d", "gpt-6-luna", "gpt-6-astra"),
+        ("tool=agy&time_range=custom&start=2026-11-15&end=2026-11-25", "gemini-3.8-flash", "Claude Haiku 4.5"),
+        ("tool=claude-code&time_range=24h", "Claude Opus 4.6", "Claude Haiku 4.5"),
+        ("tool=all&time_range=custom&start=2026-12-08", "Claude Opus 4.6", "Claude Haiku 4.5"),
+    ]
+
+    with TestClient(app_module.app) as client:
+        for query, src_model, dst_model in queries:
+            usage_res = client.get(f"/api/usage?{query}")
+            opts_res = client.get(f"/api/routing-simulation?{query}")
+            sim_res = client.get(
+                f"/api/routing-simulation?{query}&source_model={src_model}&destination_model={dst_model}"
+            )
+            assert usage_res.status_code == opts_res.status_code == sim_res.status_code == 200
+
+            usage = usage_res.json()
+            opts = opts_res.json()
+            sim = sim_res.json()
+
+            assert sum(m["total_tokens"] for m in opts["source_models"]) == usage["summary"]["total_tokens"]
+            assert sum(m["call_count"] for m in opts["source_models"]) == usage["summary"]["call_count"]
+            usage_tokens_by_model = {m["canonical_model"]: m["total_tokens"] for m in usage["models"]}
+            opts_tokens_by_model = {m["canonical_model"]: m["total_tokens"] for m in opts["source_models"]}
+            assert opts_tokens_by_model == usage_tokens_by_model
+
+            assert sim["ok"] is True, (query, sim)
+            assert sim["baseline_cost_usd"] == pytest.approx(usage["summary"]["cost_cached_usd"])
+            assert sim["routed"]["total_tokens"] + sim["untouched"]["total_tokens"] == usage["summary"]["total_tokens"]
+
+        # Verify custom range sliced the straddling session to only its 2026-11-20 event (800k + 200k = 1M).
+        agy_custom = client.get(
+            "/api/routing-simulation?tool=agy&time_range=custom&start=2026-11-15&end=2026-11-25"
+            "&source_model=gemini-3.8-flash&destination_model=Claude+Haiku+4.5"
+        ).json()
+        assert agy_custom["routed"]["total_tokens"] == 1_000_000
+        assert agy_custom["routed"]["call_count"] == 1
+
+
+def test_routing_invalid_parameters_rejected() -> None:
+    with TestClient(app_module.app) as client:
+        assert client.get("/api/routing-simulation?tool=bogus").status_code == 400
+        assert client.get("/api/routing-simulation?time_range=bogus").status_code == 400
+        assert client.get("/api/routing-simulation?time_range=custom").status_code == 400
+        assert client.get("/api/routing-simulation?time_range=custom&start=not-a-date").status_code == 400
+        assert client.get(
+            "/api/routing-simulation?time_range=custom&start=2026-12-10&end=2026-12-01"
+        ).status_code == 400
+        assert client.get("/api/routing-simulation?role=worker").status_code == 422
+
+        # Partial or blank scenario queries must be rejected cleanly.
+        assert client.get("/api/routing-simulation?source_model=Claude+Opus+4.6").status_code == 400
+        assert client.get("/api/routing-simulation?destination_model=Claude+Haiku+4.5").status_code == 400
+        assert client.get("/api/routing-simulation?role=driver").status_code == 400
+        assert client.get("/api/routing-simulation?role=all").status_code == 400
+        assert client.get("/api/routing-simulation?source_provider=codex").status_code == 400
+        assert client.get(
+            "/api/routing-simulation?source_model=%20%20&destination_model=Claude+Haiku+4.5"
+        ).status_code == 400
+        assert client.get(
+            "/api/routing-simulation?source_model=Claude+Opus+4.6&destination_model=%20%20"
+        ).status_code == 400
+        assert client.get(
+            "/api/routing-simulation?source_model=Claude+Opus+4.6&destination_model=Claude+Haiku+4.5"
+            "&source_provider=%20"
+        ).status_code == 400
+
+        # Complete scenario params with unknown destination delegate to simulator domain response.
+        write_usage_sessions("codex", [_make_session(
+            "codex", "valid-1", "Valid", "gpt-6-luna", input_tokens=100, cached_tokens=0, output_tokens=10,
+        )])
+        unknown_dest = client.get(
+            "/api/routing-simulation?time_range=all&source_model=gpt-6-luna&destination_model=nonexistent-model"
+        )
+        assert unknown_dest.status_code == 200
+        assert unknown_dest.json()["ok"] is False
+        assert unknown_dest.json()["status"] == "insufficient_input"
+        assert "unknown_destination_model" in unknown_dest.json()["reasons"]
+
+
+def test_routing_simulation_does_not_mutate_usage_cache_db_or_config(monkeypatch) -> None:
+    now = datetime.now(timezone.utc)
+    drv = _session_with_events(
+        "claude-code",
+        "cache-drv",
+        "Cache Driver",
+        "Claude Opus 4.6",
+        [("claude-opus-4-6", 1_000_000, 0, 200_000, now - timedelta(hours=2))],
+    )
+    sub = _session_with_events(
+        "claude-code",
+        "cache-sub",
+        "Cache Subagent",
+        "Claude Opus 4.6",
+        [("claude-opus-4-6", 500_000, 0, 100_000, now - timedelta(hours=1))],
+    )
+    write_usage_sessions("claude-code", [drv, sub])
+    monkeypatch.setattr(
+        session_lineage,
+        "read_session_parents",
+        lambda: {("claude-code", "cache-sub"): ("claude-code", "cache-drv")},
+    )
+
+    db_path = Path(resolve_db_path())
+    db_bytes_before = db_path.read_bytes()
+    catalog_before = PRICING_CATALOG.entries()
+    model_pricing_before = deepcopy(MODEL_PRICING)
+
+    with TestClient(app_module.app) as client:
+        usage_full_before = client.get("/api/usage?tool=all&time_range=all")
+        usage_summary_before = client.get("/api/usage?tool=all&time_range=30d&view=summary")
+        pricing_before = client.get("/api/pricing")
+        assert usage_full_before.status_code == usage_summary_before.status_code == pricing_before.status_code == 200
+
+        cache_keys_before = list(app_module._USAGE_RESPONSE_CACHE.keys())
+        cache_etags_before = {k: v.etag for k, v in app_module._USAGE_RESPONSE_CACHE.items()}
+
+        assert client.get("/api/routing-simulation?time_range=all").status_code == 200
+        assert client.get("/api/routing-simulation?time_range=7d").status_code == 200
+        assert client.get(
+            "/api/routing-simulation?time_range=all&source_model=Claude+Opus+4.6"
+            "&destination_model=Claude+Haiku+4.5&role=driver"
+        ).status_code == 200
+        assert client.get(
+            "/api/routing-simulation?time_range=30d&source_model=Claude+Opus+4.6"
+            "&destination_model=Claude+Haiku+4.5&role=subagent"
+        ).status_code == 200
+
+        usage_full_after = client.get("/api/usage?tool=all&time_range=all")
+        usage_summary_after = client.get("/api/usage?tool=all&time_range=30d&view=summary")
+        pricing_after = client.get("/api/pricing")
+
+    assert usage_full_after.json() == usage_full_before.json()
+    assert usage_summary_after.json() == usage_summary_before.json()
+    assert usage_full_after.headers["etag"] == usage_full_before.headers["etag"]
+    assert pricing_after.json() == pricing_before.json()
+    assert list(app_module._USAGE_RESPONSE_CACHE.keys()) == cache_keys_before
+    assert {k: v.etag for k, v in app_module._USAGE_RESPONSE_CACHE.items()} == cache_etags_before
+    assert db_path.read_bytes() == db_bytes_before
+    assert PRICING_CATALOG.entries() == catalog_before
+    assert MODEL_PRICING == model_pricing_before
+    assert all(
+        "usage_events" in session
+        for snapshot in aggregator._SESSION_CACHE.values()
+        for session in snapshot.sessions
+    )

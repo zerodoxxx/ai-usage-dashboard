@@ -65,6 +65,69 @@
     google: 'agy',
   };
   const HAIKU_TARGET = { min: 0.60, max: 0.70 };
+  const ALLOCATION_TARGET_DEFAULT = Object.freeze({
+    preset: 'haiku',
+    models: Object.freeze([]),
+    minPct: 60,
+    maxPct: 70,
+  });
+
+  function cloneDefaultAllocationTarget() {
+    return {
+      preset: ALLOCATION_TARGET_DEFAULT.preset,
+      models: [],
+      minPct: ALLOCATION_TARGET_DEFAULT.minPct,
+      maxPct: ALLOCATION_TARGET_DEFAULT.maxPct,
+    };
+  }
+
+  /**
+   * Validate a model allocation target configuration.
+   * Returns { valid: true, target } or { valid: false, error }.
+   */
+  function validateAllocationTarget(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { valid: false, error: 'Target configuration must be an object.' };
+    }
+    const minPct = Number(raw.minPct);
+    const maxPct = Number(raw.maxPct);
+    if (!Number.isFinite(minPct) || !Number.isFinite(maxPct)) {
+      return { valid: false, error: 'Min and max percentages must be valid numbers.' };
+    }
+    if (minPct < 0 || minPct > 100 || maxPct < 0 || maxPct > 100) {
+      return { valid: false, error: 'Percentages must be between 0 and 100.' };
+    }
+    if (minPct > maxPct) {
+      return { valid: false, error: 'Minimum percentage cannot exceed maximum percentage.' };
+    }
+    if (raw.models !== undefined && !Array.isArray(raw.models)) {
+      return { valid: false, error: 'Selected models must be a list.' };
+    }
+    const seen = new Set();
+    const models = [];
+    for (const item of raw.models || []) {
+      if (typeof item !== 'string') continue;
+      const name = item.trim();
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      models.push(name);
+    }
+    const preset = models.length > 0 ? 'custom' : 'haiku';
+    return {
+      valid: true,
+      target: {
+        preset,
+        models,
+        minPct: Math.round(minPct * 10) / 10,
+        maxPct: Math.round(maxPct * 10) / 10,
+      },
+    };
+  }
+
+  function normalizeAllocationTarget(raw) {
+    const result = validateAllocationTarget(raw);
+    return result.valid ? result.target : cloneDefaultAllocationTarget();
+  }
 
   function toolKey(value) {
     if (value && typeof value === 'object') {
@@ -269,6 +332,9 @@
     modelDisplayName,
     modelTier,
     HAIKU_TARGET,
+    ALLOCATION_TARGET_DEFAULT,
+    validateAllocationTarget,
+    normalizeAllocationTarget,
     formatCompactSig,
     formatUsd,
     formatRate,

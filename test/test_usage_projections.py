@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from calendar import monthrange
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -477,6 +479,253 @@ def test_rolling_projection_caches_each_window_until_membership_changes(monkeypa
 
     for offset in (timedelta(minutes=3), timedelta(minutes=65), timedelta(days=1), timedelta(days=-14)):
         assert usage(offset) == aggregator._filter_usage_data(raw, "7d", current + offset)
+
+
+def test_month_comparison_and_projection_on_dec_12_and_model_totals(monkeypatch):
+    tz = ZoneInfo("Asia/Kolkata")
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "Asia/Kolkata")
+    now = datetime(2026, 12, 12, 10, 23, 36, tzinfo=tz)
+    write_usage_sessions("codex", [
+        _session("codex", "oct-late", [(datetime(2026, 10, 31, 23, 59, 59, tzinfo=tz), 9.0)], model="gpt-5.6-sol"),
+        _session("codex", "nov-start", [(datetime(2026, 11, 1, 0, 0, 0, tzinfo=tz), 1.5)], model="gpt-5.6-sol"),
+        _session(
+            "codex",
+            "nov-mtd-edge",
+            [
+                (datetime(2026, 11, 12, 10, 23, 35, tzinfo=tz), 2.5),
+                (datetime(2026, 11, 12, 10, 23, 36, tzinfo=tz), 5.0),
+            ],
+            model="gpt-5.6-terra",
+        ),
+        _session("codex", "nov-late-only", [(datetime(2026, 11, 25, 14, 0, 0, tzinfo=tz), 10.0)], model="gpt-6-luna"),
+        _session("codex", "dec-current", [
+            (datetime(2026, 12, 1, 0, 0, 0, tzinfo=tz), 3.0),
+            (datetime(2026, 12, 12, 10, 23, 36, tzinfo=tz), 6.0),
+        ], model="gpt-5.6-sol"),
+    ])
+
+    result = aggregator.get_tool_usage("codex", time_range="month", include_sessions=False, now=now)
+    analytics = result["analytics"]
+    elapsed_days = (now.astimezone(timezone.utc) - datetime(2026, 12, 1, 0, 0, 0, tzinfo=tz).astimezone(timezone.utc)).total_seconds() / 86400.0
+    expected_dec_30d = round(9.0 / elapsed_days * 30.0, 6)
+    expected_dec_projection = round(9.0 / elapsed_days * 31.0, 6)
+    assert analytics["projection_basis"] == "current_month_run_rate"
+    assert analytics["projection_days"] == 31
+    assert analytics["projected_30d_usd"] == expected_dec_30d
+    assert analytics["monthly_projection_usd"] == expected_dec_projection
+
+    comparison = analytics["comparison"]
+    assert comparison["label"] == "previous calendar month to date"
+    assert comparison["current"] == {
+        "total_tokens": 220,
+        "cost_cached_usd": 9.0,
+        "call_count": 2,
+        "session_count": 1,
+        "cost_per_session_usd": 9.0,
+        "start_date": "2026-12-01",
+        "end_date": "2026-12-12",
+    }
+    previous = comparison["previous"]
+    assert previous["cost_cached_usd"] == 4.0
+    assert previous["total_tokens"] == 220
+    assert previous["call_count"] == 2
+    assert previous["session_count"] == 2
+    assert previous["cost_per_session_usd"] == 2.0
+    assert previous["start_date"] == "2026-11-01"
+    assert previous["end_date"] == "2026-11-12"
+    assert comparison["delta"] == {
+        "total_tokens": 0,
+        "cost_cached_usd": 5.0,
+        "call_count": 0,
+        "session_count": -1,
+        "cost_per_session_usd": 7.0,
+    }
+    assert comparison["change_pct"] == {
+        "total_tokens": 0.0,
+        "cost_cached_usd": 125.0,
+        "call_count": 0.0,
+        "session_count": -50.0,
+        "cost_per_session_usd": 350.0,
+    }
+
+    models = {row["model"]: row for row in previous["models"]}
+    assert set(models) == {"gpt-5.6-sol", "gpt-5.6-terra"}
+    assert models["gpt-5.6-sol"]["cost_cached_usd"] == 1.5
+    assert models["gpt-5.6-terra"]["cost_cached_usd"] == 2.5
+    assert round(sum(row["cost_cached_usd"] for row in previous["models"]), 6) == previous["cost_cached_usd"]
+    assert sum(row["total_tokens"] for row in previous["models"]) == previous["total_tokens"]
+    assert sum(row["call_count"] for row in previous["models"]) == previous["call_count"]
+
+    # Advancing past the prior-month matching wall time invalidates the rolling month comparison cache.
+    later = aggregator.get_tool_usage(
+        "codex", time_range="month", include_sessions=False, now=now + timedelta(seconds=1),
+    )
+    later_prev = later["analytics"]["comparison"]["previous"]
+    assert later_prev["cost_cached_usd"] == 9.0
+    assert later_prev["call_count"] == 3
+    assert later_prev["total_tokens"] == 330
+
+
+def test_month_comparison_and_projection_year_boundary(monkeypatch):
+    tz = ZoneInfo("Asia/Kolkata")
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "Asia/Kolkata")
+    now = datetime(2026, 1, 15, 9, 15, 0, tzinfo=tz)
+    write_usage_sessions("codex", [
+        _session("codex", "nov-end", [(datetime(2025, 11, 30, 23, 59, 59, tzinfo=tz), 4.0)]),
+        _session("codex", "dec-start", [(datetime(2025, 12, 1, 0, 0, 0, tzinfo=tz), 1.25)]),
+        _session("codex", "dec-before", [(datetime(2025, 12, 15, 9, 14, 59, tzinfo=tz), 2.75)]),
+        _session("codex", "dec-exact", [(datetime(2025, 12, 15, 9, 15, 0, tzinfo=tz), 7.0)]),
+        _session("codex", "dec-late", [(datetime(2025, 12, 25, 12, 0, 0, tzinfo=tz), 8.0)]),
+        _session("codex", "jan-current", [(datetime(2026, 1, 10, 12, 0, 0, tzinfo=tz), 6.0)]),
+    ])
+
+    result = aggregator.get_tool_usage("codex", time_range="month", include_sessions=False, now=now)
+    previous = result["analytics"]["comparison"]["previous"]
+    assert previous["cost_cached_usd"] == 4.0
+    assert previous["total_tokens"] == 220
+    assert previous["call_count"] == 2
+    assert previous["session_count"] == 2
+    assert previous["cost_per_session_usd"] == 2.0
+    assert previous["start_date"] == "2025-12-01"
+    assert previous["end_date"] == "2025-12-15"
+
+    elapsed_days = (now.astimezone(timezone.utc) - datetime(2026, 1, 1, 0, 0, 0, tzinfo=tz).astimezone(timezone.utc)).total_seconds() / 86400.0
+    expected_30d = round(6.0 / elapsed_days * 30.0, 6)
+    expected = round(6.0 / elapsed_days * 31.0, 6)
+    assert result["analytics"]["projection_days"] == 31
+    assert result["analytics"]["projected_30d_usd"] == expected_30d
+    assert result["analytics"]["monthly_projection_usd"] == expected
+
+
+@pytest.mark.parametrize(("now", "feb_days", "included_ts", "excluded_ts"), [
+    (
+        datetime(2024, 3, 29, 12, 0, 0, tzinfo=timezone.utc),
+        29,
+        datetime(2024, 2, 29, 11, 59, 59, tzinfo=timezone.utc),
+        datetime(2024, 2, 29, 12, 0, 0, tzinfo=timezone.utc),
+    ),
+    (
+        datetime(2024, 3, 30, 12, 0, 0, tzinfo=timezone.utc),
+        29,
+        datetime(2024, 2, 29, 23, 59, 59, tzinfo=timezone.utc),
+        datetime(2024, 3, 1, 0, 0, 0, tzinfo=timezone.utc),
+    ),
+    (
+        datetime(2026, 3, 29, 12, 0, 0, tzinfo=timezone.utc),
+        28,
+        datetime(2026, 2, 28, 23, 59, 59, tzinfo=timezone.utc),
+        datetime(2026, 3, 1, 0, 0, 0, tzinfo=timezone.utc),
+    ),
+])
+def test_month_comparison_and_projection_leap_and_non_leap_feb(monkeypatch, now, feb_days, included_ts, excluded_ts):
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
+    feb_mid = datetime(now.year, 2, 15, 12, 0, 0, tzinfo=timezone.utc)
+    feb_start = datetime(now.year, 2, 1, 0, 0, 0, tzinfo=timezone.utc)
+    write_usage_sessions("codex", [
+        _session("codex", "feb-start", [(feb_start, 1.0)]),
+        _session("codex", "feb-edge-in", [(included_ts, 2.0)]),
+        _session("codex", "edge-out", [(excluded_ts, 5.0)]),
+    ])
+
+    feb_result = aggregator.get_tool_usage("codex", time_range="month", include_sessions=False, now=feb_mid)
+    feb_elapsed = (feb_mid - feb_start).total_seconds() / 86400.0
+    expected_feb_30d = round(1.0 / feb_elapsed * 30.0, 6)
+    expected_feb = round(1.0 / feb_elapsed * feb_days, 6)
+    assert monthrange(now.year, 2)[1] == feb_days
+    assert feb_result["analytics"]["projection_days"] == feb_days
+    assert feb_result["analytics"]["projected_30d_usd"] == expected_feb_30d
+    assert feb_result["analytics"]["monthly_projection_usd"] == expected_feb
+
+    mar_result = aggregator.get_tool_usage("codex", time_range="month", include_sessions=False, now=now)
+    previous = mar_result["analytics"]["comparison"]["previous"]
+    assert previous["cost_cached_usd"] == 3.0
+    assert previous["call_count"] == 2
+    assert previous["start_date"] == f"{now.year}-02-01"
+    assert previous["end_date"] == f"{now.year}-02-{feb_days:02d}"
+    assert mar_result["analytics"]["projection_days"] == 31
+
+
+def test_month_comparison_caps_at_shorter_prior_month_end_exclusive(monkeypatch):
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
+    write_usage_sessions("codex", [
+        _session("codex", "apr-start", [(datetime(2026, 4, 1, 0, 0, 0, tzinfo=timezone.utc), 1.0)]),
+        _session("codex", "apr-30-early", [(datetime(2026, 4, 30, 15, 59, 59, tzinfo=timezone.utc), 2.0)]),
+        _session("codex", "apr-30-late", [(datetime(2026, 4, 30, 23, 59, 59, tzinfo=timezone.utc), 4.0)]),
+        _session("codex", "may-start", [(datetime(2026, 5, 1, 0, 0, 0, tzinfo=timezone.utc), 3.0)]),
+    ])
+
+    may_30 = aggregator.get_tool_usage(
+        "codex", time_range="month", include_sessions=False, now=datetime(2026, 5, 30, 16, 0, 0, tzinfo=timezone.utc),
+    )
+    assert may_30["analytics"]["comparison"]["previous"]["cost_cached_usd"] == 3.0
+    assert may_30["analytics"]["comparison"]["previous"]["call_count"] == 2
+    assert may_30["analytics"]["comparison"]["previous"]["start_date"] == "2026-04-01"
+    assert may_30["analytics"]["comparison"]["previous"]["end_date"] == "2026-04-30"
+
+    may_31_now = datetime(2026, 5, 31, 16, 0, 0, tzinfo=timezone.utc)
+    may_31 = aggregator.get_tool_usage(
+        "codex", time_range="month", include_sessions=False, now=may_31_now,
+    )
+    assert may_31["analytics"]["comparison"]["previous"]["cost_cached_usd"] == 7.0
+    assert may_31["analytics"]["comparison"]["previous"]["call_count"] == 3
+    assert may_31["analytics"]["comparison"]["previous"]["start_date"] == "2026-04-01"
+    assert may_31["analytics"]["comparison"]["previous"]["end_date"] == "2026-04-30"
+    elapsed_days = (may_31_now - datetime(2026, 5, 1, 0, 0, 0, tzinfo=timezone.utc)).total_seconds() / 86400.0
+    expected_may_30d = round(3.0 / elapsed_days * 30.0, 6)
+    expected_may = round(3.0 / elapsed_days * 31.0, 6)
+    assert may_31["analytics"]["projection_days"] == 31
+    assert may_31["analytics"]["projected_30d_usd"] == expected_may_30d
+    assert may_31["analytics"]["monthly_projection_usd"] == expected_may
+
+
+def test_non_month_ranges_keep_rolling_comparison_and_30d_projection(monkeypatch):
+    tz = ZoneInfo("Asia/Kolkata")
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "Asia/Kolkata")
+    now = datetime(2026, 12, 12, 10, 23, 36, tzinfo=tz)
+    write_usage_sessions("codex", [
+        _session("codex", "before-60d", [(now - timedelta(days=60, seconds=1), 9.0)]),
+        _session("codex", "prev-30d-oct", [(now - timedelta(days=45), 2.0)]),
+        _session("codex", "prev-7d", [(now - timedelta(days=10), 1.5)]),
+        _session("codex", "prev-24h", [(now - timedelta(hours=36), 0.5)]),
+        _session("codex", "curr-24h", [(now - timedelta(hours=6), 1.0)]),
+    ])
+
+    for time_range, period_days, expected_current, expected_previous in [
+        ("30d", 30.0, 3.0, 2.0),
+        ("7d", 7.0, 1.5, 1.5),
+        ("24h", 1.0, 1.0, 0.5),
+    ]:
+        payload = aggregator.get_tool_usage("codex", time_range=time_range, include_sessions=False, now=now)
+        analytics = payload["analytics"]
+        expected_proj = round(expected_current / period_days * 30.0, 6)
+        assert analytics["projection_basis"] == f"{time_range}_run_rate"
+        assert analytics["projection_days"] == 30
+        assert analytics["projected_30d_usd"] == expected_proj
+        assert analytics["monthly_projection_usd"] == expected_proj
+        assert analytics["comparison"]["previous"]["cost_cached_usd"] == expected_previous
+
+    custom = aggregator.get_tool_usage(
+        "codex", time_range="custom", start="2026-12-01", end="2026-12-10", include_sessions=False, now=now,
+    )
+    custom_days = (
+        datetime(2026, 12, 10, 23, 59, 59, 999999, tzinfo=tz).astimezone(timezone.utc)
+        - datetime(2026, 12, 1, 0, 0, 0, tzinfo=tz).astimezone(timezone.utc)
+    ).total_seconds() / 86400.0
+    expected_custom = round(2.0 / custom_days * 30.0, 6)
+    assert custom["analytics"]["projection_basis"] == "custom_run_rate"
+    assert custom["analytics"]["projection_days"] == 30
+    assert custom["analytics"]["projected_30d_usd"] == expected_custom
+    assert custom["analytics"]["monthly_projection_usd"] == expected_custom
+    assert custom["analytics"]["comparison"]["previous"]["cost_cached_usd"] == 0.0
+
+    all_time = aggregator.get_tool_usage("codex", time_range="all", include_sessions=False, now=now)
+    span_days = max(((now - timedelta(seconds=0)) - (now - timedelta(days=60, seconds=1))).total_seconds() / 86400.0, 1.0)
+    expected_all = round(14.0 / span_days * 30.0, 6)
+    assert all_time["analytics"]["projection_basis"] == "all_run_rate"
+    assert all_time["analytics"]["projection_days"] == 30
+    assert all_time["analytics"]["projected_30d_usd"] == expected_all
+    assert all_time["analytics"]["monthly_projection_usd"] == expected_all
+    assert all_time["analytics"]["comparison"] is None
 
 
 def test_sessions_search_matches_beyond_first_page(seeded_store):

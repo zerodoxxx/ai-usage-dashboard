@@ -28,6 +28,13 @@ _TIMED = 8
 _TTFT = 16
 _KIND_SHIFT = 5
 _MEMO_SPLIT = 128
+_PROVENANCE_SHIFT = 8
+_PROVENANCE_MASK = 3 << _PROVENANCE_SHIFT
+
+_PROVENANCE_NONE = 0
+_PROVENANCE_REPORTED = 1
+_PROVENANCE_ESTIMATED = 2
+_PROVENANCE_UNKNOWN = 3
 
 # Integer columns: input, cached, uncached, output, reasoning, total,
 # cache_write, cache_write_5m, cache_write_1h, call_count, tps_output, flags.
@@ -39,6 +46,31 @@ _FLOAT_STRIDE = 9
 
 def _int(value: Any) -> int:
     return int(value or 0)
+
+
+def _pack_provenance(row: Mapping[str, Any]) -> int:
+    """Encode optional per-event token provenance into 2 flag bits."""
+    metadata = row.get("metadata")
+    meta = metadata if isinstance(metadata, Mapping) else {}
+
+    raw_source = row.get("token_source")
+    if raw_source is None or str(raw_source).strip() == "":
+        raw_source = meta.get("token_source")
+    source = str(raw_source).strip().lower() if raw_source is not None else ""
+    if source == "reported":
+        return _PROVENANCE_REPORTED
+    if source == "estimated":
+        return _PROVENANCE_ESTIMATED
+    if source:
+        return _PROVENANCE_UNKNOWN
+
+    raw_estimated = row.get("estimated")
+    if raw_estimated is None:
+        raw_estimated = meta.get("estimated")
+    if isinstance(raw_estimated, bool):
+        return _PROVENANCE_ESTIMATED if raw_estimated else _PROVENANCE_REPORTED
+
+    return _PROVENANCE_NONE
 
 
 _MEMO_FLAG_MASK = _MEMO | _MEMO_REPORTED | _TIME_DEPENDENT | _MEMO_SPLIT
@@ -113,7 +145,7 @@ class CompactUsageEvents(Sequence):
         version: Any = None
         nan = float("nan")
         for index, (row, call_count, timing, ttft) in enumerate(rows):
-            flags = 0
+            flags = _pack_provenance(row) << _PROVENANCE_SHIFT
             tps_output = 0
             duration = nan
             ttft_seconds = nan
@@ -251,6 +283,15 @@ class CompactUsageEvents(Sequence):
             event["timestamp"] = timestamp
         if model is not None:
             event["model"] = model
+        provenance = (flags & _PROVENANCE_MASK) >> _PROVENANCE_SHIFT
+        if provenance == _PROVENANCE_REPORTED:
+            event["token_source"] = "reported"
+            event["estimated"] = False
+        elif provenance == _PROVENANCE_ESTIMATED:
+            event["token_source"] = "estimated"
+            event["estimated"] = True
+        elif provenance == _PROVENANCE_UNKNOWN:
+            event["token_source"] = "unknown"
         return event
 
     @overload

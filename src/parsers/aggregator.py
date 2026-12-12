@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import logging
+from calendar import monthrange
 from collections import OrderedDict, defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -13,7 +14,7 @@ from decimal import Decimal
 from pathlib import Path
 from statistics import median
 from threading import RLock
-from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple
+from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 from ..pricing import (
     MODEL_PRICING,
@@ -24,6 +25,8 @@ from ..pricing import (
 from ..timezones import local_timezone, timezone_name
 from .compact_events import CompactUsageEvents
 from .contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession, UsageSource, cache_hit_rate
+from .estimate_coverage import build_estimate_coverage
+from .spend_decomposition import decompose_spend
 from .source_registry import SOURCE_REGISTRY, SourceRegistry, normalize_source_key
 from .store_source import (
     StoreUsageSource, antigravity_store_source, claude_store_source, codex_store_source, session_sort_key,
@@ -1817,13 +1820,14 @@ def _aggregate_usage_history(
         "savings_usd": savings,
         "total_cost_usd": cost_cached,
         "cache_hit_rate": cache_hit_rate(uncached_input, cached_input, cache_write),
-        "session_count": len(sessions_combined),
+        "session_count": comparison_metrics["session_count"],
         "call_count": comparison_metrics["call_count"],
         "unpriced_model_count": unpriced_count,
         "cost_complete": unpriced_count == 0,
         "unpriced_models": sorted(
             str(m.get("model") or "unknown") for m in models_list if m.get("unpriced")
         ),
+        "estimate_coverage": build_estimate_coverage(sessions_combined),
     }
 
     unpriced_models = [
@@ -1935,15 +1939,23 @@ def _previous_time_bounds(
     if cutoff is None:
         return None, None
     if _normalize_time_range(time_range) == "month":
-        previous_month_end = cutoff - timedelta(days=1)
-        previous_month_start = previous_month_end.replace(
-            day=1,
-            hour=0,
-            minute=0,
-            second=0,
-            microsecond=0,
-        )
-        return previous_month_start, cutoff
+        prev_year, prev_month = (current.year - 1, 12) if current.month == 1 else (current.year, current.month - 1)
+        previous_month_start = datetime(prev_year, prev_month, 1, tzinfo=current.tzinfo)
+        previous_month_days = monthrange(prev_year, prev_month)[1]
+        if current.day > previous_month_days:
+            previous_month_end = cutoff
+        else:
+            previous_month_end = datetime(
+                prev_year,
+                prev_month,
+                current.day,
+                current.hour,
+                current.minute,
+                current.second,
+                current.microsecond,
+                tzinfo=current.tzinfo,
+            )
+        return previous_month_start, previous_month_end
 
     window_length = current.astimezone(timezone.utc) - cutoff.astimezone(timezone.utc)
     previous_start = (cutoff.astimezone(timezone.utc) - window_length).astimezone(current.tzinfo)
@@ -1956,6 +1968,7 @@ def _sum_comparison_metrics(sessions: list[dict[str, Any]]) -> dict[str, int | f
         "total_tokens": sum(int(session.get("total_tokens") or 0) for session in sessions),
         "cost_cached_usd": round(sum(float(session.get("cost_cached_usd") or 0.0) for session in sessions), 6),
         "call_count": sum(int(session.get("call_count") or 0) for session in sessions),
+        "session_count": len(sessions),
     }
 
 
@@ -1971,6 +1984,7 @@ def _previous_summary(
     models = _aggregate_models(selected, tool)
     return {
         **_sum_comparison_metrics(selected),
+        "_models": models,
         "models": [
             {
                 "key": model["key"],
@@ -2015,23 +2029,62 @@ def _percentage_change(current: float, previous: float) -> float | None:
     return round((current - previous) / previous * 100.0, 2)
 
 
+def _comparison_period_bounds(
+    start: datetime,
+    end: datetime,
+    local_tz,
+    *,
+    include_end: bool,
+) -> tuple[str, str]:
+    """Return inclusive local YYYY-MM-DD bounds for a comparison window."""
+    start_date = _local_calendar_date(start, local_tz)
+    if include_end:
+        end_date = _local_calendar_date(end, local_tz)
+    elif end > start:
+        inclusive_end = (end.astimezone(timezone.utc) - timedelta(microseconds=1)).astimezone(local_tz)
+        end_date = max(start_date, _local_calendar_date(inclusive_end, local_tz))
+    else:
+        end_date = start_date
+    return start_date.isoformat(), end_date.isoformat()
+
+
+def _comparison_period(
+    summary: Mapping[str, Any],
+    dates: tuple[str, str] | None = None,
+) -> dict[str, Any]:
+    """Normalize comparison metrics for one period."""
+    session_count = _as_int(summary.get("session_count"))
+    cost_cached_usd = round(float(summary.get("cost_cached_usd") or 0.0), 6)
+    period: dict[str, Any] = {
+        "total_tokens": _as_int(summary.get("total_tokens")),
+        "cost_cached_usd": cost_cached_usd,
+        "call_count": _as_int(summary.get("call_count")),
+        "session_count": session_count,
+        "cost_per_session_usd": round(cost_cached_usd / session_count, 6) if session_count > 0 else None,
+    }
+    if dates is not None:
+        period["start_date"], period["end_date"] = dates
+    return period
+
+
 def _build_comparison(
     current_summary: dict[str, Any],
     previous_summary: dict[str, Any],
     label: str,
+    *,
+    current_dates: tuple[str, str] | None = None,
+    previous_dates: tuple[str, str] | None = None,
+    current_models: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build comparable current/previous period metrics."""
-    current = {
-        "total_tokens": _as_int(current_summary.get("total_tokens")),
-        "cost_cached_usd": round(float(current_summary.get("cost_cached_usd") or 0.0), 6),
-        "call_count": _as_int(current_summary.get("call_count")),
-    }
+    current = _comparison_period(current_summary, current_dates)
     previous = {
-        "total_tokens": _as_int(previous_summary.get("total_tokens")),
-        "cost_cached_usd": round(float(previous_summary.get("cost_cached_usd") or 0.0), 6),
-        "call_count": _as_int(previous_summary.get("call_count")),
+        **_comparison_period(previous_summary, previous_dates),
         "models": previous_summary["models"],
     }
+    curr_cps = current["cost_per_session_usd"]
+    prev_cps = previous["cost_per_session_usd"]
+    has_both_cps = curr_cps is not None and prev_cps is not None
     return {
         "label": label,
         "current": current,
@@ -2040,12 +2093,22 @@ def _build_comparison(
             "total_tokens": current["total_tokens"] - previous["total_tokens"],
             "cost_cached_usd": round(current["cost_cached_usd"] - previous["cost_cached_usd"], 6),
             "call_count": current["call_count"] - previous["call_count"],
+            "session_count": current["session_count"] - previous["session_count"],
+            "cost_per_session_usd": round(curr_cps - prev_cps, 6) if has_both_cps else None,
         },
         "change_pct": {
             "total_tokens": _percentage_change(current["total_tokens"], previous["total_tokens"]),
             "cost_cached_usd": _percentage_change(current["cost_cached_usd"], previous["cost_cached_usd"]),
             "call_count": _percentage_change(current["call_count"], previous["call_count"]),
+            "session_count": _percentage_change(current["session_count"], previous["session_count"]),
+            "cost_per_session_usd": _percentage_change(curr_cps, prev_cps) if has_both_cps else None,
         },
+        "decomposition": decompose_spend(
+            previous,
+            current,
+            previous_summary.get("_models"),
+            current_models,
+        ),
     }
 
 
@@ -2105,10 +2168,15 @@ def _filter_period_days(
     return max(elapsed.total_seconds() / 86400.0, 1.0)
 
 
+def _projected_cost(total_cost: float, period_days: float, target_days: float = 30.0) -> float:
+    """Extrapolate filter spend to ``target_days`` from the average daily cost."""
+    days = max(float(period_days), 1.0)
+    return round(float(total_cost) / days * float(target_days), 6)
+
+
 def _projected_30d_cost(total_cost: float, period_days: float) -> float:
     """Extrapolate filter spend to 30 days from the average daily cost."""
-    days = max(float(period_days), 1.0)
-    return round(float(total_cost) / days * 30.0, 6)
+    return _projected_cost(total_cost, period_days, 30.0)
 
 
 def _session_group_analytics(
@@ -2188,7 +2256,8 @@ def _build_analytics(
 ) -> dict[str, Any]:
     """Build secondary analytics from the already-filtered dashboard data."""
     normalized = _normalize_time_range(time_range)
-    cutoff, current = _time_range_cutoff(normalized, now, start, end)
+    resolved_now = _resolve_now(now)
+    cutoff, current = _time_range_cutoff(normalized, resolved_now, start, end)
     summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
     timeline = [t for t in list(data.get("timeline") or []) if isinstance(t, dict)]
     sessions = [s for s in list(data.get("sessions") or []) if isinstance(s, dict)]
@@ -2214,7 +2283,9 @@ def _build_analytics(
 
     current_cost = round(float(summary.get("cost_cached_usd") or 0.0), 6)
     period_days = _filter_period_days(cutoff, current, sessions)
+    projection_days = monthrange(current.year, current.month)[1] if normalized == "month" else 30
     projected_30d = _projected_30d_cost(current_cost, period_days)
+    monthly_projection = _projected_cost(current_cost, period_days, float(projection_days))
     if normalized == "all":
         projection_basis = "all_run_rate"
     elif normalized == "month":
@@ -2226,8 +2297,8 @@ def _build_analytics(
 
     comparison = None
     if include_comparison:
-        previous_start, previous_end = _previous_time_bounds(normalized, now, start, end)
-        if previous_start is not None and previous_end is not None:
+        previous_start, previous_end = _previous_time_bounds(normalized, resolved_now, start, end)
+        if previous_start is not None and previous_end is not None and cutoff is not None:
             tool = str(data.get("tool") or "all")
             previous_summary = (
                 _previous_summary(source_sessions, previous_start, previous_end, tool)
@@ -2236,7 +2307,7 @@ def _build_analytics(
                 )
             )
             labels = {
-                "month": "previous calendar month",
+                "month": "previous calendar month to date",
                 "30d": "previous 30 days",
                 "7d": "previous 7 days",
                 "24h": "previous 24 hours",
@@ -2245,10 +2316,15 @@ def _build_analytics(
                 inclusive_days = max((current.date() - cutoff.date()).days + 1, 1)
                 unit = "day" if inclusive_days == 1 else "days"
                 labels["custom"] = f"previous {inclusive_days} {unit}"
+            local_tz = current.tzinfo or local_timezone()
+            current_models = data.get("models") if isinstance(data.get("models"), Sequence) else ()
             comparison = _build_comparison(
                 summary,
                 previous_summary,
                 labels[normalized],
+                current_dates=_comparison_period_bounds(cutoff, current, local_tz, include_end=True),
+                previous_dates=_comparison_period_bounds(previous_start, previous_end, local_tz, include_end=False),
+                current_models=current_models,
             )
 
     return {
@@ -2259,7 +2335,8 @@ def _build_analytics(
         **(_session_group_analytics(sessions, summary) if include_session_groups else {}),
         "peak_day": peak_day,
         "projected_30d_usd": projected_30d,
-        "monthly_projection_usd": projected_30d,
+        "monthly_projection_usd": monthly_projection,
+        "projection_days": projection_days,
         "projection_basis": projection_basis,
         "comparison": comparison,
     }

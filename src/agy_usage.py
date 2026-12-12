@@ -37,14 +37,19 @@ def estimate_cost(
     provider: str = "antigravity",
 ) -> CostEstimate | None:
     from src.parsers.contracts import CostEstimate
-    from src.pricing import calculate_cost_strict
+    from src.pricing import apply_used_model_rates, calculate_cost_strict, load_local_pricing
 
+    load_local_pricing()
+    apply_used_model_rates([(provider, model)])
     result = calculate_cost_strict(
         model,
         usage.uncached_input_tokens,
         usage.cached_input_tokens,
         usage.output_tokens,
         provider=provider,
+        cache_write=usage.cache_write_tokens,
+        cache_write_5m=usage.cache_write_5m_tokens,
+        cache_write_1h=usage.cache_write_1h_tokens,
         timestamp=timestamp,
     )
     if result["cost_cached_usd"] is None:
@@ -128,12 +133,20 @@ def build_recorded_snapshot(
     stamps = [event.timestamp for event in events if event.timestamp is not None]
     first_time, last_time = (min(stamps), max(stamps)) if stamps else (fallback_time, fallback_time)
     priced = [event.cost for event in events if event.cost is not None]
-    total_cost = CostEstimate(
-        cached_usd=sum((item.cached_usd for item in priced), Decimal("0")),
-        uncached_usd=sum((item.uncached_usd for item in priced), Decimal("0")),
-        savings_usd=sum((item.savings_usd for item in priced), Decimal("0")),
-        source="estimated",
-    ) if priced else None
+    if priced:
+        reported = [item.reported_usd for item in priced if item.reported_usd is not None]
+        all_reported = len(reported) == len(events)
+        has_reported = bool(reported)
+        total_cost: CostEstimate | None = CostEstimate(
+            cached_usd=sum((item.cached_usd for item in priced), Decimal("0")),
+            uncached_usd=sum((item.uncached_usd for item in priced), Decimal("0")),
+            savings_usd=sum((item.savings_usd for item in priced), Decimal("0")),
+            reported_usd=sum(reported, Decimal("0")) if all_reported else None,
+            currency=priced[0].currency,
+            source="reported" if all_reported else "mixed" if has_reported else "estimated",
+        )
+    else:
+        total_cost = None
     return UsageSession(
         id=session_id,
         tool="antigravity",

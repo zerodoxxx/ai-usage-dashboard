@@ -108,13 +108,15 @@ On a copied store with 133,405 events, the median all-tools, all-time response t
 
 ## Capture health
 
-`/api/usage` includes a `store` block with `path`, `database_exists`, `readable`, `error`, and provider summaries containing `last_write_at` and `sessions`. The frontend shows chips for providers with stored sessions. A last write older than 24 hours is marked stale; a missing timestamp has a capture-time-unavailable tooltip. This measures writes to SQLite, not hook approval or tool activity.
+`/api/usage` includes a `store` block with `path`, `database_exists`, `readable`, `error`, and provider summaries containing `last_write_at` and `sessions`. The frontend shows chips for providers with stored sessions. A last write older than 24 hours is shown as the time usage was last recorded, indicating inactivity. A missing timestamp is shown as unknown. Neither state is a capture error. Missing or unreadable database errors are reported separately. These timestamps measure writes to SQLite, not hook approval or tool activity.
 
 A missing or unreadable database produces a banner with setup or doctor guidance. A provider with no rows otherwise shows as empty. `scripts/doctor.py` checks the database, hook configuration, deployed publishers, retention job, and backups; it cannot approve Codex hooks.
 
 ## Time windows
 
 `GET /api/usage` defaults to `time_range=30d` when the parameter is omitted. Pass `time_range=all` for all-time usage.
+
+The current-month comparison uses month-to-date and compares it with the previous month through the same local day and time. If the previous month is shorter, its comparison ends at that month's end. Other bounded ranges compare with the immediately preceding window of equal duration. The 30-day projection is a run-rate extrapolation from the selected range's daily average, including quiet days for bounded ranges. It is not a calendar-month forecast.
 
 Writers replace full session snapshots rather than adding cumulative totals as calls. Event timestamps let the aggregator count calls inside `month`, `30d`, `7d`, `24h`, and custom windows even when the conversation started earlier. AGY events contain per-call usage (recorded by agy, or the writer's per-response estimates for sessions with no recorded counts); they are not apportioned from one session total by character weights. Records without events fall back to session timestamps.
 
@@ -130,7 +132,9 @@ Existing sessions gain TTFT when a writer replays retained logs that contain tim
 
 ## Costs
 
-`src/pricing.py` expresses USD rates per million tokens for uncached input, cached input, output, and optional cache writes. It refreshes from LiteLLM's public price list with a 24-hour TTL, retaining a last-known-good snapshot and bundled fallback rates. Unknown models remain unpriced. Local records do not identify every billing tier, so estimated costs use standard short-context rates where applicable.
+`src/pricing.py` expresses USD rates per million tokens for uncached input, cached input, output, and optional cache writes. It can refresh from LiteLLM's public price list with a 24-hour TTL, retaining a last-known-good local snapshot and bundled fallback rates. AGY capture activates the bundled rates and local cache without network access. Unknown models remain unpriced rather than receiving an assumed rate. Local records do not identify every billing tier, so estimated costs use standard short-context rates where applicable. There is no historical rate archive.
+
+Period spend changes are summed from model-level priced contributions in the selected windows. Usage without a known rate remains unpriced rather than receiving a guessed cost, so model comparisons and session costs can be partial. Session averages count driver groups, with linked subagent activity in the same group counted as one session.
 
 ```text
 cost with caching = (uncached input × input rate
@@ -148,12 +152,16 @@ Reasoning tokens are a subset of output. Claude 5-minute and 1-hour cache writes
 
 The cache hit rate is `cache read / (uncached input + cache read + cache write)`, as a percentage. Providers without cache writes (Codex, AGY) reduce to cache read / (uncached input + cache read). Claude previously showed about 100% because cache writes were left out of the denominator; with them included, the overall figure for the author's data is about 96%. The SQL views `provider_daily_summary` and `provider_model_summary` (and the legacy AGY-only `daily_summary` and `model_summary`) use the same definition, counting `cache_write_tokens` only for rows whose `cache_write_mode` is `additive`. Writers refresh the view definitions when they have drifted, without a `PRAGMA user_version` change.
 
-Legacy AGY `embedded_in_input` cache-write counts are diagnostic and are zeroed on read to avoid counting them twice. New AGY snapshots have zero additive writes because no cache-write field has been observed in agy's recorded usage. Token provenance (`estimated`/`token_source`) is separate from cost provenance (`cost_source`/`pricing_status`).
+Legacy AGY `embedded_in_input` cache-write counts are diagnostic and are zeroed on read to avoid counting them twice. New AGY snapshots have zero additive writes because no cache-write field has been observed in agy's recorded usage. Token provenance (`estimated`/`token_source`) is separate from cost provenance (`cost_source`/`pricing_status`); token provenance is stored at session level, with finer provenance on events where available.
 
-Events written by the AGY hook (and backfill) carry only the cost known at write time, so model ids whose rates exist only in the LiteLLM index are stored as unpriced with zero cost. The dashboard re-prices from the raw model id every time it reads, so its numbers are right. Raw SQL consumers and the SQL summary views (`provider_daily_summary`, `provider_model_summary`) see the write-time cost fields and understate AGY cost.
+AGY capture prices using the bundled catalog and local pricing cache. If a rate is missing locally, that usage is stored unpriced; capture does not fetch the LiteLLM index. During dashboard aggregation, usage may be repriced from its raw model id using the pricing data currently available. SQL summary views (`provider_daily_summary`, `provider_model_summary`, and the legacy AGY views) sum stored costs, so SQL totals can differ from dashboard totals after repricing. Because rates are not archived historically, dashboard totals may change as the local rate data changes.
+
+The internal routing simulator calculates a counterfactual cost for routing selected source-model usage to a destination model. It keeps observed token counts and cache mix unchanged and can scope the scenario to all usage, driver usage, or subagent usage. Usage it cannot compare, including cases with unknown prices or lineage, is listed as excluded and can make the result partial. This is a cost estimate only; it makes no claim about response quality or whether the destination model could perform the same work.
 
 ## Frontend
 
 `dashboard.js` requests `/api/usage` on load, filter changes, and auto-refresh. Auto-refresh defaults to 10 minutes and pauses while the page is inactive. The response contains usage, analytics, pricing with freshness metadata, and store health. Odometers, charts, tables, and capture chips use the same selected window. Session search is server-side: `/api/usage/sessions` filters the whole store by `q` and returns one page at a time (`offset`, `limit` up to 100, plus `total`). New requests cancel in-flight requests through an `AbortController`.
+
+Insights reports estimated-token share and unknown-token coverage separately from cost provenance. Token coverage describes the origin of token counts; cost provenance describes whether costs are reported, estimated from catalog rates, or unavailable. The model-allocation readout defaults to Haiku at a 60 to 70% target band. Its tracked models and band can be configured and are saved in browser-local storage. Cache reads can be included or left out of the share calculation.
 
 See [setup and the file tree](README.md) for entry points, and [retention](docs/CODEX_RETENTION.md) for optional transcript deletion.

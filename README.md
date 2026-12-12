@@ -3,7 +3,7 @@
 A local dashboard that prices your Codex, Claude Code, and Antigravity usage at pay-as-you-go API rates.
 
 - Hooks, history backfills, and a T3 Code importer write token counts into one SQLite file on your machine.
-- The dashboard reads that file and prices each model with LiteLLM's public rate list.
+- The dashboard reads that file and estimates costs from locally available pricing: a bundled catalog and a cached LiteLLM rate list. AGY capture uses this local data without fetching rates.
 - It needs no provider API keys, and usage data never leaves the machine.
 
 ![One month on the meter, with $355.46 on a Nixie-tube register, token and cost splits, a receipt of the top models, and burn rate, cache, and Haiku share readouts](docs/screenshots/hero.png)
@@ -24,7 +24,7 @@ A driver session that hands work to subagents shows up as one row, with its cost
 
 Insights compares the selected range with the one before it.
 
-- "This month" compares with the whole previous calendar month.
+- "This month" compares month-to-date with the same local day and time in the previous month, capped at that month's end.
 - Past 30 days, 7 days, 24 hours, and custom ranges compare with the window of the same length just before.
 - All time has no comparison.
 
@@ -32,10 +32,11 @@ Insights compares the selected range with the one before it.
 
 - It ranks up to six models by how much their cost changed.
 - It marks models that are new this period or went unused.
+- The change is built from each model's priced usage contributions in the selected windows. Unpriced usage is not guessed, so a comparison can be partial.
 - Smaller changes fold into one row. A rounding line appears when needed, so the rows add up to the net change shown.
 - In the screenshot, spend fell from $1,168.93 to $361.55, and Opus accounts for $729 of the drop.
 
-![Period comparison of cost, tokens, and calls, and the per-model change in spend against the previous calendar month](docs/screenshots/period-comparison.png)
+![Older period comparison showing cost, tokens, and calls against the previous calendar month](docs/screenshots/period-comparison.png)
 
 ## What caching is worth
 
@@ -43,8 +44,8 @@ Insights compares the selected range with the one before it.
 - This month, cache reads were 95% of 1.26 billion tokens and about a third of the cost.
 - The same usage without caching would have cost $2,590.07, so caching saved $2,234.61.
 - The blended rate shows the price per million tokens with and without caching.
-- Burn rate projects 30 days from the range's daily average.
-- Haiku share tracks Haiku's part of all Claude tokens against a 60 to 70% target band. A toggle leaves cache reads out.
+- The 30-day projection extrapolates the selected range's average daily spend, including quiet days in bounded ranges.
+- The allocation readout defaults to Haiku's share of Claude tokens against a 60 to 70% target. You can choose models and a target band; the setting stays in this browser. A toggle leaves cache reads out.
 
 ## Speed and latency per model
 
@@ -70,11 +71,14 @@ Antigravity records time to first token directly. Codex reports it once per turn
 
 ## Where the numbers come from
 
-- Rates come from LiteLLM's price list and stay cached for 24 hours. If a refresh fails, the dashboard keeps the last good rates.
+- Pricing uses bundled rates and a locally cached LiteLLM price list, refreshed when online. AGY capture reads the bundled catalog and local cache without network access; there is no historical rate archive, so later dashboard aggregation may price stored usage with the rates currently available.
 - A model without a known rate gets an `unpriced` tag instead of a guessed price, and the dashboard marks totals that include it as partial.
+- SQL summaries sum the costs stored with usage rows; those stored costs may differ from dashboard totals when aggregation reprices usage.
 - Some standalone Antigravity sessions have no recorded token counts. For those, the writer estimates tokens from transcript text with `tiktoken`, or with a regex count if `tiktoken` is not installed.
 - Estimated rows carry an `est.` tag. Totals that combine estimated and reported counts show `mixed`.
-- Chips in the top bar show when each tool last wrote a row. A chip turns amber after 24 hours with no writes.
+- Insights shows the estimated-token share and any tokens with unknown provenance. This is about token counts; whether costs are estimated or unavailable is tracked separately.
+- Token provenance is recorded at session level, with finer event-level provenance where available.
+- Chips in the top bar show when each tool last wrote a row. After 24 hours without a write, the chip says when usage was last recorded. That indicates inactivity, not a capture error. Missing or unreadable database errors appear separately.
 
 ## Quick start
 
