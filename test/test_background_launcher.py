@@ -284,6 +284,47 @@ def test_reuse_restart_and_sync_only_changed_requirements(launcher):
     assert (project / "pip.log").read_text().splitlines() == ["test-package==1", "test-package==2", "test-package==2"]
 
 
+def test_launch_retries_failed_initial_health_checks_quickly(launcher):
+    run, project, _state = launcher
+    wrappers = project / "commands"
+    wrappers.mkdir()
+    trace = project / "readiness.log"
+    curl = wrappers / "curl"
+    curl.write_text(dedent(f"""\
+        #!/usr/bin/env bash
+        printf 'health\\n' >> "$AI_USAGE_TEST_READINESS_LOG"
+        if [[ $(grep -c '^health$' "$AI_USAGE_TEST_READINESS_LOG") -le 3 ]]; then
+          exit 1
+        fi
+        exec {shutil.which("curl")} "$@"
+        """), encoding="utf-8")
+    sleep = wrappers / "sleep"
+    sleep.write_text(dedent(f"""\
+        #!/usr/bin/env bash
+        printf 'wait %s\\n' "$1" >> "$AI_USAGE_TEST_READINESS_LOG"
+        exec {shutil.which("sleep")} "$@"
+        """), encoding="utf-8")
+    curl.chmod(0o755)
+    sleep.chmod(0o755)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    started = run("--port", str(port), "--no-browser", **{
+        "PATH": f"{wrappers}{os.pathsep}{os.environ['PATH']}",
+        "AI_USAGE_TEST_READINESS_LOG": str(trace),
+    })
+
+    assert started.returncode == 0, started.stderr
+    events = trace.read_text().splitlines()
+    first_health = events.index("health")
+    readiness_events = events[first_health:]
+    assert readiness_events.count("health") == 4
+    initial_waits = [float(event.split()[1]) for event in readiness_events if event.startswith("wait ")]
+    assert len(initial_waits) == 3
+    assert max(initial_waits) <= 0.25
+
+
 def test_restart_accepts_a_changed_conda_base(launcher, monkeypatch):
     run, _project, state = launcher
     with socket.socket() as sock:

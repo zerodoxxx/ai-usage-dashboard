@@ -18,7 +18,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Collection, Iterable
+from typing import Any, Collection, Iterable, Iterator
 from urllib.parse import quote
 
 from src.parsers.contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession
@@ -548,6 +548,32 @@ def _token_provenance(metadata: dict[str, Any], provider: str) -> dict[str, Any]
     return metadata
 
 
+def _read_session_metadata(value: Any, provider: str) -> dict[str, Any]:
+    return _token_provenance(_decode_metadata(value), provider)
+
+
+def _read_session_rows_by_id(
+    connection: sqlite3.Connection,
+    provider: str,
+    stored_ids: Collection[str],
+    *,
+    selection: str,
+    has_provider: bool,
+) -> Iterator[sqlite3.Row]:
+    if not has_provider and provider != "antigravity":
+        return
+    provider_filter = "AND provider = ?" if has_provider else ""
+    ids = list(stored_ids)
+    for offset in range(0, len(ids), 500):
+        batch = ids[offset:offset + 500]
+        placeholders = ",".join("?" for _ in batch)
+        parameters = (*batch, provider) if has_provider else tuple(batch)
+        yield from connection.execute(
+            f"SELECT {selection} FROM sessions WHERE session_id IN ({placeholders}) {provider_filter}",
+            parameters,
+        )
+
+
 def read_session_identities(
     keys: Iterable[tuple[str, str]],
     db_path: str | Path | None = None,
@@ -575,30 +601,60 @@ def read_session_identities(
         title_column = "title" if "title" in columns else "NULL AS title"
         has_provider = "provider" in columns
         for provider, ids in by_provider.items():
-            if not has_provider and provider != "antigravity":
-                continue
-            provider_filter = "AND provider = ?" if has_provider else ""
-            stored_ids = sorted(ids)
-            for offset in range(0, len(stored_ids), 500):
-                batch = stored_ids[offset:offset + 500]
-                placeholders = ",".join("?" for _ in batch)
-                parameters = (*batch, provider) if has_provider else tuple(batch)
-                rows = connection.execute(
-                    f"SELECT session_id, model, {title_column} FROM sessions "
-                    f"WHERE session_id IN ({placeholders}) {provider_filter}",
-                    parameters,
-                )
-                for row in rows:
-                    session_id = _original_id(provider, str(row["session_id"]))
-                    identities[(provider, session_id)] = {
-                        "id": session_id, "tool": provider, "model": row["model"], "title": row["title"],
-                    }
+            for row in _read_session_rows_by_id(
+                connection, provider, sorted(ids), selection=f"session_id, model, {title_column}",
+                has_provider=has_provider,
+            ):
+                session_id = _original_id(provider, str(row["session_id"]))
+                identities[(provider, session_id)] = {
+                    "id": session_id, "tool": provider, "model": row["model"], "title": row["title"],
+                }
     except sqlite3.Error:
         return {}
     finally:
         if connection is not None:
             connection.close()
     return identities
+
+
+def _read_session_display_fields(
+    provider: str,
+    stored_ids: Collection[str],
+    *,
+    db_path: str | Path | None = None,
+) -> dict[str, tuple[str | None, dict[str, Any]]]:
+    """Read current titles and metadata for priced cache hits without loading events."""
+    canonical = _canonical_provider(provider)
+    path = resolve_db_path(db_path)
+    if not stored_ids or not path.is_file():
+        return {}
+
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = _connect_read_only(path)
+        connection.execute("BEGIN")
+        columns = _table_columns(connection, "sessions")
+        if not {"session_id", "model"} <= columns:
+            return {}
+        title_column = "title" if "title" in columns else "NULL AS title"
+        metadata_column = "metadata_json" if "metadata_json" in columns else "NULL AS metadata_json"
+        rows = _read_session_rows_by_id(
+            connection, canonical, stored_ids,
+            selection=f"session_id, {title_column}, {metadata_column}",
+            has_provider="provider" in columns,
+        )
+        return {
+            str(row["session_id"]): (
+                str(row["title"]) if row["title"] is not None else None,
+                _read_session_metadata(row["metadata_json"], canonical),
+            )
+            for row in rows
+        }
+    except sqlite3.Error:
+        return {}
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 def read_usage_sessions(
@@ -721,8 +777,8 @@ def read_usage_sessions(
                 usage=usage,
                 events=raw_events,
                 cost=_cost_from_row(row, keys=row_keys),
-                metadata=_token_provenance(
-                    _decode_metadata(row["metadata_json"] if "metadata_json" in row_keys else None), canonical,
+                metadata=_read_session_metadata(
+                    row["metadata_json"] if "metadata_json" in row_keys else None, canonical,
                 ),
                 call_count=row["call_count"] if "call_count" in row_keys else len(raw_events),
             ))

@@ -96,11 +96,13 @@ Run these commands from the repository root. Use Python 3.12 or newer. Hook inst
    AI_USAGE_TIMEZONE=America/New_York python run.py --open
    ```
 
-   `run.py` also accepts `--host`, `--port` (default 8765), and `--no-reload`. Pricing rates are cached at `~/.cache/ai-usage-dashboard/litellm-pricing.json`; set `AI_USAGE_PRICING_CACHE` to move it.
+   `run.py` also accepts `--host`, `--port` (default 8765), and `--no-reload`. With `--open`, the browser opens after the server's local health check succeeds. Chart.js and Google Fonts load without blocking the first bill request. Pricing rates are cached at `~/.cache/ai-usage-dashboard/litellm-pricing.json`. Set `AI_USAGE_PRICING_CACHE` to move that file.
+
+   The eligible default staged monthly bill can reuse a private derived-data cache at `${XDG_CACHE_HOME:-$HOME/.cache}/ai-usage-dashboard/priced-month.cache`. Cache writes run in a worker after bill aggregation. The file is owned by the current user, limited to 16 MiB, and checked against database identity, the complete session-marker set, pricing, timezone, and the current time window. When all priced entries and the derived model and calendar aggregate fit, both are cached. The aggregate contains no session rows or display metadata. Partial hits reuse priced sessions and rebuild the aggregate. A first-ever launch still builds the bill normally. Missing or invalid cache data, write errors, or platforms without private-file support trigger a rebuild from the usage database. The cache does not change the database schema. To clear it, stop the dashboard and remove only `priced-month.cache` from that directory. The next eligible monthly bill rebuilds it.
 
    `launch.sh` starts the server in the foreground. `bash launch_background.sh` manually starts the independent macOS background app from a runtime copy in `~/.ai-usage-dashboard/app/`, or reuses a healthy managed instance. The background app survives quitting terminal apps in the same macOS login session, with no login item or automatic restart. Use `--status`, `--stop`, or `--log` to manage it, and `--restart` to refresh the runtime copy from the current checkout, transition any prior managed instance, and run the new launcher to apply code or configuration changes. Both launchers install dependencies when the conda environment is created or `requirements.txt` changes. Use `--setup` to force a dependency sync, with `--restart --setup` for an already-running background instance.
 
-   Use `launch_background.sh --no-browser` for a headless launch. It skips startup prewarming unless `AI_USAGE_PREWARM=1` is set. Logs go to `~/.ai-usage-dashboard/`. Set `DASHBOARD_NICE` to an integer from 0 to 20 to choose the background server's scheduling priority (default 10).
+   Use `launch_background.sh --no-browser` for a headless launch. It skips startup prewarming unless `AI_USAGE_PREWARM=1` is set. The visible launch checks server health before opening the browser. Logs go to `~/.ai-usage-dashboard/`. Set `DASHBOARD_NICE` to an integer from 0 to 20 to choose the background server's scheduling priority (default 10).
 
 ## Data sources
 

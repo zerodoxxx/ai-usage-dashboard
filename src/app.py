@@ -24,7 +24,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import TypeAdapter
 from starlette.responses import Response
 
-from src.parsers.aggregator import UsageCacheKey, get_tool_sessions, get_tool_usage, usage_cache_key
+from src.parsers.aggregator import (
+    UsageCacheKey,
+    _hold_month_cache_write,
+    get_tool_sessions,
+    get_tool_usage,
+    usage_cache_key,
+)
 from src.parsers.routing_query import query_routing_simulation
 from src.parsers.routing_simulator import SimulationRole
 from src.pricing import active_pricing_payload, pricing_metadata
@@ -59,7 +65,7 @@ class _UsageResponse(NamedTuple):
 
 
 _UsageQuery = tuple[str, str, str | None, str | None, bool, bool, bool, tuple[str, ...]]
-_ALLOWED_DEFER_TOKENS = frozenset({"heatmap", "comparison"})
+_ALLOWED_DEFER_TOKENS = frozenset({"heatmap", "comparison", "session_groups"})
 _USAGE_RESPONSE_CACHE: OrderedDict[tuple[Any, ...], _UsageResponse] = OrderedDict()
 _USAGE_RESPONSE_CACHE_LOCK = RLock()
 _USAGE_RESPONSE_CACHE_LIMIT = 16
@@ -158,7 +164,10 @@ def _staging_enabled() -> bool:
 
 def _normalize_defer_tokens(defer: Iterable[str]) -> tuple[str, ...]:
     if isinstance(defer, (str, bytes)):
-        raise ValueError(f"Unsupported defer argument: {defer!r}. Expected an iterable of 'comparison', 'heatmap'.")
+        raise ValueError(
+            f"Unsupported defer argument: {defer!r}. "
+            "Expected an iterable of 'comparison', 'heatmap', or 'session_groups'."
+        )
     tokens = {str(item) for item in defer}
     unknown = sorted(tokens - _ALLOWED_DEFER_TOKENS)
     if unknown:
@@ -199,9 +208,10 @@ def _usage_response_key(query: _UsageQuery, *, check_health: bool = True) -> Usa
 def _build_usage_response(
     query: _UsageQuery, key: UsageCacheKey | None, provenance: dict[str, Any] | None = None,
     *, final_attempt: bool = False,
-) -> tuple[_UsageBody, _UsageResponse | None]:
+) -> tuple[_UsageBody, _UsageResponse | None, bool]:
     """Build one response; the entry is None when it must not be cached.
 
+    The final flag reports whether the build is eligible for disk persistence.
     When the store or pricing moved during the build this raises _RevisionChanged,
     except on the final attempt: under sustained writes a rebuild may never see a
     quiet store, so the self-consistent snapshot is returned and cached under its
@@ -226,22 +236,23 @@ def _build_usage_response(
     usage = _UsageBody(body, _usage_etag(body))
     store = payload.get("store", {})
     if key is None or provenance is None or not (store.get("database_exists") and store.get("readable")):
-        return usage, None
+        return usage, None, False
     final_key = _usage_response_key(query, check_health=False)
     if final_key is None or final_key.view != key.view:
-        return usage, None
-    if not final_attempt and not _same_revision(
+        return usage, None, False
+    stable = _same_revision(
         key, provenance, final_key, _pricing_provenance(payload["pricing"]["__meta__"]),
-    ):
+    )
+    if not final_attempt and not stable:
         raise _RevisionChanged
     # Use the discovered pricing version; keep the starting store and minute.
     entry = _UsageResponse(key._replace(pricing=final_key.pricing), payload["pricing"]["__meta__"], body, usage.etag)
-    return usage, entry
+    return usage, entry, stable
 
 
 def _build_stable_usage_response(
     query: _UsageQuery, key: UsageCacheKey, job: _UsageJob, *, background: bool,
-) -> tuple[_UsageBody, _UsageResponse | None]:
+) -> tuple[_UsageBody, _UsageResponse | None, bool]:
     for attempt in range(_USAGE_BUILD_ATTEMPTS):
         # A queued refresh may start after another write or minute rollover, and
         # a retry must start from the revision that invalidated the last build.
@@ -262,7 +273,7 @@ def _build_stable_usage_response(
     raise AssertionError("unreachable: the final attempt always returns")
 
 
-def _finish_usage_job(view: tuple[Any, ...], entry: _UsageResponse | None = None) -> None:
+def _finish_usage_job(view: tuple[Any, ...], entry: _UsageResponse | None = None) -> bool:
     # Publish and release the slot together so waiters always observe completion.
     with _USAGE_RESPONSE_CACHE_LOCK:
         _USAGE_RESPONSE_JOBS.pop(view, None)
@@ -272,6 +283,8 @@ def _finish_usage_job(view: tuple[Any, ...], entry: _UsageResponse | None = None
                 _cache_usage_response(entry)
             except Exception:
                 logger.exception("Could not cache the usage response; serving it uncached")
+            return _USAGE_RESPONSE_CACHE.get(view) is entry
+    return False
 
 
 def _note_refresh_failure(view: tuple[Any, ...]) -> None:
@@ -292,12 +305,17 @@ def _run_usage_response_job(
 ) -> None:
     view = key.view
     body = entry = failure = None
+    month_write = None
+    published = False
     try:
-        body, entry = _build_stable_usage_response(query, key, job, background=background)
+        with _hold_month_cache_write() as pending:
+            body, entry, stable = _build_stable_usage_response(query, key, job, background=background)
+            if stable and pending:
+                month_write = pending.pop()
     except BaseException as exc:
         failure = exc
     try:
-        _finish_usage_job(view, entry)
+        published = _finish_usage_job(view, entry)
     except BaseException as exc:
         failure = failure or exc
     finally:
@@ -313,6 +331,11 @@ def _run_usage_response_job(
                 job.set_result(body)
             else:
                 job.set_exception(failure)
+    if month_write is not None:
+        if failure is None and published:
+            month_write.enqueue()
+        else:
+            month_write.discard()
     if failure is not None and not isinstance(failure, Exception):
         raise failure
 
@@ -353,7 +376,8 @@ def _get_usage_body(
     for waits_left in (1, 0):
         key = _usage_response_key(query)
         if key is None:
-            return _build_usage_response(query, None)[0]
+            with _hold_month_cache_write():
+                return _build_usage_response(query, None)[0]
 
         # Provenance can change even when the pricing catalog version does not.
         metadata = pricing_metadata()
@@ -408,7 +432,7 @@ async def _sync_t3_agy(capture: T3AntigravityCapture, stop: asyncio.Event) -> No
 
 def _prewarm_usage_caches() -> None:
     # Match the dashboard's initial month bill view; the API default is 30 days.
-    defer_options = {"defer": ("comparison", "heatmap")} if _staging_enabled() else {}
+    defer_options = {"defer": ("comparison", "heatmap", "session_groups")} if _staging_enabled() else {}
     _get_usage_response(
         "all", "month", include_sessions=False, include_window_bounds=False,
         include_cost_breakdown=True, **defer_options,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,26 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(process.argv[1], 'utf8');
 
-function makeHarness({ initiallyActive = true, nativeIdle = true, mountIds = ['chart-daily', 'chart-hourly-activity'] } = {}) {
+function eventTarget() {
+  const listeners = new Map();
+  return {
+    addEventListener(type, listener, { once = false } = {}) {
+      assert.ok(!listeners.has(type), 'duplicate listener for ' + type);
+      listeners.set(type, { listener, once });
+    },
+    emit(type) {
+      const entry = listeners.get(type);
+      if (!entry) return;
+      if (entry.once) listeners.delete(type);
+      entry.listener();
+    },
+  };
+}
+
+function makeHarness({
+  initiallyActive = true, nativeIdle = true, mountIds = ['chart-daily', 'chart-hourly-activity'],
+  chartInitiallyLoaded = true,
+} = {}) {
   let active = initiallyActive;
   let onActivity;
   let intersectionObserver;
@@ -26,6 +46,9 @@ function makeHarness({ initiallyActive = true, nativeIdle = true, mountIds = ['c
   const mounts = {};
   const targets = {};
   const errors = [];
+  const scripts = [];
+  const fontStylesheet = { ...eventTarget(), media: 'print', sheet: null };
+  const fonts = eventTarget();
 
   for (const id of mountIds) {
     const panel = { hidden: false };
@@ -38,7 +61,9 @@ function makeHarness({ initiallyActive = true, nativeIdle = true, mountIds = ['c
         const top = this.inViewport ? 0 : 900;
         return { top, bottom: top + 200, left: 0, right: 400, width: 400, height: 200 };
       },
-      querySelector() { return null; },
+      chartNote: null,
+      querySelector(selector) { return selector === ':scope > .chart-empty' ? this.chartNote : null; },
+      appendChild(node) { this.chartNote = node; },
       classList: { add() {}, remove() {} },
     };
     mounts[id] = {
@@ -112,9 +137,12 @@ function makeHarness({ initiallyActive = true, nativeIdle = true, mountIds = ['c
     readyState: 'complete',
     documentElement: {},
     body: { appendChild() {} },
+    head: { appendChild(node) { scripts.push(node); } },
+    fonts,
     addEventListener() {},
-    getElementById(id) { return mounts[id] || null; },
-    createElement() {
+    getElementById(id) { return id === 'dashboard-font' ? fontStylesheet : mounts[id] || null; },
+    createElement(tag) {
+      if (tag === 'script') return eventTarget();
       return {
         isConnected: true,
         hidden: false,
@@ -129,15 +157,27 @@ function makeHarness({ initiallyActive = true, nativeIdle = true, mountIds = ['c
       };
     },
   };
-  vm.runInNewContext(source, {
-    window, document, Chart, IntersectionObserver,
+  const context = {
+    window, document, IntersectionObserver,
     console: { error(...args) { errors.push(args.map(String).join(' ')); } },
     getComputedStyle() { return { getPropertyValue() { return '#fff'; } }; },
-  }, { filename: 'charts.js' });
+  };
+  if (chartInitiallyLoaded) context.Chart = Chart;
+  vm.runInNewContext(source, context, { filename: 'charts.js' });
 
   assert.equal(intersectionObserver.targets.size, mountIds.length);
   return {
-    charts: window.DashboardCharts, draws, idle, frames, timers, errors, targets, mounts,
+    charts: window.DashboardCharts, draws, idle, frames, timers, errors, targets, mounts, scripts, fontStylesheet,
+    finishChartScript(loads) {
+      assert.equal(scripts.length, 1);
+      if (loads) context.Chart = Chart;
+      scripts[0].emit(loads ? 'load' : 'error');
+    },
+    finishFontStylesheet() {
+      fontStylesheet.sheet = {};
+      fontStylesheet.emit('load');
+    },
+    finishFonts() { fonts.emit('loadingdone'); },
     setActive(value, notify = true) {
       active = value;
       if (notify) onActivity(value);
@@ -289,7 +329,76 @@ function heatmapReplacesPlaceholderWhileUnfocused() {
   assert.equal(full.idle.length, 0);
 }
 
-({ latestVisible, inactiveOrHidden, heatmapReplacesPlaceholderWhileUnfocused })[process.argv[2]]();
+function delayedChartLibrary() {
+  const heatmap = 'daily-usage-heatmap';
+  const h = makeHarness({ chartInitiallyLoaded: false, mountIds: [daily, heatmap] });
+  assert.equal(h.scripts.length, 1);
+  assert.equal(h.scripts[0].async, true);
+  assert.equal(h.scripts[0].crossOrigin, 'anonymous');
+  assert.match(h.scripts[0].integrity, /^sha384-/);
+  h.intersect({ [daily]: true, [heatmap]: true });
+  h.charts.updateCharts({ ...first, heatmap_daily: first.timeline }, { boot: true });
+  h.drawOne();
+  assert.match(h.mounts[heatmap].innerHTML, /data-date="2025-01-01"/);
+  assert.equal(h.idle.length, 0);
+
+  h.charts.updateCharts({ ...second, heatmap_daily: second.timeline }, {});
+  h.drawOne();
+  assert.match(h.mounts[heatmap].innerHTML, /data-date="2025-01-02"/);
+  assert.deepEqual(h.draws, []);
+  h.finishChartScript(true);
+  h.drawOne();
+  assert.deepEqual(h.draws.map(({ id, cost }) => [id, cost]), [[daily, 2]]);
+  assert.equal(h.idle.length, 0);
+}
+
+function chartLibraryBeforeData() {
+  const h = makeHarness({ chartInitiallyLoaded: false, mountIds: [daily] });
+  h.intersect({ [daily]: true });
+  h.finishChartScript(true);
+  assert.equal(h.idle.length, 0);
+  h.charts.updateCharts(first, {});
+  h.drawOne();
+  assert.deepEqual(h.draws.map(({ id, cost }) => [id, cost]), [[daily, 1]]);
+  assert.equal(h.scripts.length, 1);
+  assert.equal(h.idle.length, 0);
+}
+
+function failedChartLibrary() {
+  const heatmap = 'daily-usage-heatmap';
+  const h = makeHarness({ chartInitiallyLoaded: false, mountIds: [daily, heatmap] });
+  h.intersect({ [daily]: true, [heatmap]: true });
+  h.charts.updateCharts({ ...first, heatmap_daily: first.timeline }, {});
+  h.finishChartScript(false);
+  h.drawOne();
+  h.drawOne();
+  assert.deepEqual(h.draws, []);
+  assert.match(h.targets[daily].chartNote.textContent, /Chart unavailable/);
+  assert.match(h.mounts[heatmap].innerHTML, /data-date="2025-01-01"/);
+  assert.equal(h.idle.length, 0);
+}
+
+function delayedFontStylesheet() {
+  const h = makeHarness({ mountIds: [daily] });
+  h.intersect({ [daily]: true });
+  h.charts.updateCharts(first, {});
+  h.drawOne();
+  assert.equal(h.fontStylesheet.media, 'print');
+  assert.equal(h.scripts.length, 0);
+  assert.equal(h.draws.length, 1);
+  h.finishFontStylesheet();
+  assert.equal(h.fontStylesheet.media, 'all');
+  h.finishFonts();
+  h.drawOne();
+  assert.equal(h.draws.length, 2);
+  assert.equal(h.draws[1].mode, 'none');
+  assert.equal(h.idle.length, 0);
+}
+
+({
+  latestVisible, inactiveOrHidden, heatmapReplacesPlaceholderWhileUnfocused,
+  delayedChartLibrary, chartLibraryBeforeData, failedChartLibrary, delayedFontStylesheet,
+})[process.argv[2]]();
 """
 
 
@@ -318,3 +427,31 @@ def test_charts_wait_while_inactive_or_hidden() -> None:
 
 def test_heatmap_replaces_placeholder_while_unfocused() -> None:
     _run_chart_harness("heatmapReplacesPlaceholderWhileUnfocused")
+
+
+@pytest.mark.parametrize(
+    "scenario", ["delayedChartLibrary", "chartLibraryBeforeData", "failedChartLibrary", "delayedFontStylesheet"]
+)
+def test_charts_load_optional_assets_independently(scenario: str) -> None:
+    _run_chart_harness(scenario)
+
+
+def test_remote_assets_do_not_block_dashboard_boot() -> None:
+    class RemoteAssets(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.chart_scripts: list[dict[str, str | None]] = []
+            self.font_stylesheet: dict[str, str | None] = {}
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            attributes = dict(attrs)
+            if tag == "script" and "chart.umd" in (attributes.get("src") or ""):
+                self.chart_scripts.append(attributes)
+            if tag == "link" and attributes.get("id") == "dashboard-font":
+                self.font_stylesheet = attributes
+
+    assets = RemoteAssets()
+    template = Path(__file__).resolve().parents[1] / "src" / "templates" / "index.html"
+    assets.feed(template.read_text(encoding="utf-8"))
+    assert not assets.chart_scripts, "charts.js injects the Chart.js script asynchronously"
+    assert assets.font_stylesheet.get("media") == "print"
