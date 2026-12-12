@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import math
+import hashlib
 import logging
+import math
 from calendar import monthrange
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +19,7 @@ from itertools import count
 from pathlib import Path
 from statistics import median
 from threading import Lock, RLock
-from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 from ..pricing import (
     MODEL_PRICING,
@@ -60,6 +61,8 @@ class _SessionEntry(NamedTuple):
     used_models: frozenset[tuple[str | None, str]]
     sort_key: str
     database_identity: tuple[Any, ...] = ()
+    store_revision: str | None = None
+    usage_fingerprint: str | None = None
 
 
 _SESSION_ENTRY_CACHE: dict[tuple[str, str, str], _SessionEntry] = {}
@@ -2091,9 +2094,21 @@ def _decode_month_history(record: dict[str, Any] | None, local_tz) -> _RollingUs
             or not valid_series(model_days, _blank_model_day()) or not valid_series(tool_days, _blank_tool_day())
         ):
             return None
-        return _RollingUsage(
-            membership, plausibility, _UsageHistory({**data, "_cost_split_usd": tuple(split)}, days, model_days, tool_days),
-        )
+        restored_data = {
+            "tool": data["tool"],
+            "timezone": data["timezone"],
+            "summary": data["summary"],
+            "_cost_split_usd": tuple(split),
+            "models": data["models"],
+            "timeline": [],
+            "timeline_by_model": {},
+            "timeline_by_tool": {},
+            "hourly_timeline": data["hourly_timeline"],
+            "weekday_hour": data["weekday_hour"],
+            "sessions": [],
+            "unpriced_models": data["unpriced_models"],
+        }
+        return _RollingUsage(membership, plausibility, _UsageHistory(restored_data, days, model_days, tool_days))
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
 
@@ -3399,7 +3414,7 @@ def _store_signature(
 
 _MonthEntryKey = tuple[str, str]
 _SessionEntryKey = tuple[str, str, str]
-_MonthCacheState = tuple[tuple[Any, ...], dict[_MonthEntryKey, tuple] | None]
+_MonthCacheState = tuple[tuple[Any, ...], str, dict[_MonthEntryKey, tuple] | None]
 
 
 class _MonthCacheWrite(NamedTuple):
@@ -3421,7 +3436,7 @@ class _MonthCacheWrite(NamedTuple):
         with _MONTH_CACHE_WRITE_LOCK:
             if _MONTH_CACHE_CHECKED is self.state:
                 # Allow a later rebuild to try again without reloading old disk data.
-                _MONTH_CACHE_CHECKED = (self.state[0], None)
+                _MONTH_CACHE_CHECKED = (self.state[0], self.state[1], None)
 
     def enqueue(self) -> None:
         if not self.is_current():
@@ -3680,10 +3695,12 @@ def _restore_month_entries(
     sources_by_key: dict[_SessionEntryKey, StoreUsageSource],
     ctx: tuple[Any, ...],
     database_identity: tuple[Any, ...],
+    store_revision: str,
+    read_fingerprints: Callable[[Collection[_MonthEntryKey]], dict[_MonthEntryKey, str]],
 ) -> dict[_SessionEntryKey, _SessionEntry]:
     from src.usage_store import _read_session_display_fields
 
-    restored = cache.load(candidates)
+    restored = cache.load(candidates, read_fingerprints=read_fingerprints)
     if not restored:
         return {}
     batches: dict[StoreUsageSource, list[tuple[_SessionEntryKey, str]]] = defaultdict(list)
@@ -3703,7 +3720,10 @@ def _restore_month_entries(
             serialized["title"], metadata = fields[stored_id]
             if metadata:
                 serialized["metadata"] = metadata
-            result[key] = _SessionEntry(candidates[month_key], ctx, serialized, used_models, sort_key, database_identity)
+            result[key] = _SessionEntry(
+                candidates[month_key], ctx, serialized, used_models, sort_key, database_identity,
+                store_revision, cache.loaded_fingerprints[month_key],
+            )
     return result
 
 
@@ -3723,6 +3743,8 @@ def _read_priced_sessions_incremental(
     preserved. Returns None when the result cannot be keyed safely; the caller
     then runs the full read.
     """
+    from src.usage_store import _read_usage_fingerprints
+
     global _MONTH_CACHE_CHECKED
     if signature is None:
         signature = _store_signature(sources)
@@ -3752,10 +3774,15 @@ def _read_priced_sessions_incremental(
     entries: dict[_SessionEntryKey, _SessionEntry] = {}
     stale: list[tuple[_SessionEntryKey, str]] = []
     identities: dict[str, tuple[Any, ...]] = {}
-    for source, db_path, db_stats, _wal_stats in signature:
+    revisions: dict[str, str] = {}
+    fingerprints: dict[_SessionEntryKey, str | None] = {}
+    needs_validation: dict[_SessionEntryKey, _SessionEntry] = {}
+    for source, db_path, db_stats, wal_stats in signature:
         if db_stats is None:
             return None
         database_identity = identities[db_path] = (*db_stats[:2], db_stats[-1])
+        if db_path not in revisions:
+            revisions[db_path] = hashlib.sha256(repr((db_stats, wal_stats)).encode()).hexdigest()
         source_markers = (
             source.extract_session_markers()
             if recent_since is None
@@ -3791,10 +3818,37 @@ def _read_priced_sessions_incremental(
                 and entry.marker == marker
                 and entry.ctx == ctx
             ):
-                entries[key] = entry
+                if entry.store_revision == revisions[db_path]:
+                    entries[key] = entry
+                    fingerprints[key] = entry.usage_fingerprint
+                elif entry.usage_fingerprint is not None:
+                    needs_validation[key] = entry
+                else:
+                    stale.append((key, stored_id))
             else:
                 stale.append((key, stored_id))
         plans.append((source, db_path, all_keys, recent_keys))
+
+    def read_fingerprints(keys: Iterable[_SessionEntryKey]) -> None:
+        batches: dict[StoreUsageSource, list[_SessionEntryKey]] = defaultdict(list)
+        for key in keys:
+            if key not in fingerprints:
+                batches[sources_by_key[key]].append(key)
+        for source, targets in batches.items():
+            current = _read_usage_fingerprints(
+                source.store_provider, [stored_ids[key] for key in targets], db_path=targets[0][0],
+            ) or {}
+            for key in targets:
+                fingerprints[key] = current.get(stored_ids[key])
+
+    # A SQLite UPDATE can preserve the normal writer marker. Reuse entries
+    # from an older database revision only after checking their source values.
+    read_fingerprints(needs_validation)
+    for key, entry in needs_validation.items():
+        if fingerprints[key] == entry.usage_fingerprint:
+            entries[key] = entry._replace(store_revision=revisions[key[0]])
+        else:
+            stale.append((key, stored_ids[key]))
 
     # Cached entries priced the models they hold; apply those rates up front.
     apply_used_model_rates({model for entry in entries.values() for model in entry.used_models})
@@ -3820,23 +3874,39 @@ def _read_priced_sessions_incremental(
     restore_ctx = ctx
     if month_path is not None:
         restore_ctx = _session_entry_context()
+        store_revision = revisions[month_path]
         month_markers = {(key[1], key[2]): marker for key, marker in markers.items()}
         restart_key = (month_path, identities[month_path], restore_ctx)
         checked = _MONTH_CACHE_CHECKED
         if checked is None or checked[0] != restart_key:
-            month_cache = MonthCache(Path(month_path), PRICING_CATALOG, restore_ctx[1], dashboard_tz)
+            month_cache = MonthCache(
+                Path(month_path), PRICING_CATALOG, restore_ctx[1], dashboard_tz, store_revision=store_revision,
+            )
+
+            def read_month_fingerprints(
+                candidates: Collection[_MonthEntryKey], path: str = month_path,
+            ) -> dict[_MonthEntryKey, str]:
+                read_fingerprints((path, *key) for key in candidates)
+                return {
+                    key: fingerprint for key in candidates
+                    if (fingerprint := fingerprints[(path, *key)]) is not None
+                }
+
             restored = _restore_month_entries(
                 month_cache, month_markers, stale, sources_by_key, restore_ctx, identities[month_path],
+                store_revision, read_month_fingerprints,
             )
             disk_matches = month_cache.matches_loaded_candidates
             if restored:
                 entries.update(restored)
+                fingerprints.update((key, entry.usage_fingerprint) for key, entry in restored.items())
                 stale = [(key, stored_id) for key, stored_id in stale if key not in restored]
 
     def price_chunk(source: StoreUsageSource, chunk: list[tuple[_SessionEntryKey, str]]) -> bool:
         fetched = _fetch_stale_sessions(source, chunk)
         if fetched is None:
             return False
+        read_fingerprints(fetched)
         sort_keys = {key: session_sort_key(session) for key, session in fetched.items()}
         # Identity for unique merge keys, so this only materializes reported-call events.
         _merge_usage_sessions(list(fetched.values()))
@@ -3849,6 +3919,7 @@ def _read_priced_sessions_incremental(
             entries[key] = _SessionEntry(
                 markers[key], chunk_ctx, _serialize_extracted_session(session),
                 frozenset(_session_used_models(session)), sort_keys[key], identities[key[0]],
+                revisions[key[0]], fingerprints[key],
             )
         return True
 
@@ -3883,9 +3954,9 @@ def _read_priced_sessions_incremental(
             return None
 
     stable_store = _store_signature(sources) == signature
-    if not stable_store and restored:
-        # The display rows were read separately from the marker query. Use a
-        # fresh full read if a concurrent write could have changed either.
+    if not stable_store and (restored or needs_validation):
+        # The fingerprints and display rows were read separately from the
+        # marker query. Fall back if a concurrent write could have changed them.
         return None
     if stable_store and _session_entry_context() == ctx_applied:
         for source, db_path, all_keys, _recent_keys in plans:
@@ -3900,14 +3971,17 @@ def _read_priced_sessions_incremental(
                 del _SESSION_ENTRY_CACHE[cached_key]
         _SESSION_ENTRY_CACHE.update(entries)
         if month_path is not None and month_plan is not None:
-            state = ((month_path, identities[month_path], ctx_applied), month_markers)
+            state = ((month_path, identities[month_path], ctx_applied), revisions[month_path], month_markers)
             with _MONTH_CACHE_WRITE_LOCK:
                 changed = state != _MONTH_CACHE_CHECKED
                 if changed:
                     _MONTH_CACHE_CHECKED = state
             if changed:
                 if month_cache is None or restore_ctx != ctx_applied:
-                    month_cache = MonthCache(Path(month_path), PRICING_CATALOG, ctx_applied[1], dashboard_tz)
+                    month_cache = MonthCache(
+                        Path(month_path), PRICING_CATALOG, ctx_applied[1], dashboard_tz,
+                        store_revision=revisions[month_path],
+                    )
                     disk_matches = False
                 if disk_matches and len(restored) == len(month_markers):
                     history = _decode_month_history(month_cache.history, dashboard_tz)
@@ -4176,7 +4250,11 @@ def get_tool_usage(
             with snapshot.history_lock:
                 rolling = snapshot.rolling_ranges.get(_MONTH_HISTORY_KEY)
                 if rolling is not None:
-                    if month_plan.restored is not None and rolling is month_plan.restored[1]:
+                    if (
+                        month_plan.restored is not None
+                        and rolling is month_plan.restored[1]
+                        and month_write.cache.matches_store_revision
+                    ):
                         return result
                     month_write.cache.history = _encode_month_history(rolling)
         _submit_or_hold_month_cache_write(month_write)

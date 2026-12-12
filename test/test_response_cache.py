@@ -217,6 +217,34 @@ def _session_at(session_id, timestamp):
     return session
 
 
+def test_month_etag_matches_after_restart_cache_restore(monkeypatch, aggregation_clock):
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
+    monkeypatch.setenv("AI_USAGE_STAGED", "1")
+    write_usage_sessions("codex", [_session_at("first", aggregation_clock.current - timedelta(days=2))])
+    query = (
+        "/api/usage?tool=all&time_range=month&view=summary&include_window_bounds=false"
+        "&include_cost_breakdown=true&defer=comparison,heatmap,session_groups"
+    )
+    aggregate = Mock(wraps=aggregator._aggregate_usage_history)
+    monkeypatch.setattr(aggregator, "_aggregate_usage_history", aggregate)
+    with TestClient(app_module.app) as client:
+        first = client.get(query)
+        assert first.status_code == 200
+        assert aggregate.call_count == 1
+        aggregator._MONTH_CACHE_WRITER.submit(lambda: None).result(timeout=5)
+        with aggregator._SESSION_CACHE_LOCK:
+            aggregator._SESSION_CACHE.clear()
+            aggregator._SESSION_ENTRY_CACHE.clear()
+        monkeypatch.setattr(aggregator, "_MONTH_CACHE_CHECKED", None)
+        with app_module._USAGE_RESPONSE_CACHE_LOCK:
+            app_module._USAGE_RESPONSE_CACHE.clear()
+
+        restored = client.get(query, headers={"If-None-Match": first.headers["etag"]})
+        assert aggregate.call_count == 1
+        assert restored.status_code == 304
+        assert restored.headers["etag"] == first.headers["etag"]
+
+
 def test_all_time_reuses_aggregation_across_minutes(monkeypatch, aggregation_clock):
     aggregation_clock.current -= timedelta(hours=1)
     write_usage_sessions("codex", [_session_at("first", aggregation_clock.current - timedelta(days=2))])

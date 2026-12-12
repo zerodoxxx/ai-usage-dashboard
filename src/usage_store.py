@@ -796,6 +796,68 @@ _ISO_DATE_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"
 _SESSION_RECENCY_TIME_COLUMNS = ("timestamp", "created_at", "start_time", "end_time", "activity_at")
 
 
+def _read_usage_fingerprints(
+    provider: str,
+    stored_ids: Collection[str],
+    *,
+    db_path: str | Path | None = None,
+) -> dict[str, str] | None:
+    """Hash the session and event values used when pricing each stored session."""
+    if not stored_ids:
+        return {}
+    canonical = _canonical_provider(provider)
+    path = resolve_db_path(db_path)
+    if not path.is_file():
+        return None
+
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = _connect_read_only(path)
+        connection.execute("BEGIN")
+        session_columns = _table_columns(connection, "sessions")
+        event_columns = _table_columns(connection, "token_events")
+        if not {"session_id", "model", "provider"} <= session_columns:
+            return None
+        if not {"session_id", "provider", "step_index"} <= event_columns:
+            return None
+
+        session_fields = sorted(session_columns & _READ_SESSION_COLUMNS)
+        event_fields = sorted((event_columns & _READ_EVENT_COLUMNS) | {"step_index"} | (event_columns & {"id"}))
+        prefix = json.dumps([session_fields, event_fields], separators=(",", ":")).encode() + b"\n"
+        session_selection = ", ".join(session_fields)
+        event_selection = ", ".join(event_fields)
+        order = "session_id, step_index" + (", id" if "id" in event_columns else "")
+        hashes = {}
+        ids = list(dict.fromkeys(stored_ids))
+        for offset in range(0, len(ids), 500):
+            batch = ids[offset:offset + 500]
+            placeholders = ",".join("?" for _ in batch)
+            parameters = (canonical, *batch)
+            for row in connection.execute(
+                f"SELECT {session_selection} FROM sessions WHERE provider = ? "
+                f"AND session_id IN ({placeholders})",
+                parameters,
+            ):
+                digest = hashlib.sha256(prefix)
+                digest.update(json.dumps(list(row), separators=(",", ":"), allow_nan=False).encode())
+                hashes[str(row["session_id"])] = digest
+            for row in connection.execute(
+                f"SELECT {event_selection} FROM token_events WHERE provider = ? "
+                f"AND session_id IN ({placeholders}) ORDER BY {order}",
+                parameters,
+            ):
+                digest = hashes.get(str(row["session_id"]))
+                if digest is not None:
+                    digest.update(b"\n")
+                    digest.update(json.dumps(list(row), separators=(",", ":"), allow_nan=False).encode())
+        return {stored_id: digest.hexdigest() for stored_id, digest in hashes.items()}
+    except (sqlite3.Error, OSError, TypeError, ValueError):
+        return None
+    finally:
+        if connection is not None:
+            connection.close()
+
+
 def read_usage_session_markers(
     provider: str,
     *,

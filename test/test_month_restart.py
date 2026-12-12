@@ -180,6 +180,50 @@ def test_rebuilds_malformed_history_without_refetching_events(monkeypatch, damag
     assert (restored, fetched, aggregations) == (first, [], 0)
 
 
+def test_restart_rebuilds_in_place_event_corrections(monkeypatch) -> None:
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
+    _write("keep")
+    _write("change")
+    _request_in_fresh_process(include_full=False)
+
+    with closing(sqlite3.connect(os.environ["AI_USAGE_DB_PATH"])) as connection, connection:
+        connection.execute(
+            "UPDATE token_events SET input_tokens = 5000, total_tokens = 5100 "
+            "WHERE session_id = 'codex:change'"
+        )
+
+    changed_bill, _, fetched, aggregations = _request_in_fresh_process(include_full=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(Path(os.environ["XDG_CACHE_HOME"]) / "cold"))
+    rebuilt_bill, _, _, _ = _request_in_fresh_process(include_full=False)
+
+    assert changed_bill == rebuilt_bill
+    assert changed_bill["summary"]["total_tokens"] == 6200
+    assert fetched == ["codex:change"]
+    assert aggregations == 1
+
+
+def test_in_process_rebuilds_in_place_wal_corrections(monkeypatch) -> None:
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
+    _write("change")
+    _request_bill()
+    _await_writes()
+    db_path = Path(os.environ["AI_USAGE_DB_PATH"])
+
+    with closing(sqlite3.connect(db_path)) as connection:
+        connection.execute("PRAGMA wal_autocheckpoint = 0")
+        connection.execute(
+            "UPDATE token_events SET input_tokens = 5000, total_tokens = 5100 "
+            "WHERE session_id = 'codex:change'"
+        )
+        connection.commit()
+        assert Path(f"{db_path}-wal").stat().st_size > 0
+        changed_bill = _request_bill()
+        assert changed_bill["summary"]["total_tokens"] == 5100
+        _await_writes()
+        fresh_bill, _, _, _ = _request_in_fresh_process(include_full=False)
+        assert fresh_bill == changed_bill
+
+
 def test_replacing_database_clears_memory_and_disk_entries(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
     _write("replace")

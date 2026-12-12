@@ -8,7 +8,7 @@ import math
 import os
 import sqlite3
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import closing
 from datetime import datetime, tzinfo
 from pathlib import Path
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from .aggregator import _SessionEntry
 
 # Bump when the field layout or the pricing and serialization semantics change.
-_FORMAT_VERSION = 1
+_FORMAT_VERSION = 2
 _CACHE_FILENAME = "priced-month.cache"
 _MAX_CACHE_BYTES = 16 * 1024 * 1024
 _HEADER_BYTES = 256
@@ -198,11 +198,17 @@ def _sort_key(session: dict[str, Any], original_id: str) -> str:
 
 
 class MonthCache:
-    """Save and revalidate compact priced sessions without reading their events."""
+    """Persist priced sessions and recheck their inputs after a store change."""
 
-    def __init__(self, db_path: Path, catalog: PricingCatalog, version: int, tz: tzinfo) -> None:
+    def __init__(
+        self, db_path: Path, catalog: PricingCatalog, version: int, tz: tzinfo, *,
+        store_revision: str | None = None,
+    ) -> None:
         self.matches_loaded_candidates = False
+        self.matches_store_revision = False
         self.history: dict[str, Any] | None = None
+        self.loaded_fingerprints: dict[_Key, str] = {}
+        self._store_revision = store_revision
         self._catalog = catalog
         self._version = version
         self._tz = tz
@@ -251,17 +257,29 @@ class MonthCache:
                 return None
             return body if header == self._prefix + _digest(body) + b"\n" else None
 
-    def load(self, candidates: dict[_Key, tuple]) -> dict[_Key, _Restored]:
+    def load(
+        self, candidates: dict[_Key, tuple], *,
+        read_fingerprints: Callable[[Collection[_Key]], dict[_Key, str]] | None = None,
+    ) -> dict[_Key, _Restored]:
         self.matches_loaded_candidates = False
+        self.matches_store_revision = False
         self.history = None
+        self.loaded_fingerprints = {}
         if not self._prefix or not _supports_private_cache():
             return {}
         try:
             body = self._read_body()
             if body is None or not self._current():
                 return {}
+            if self._store_revision is not None:
+                revision_line, _, body = body.partition(b"\n")
+                prefix, _, saved_revision = revision_line.partition(b" ")
+                if prefix != b"revision" or len(saved_revision) != 64:
+                    return {}
+                self.matches_store_revision = saved_revision == self._store_revision.encode("ascii")
             by_hash = {_digest(_json_bytes(key)): key for key in candidates}
             loaded = {}
+            fingerprints: dict[_Key, str] = {}
             session_count = 0
             history_count = 0
             history_data = b""
@@ -276,12 +294,31 @@ class MonthCache:
                     continue
                 try:
                     marker, session, used_models = json.loads(data, parse_float=_json_float, parse_constant=_json_float)
+                    fingerprint = None
+                    if self._store_revision is not None:
+                        if (
+                            not isinstance(marker, list)
+                            or len(marker) != len(candidates[key]) + 1
+                            or not isinstance(marker[-1], str)
+                            or len(marker[-1]) != 64
+                        ):
+                            continue
+                        *marker, fingerprint = marker
                     if marker == list(candidates[key]):
                         loaded[key] = self._decode_entry(key[1], session, used_models)
+                        if fingerprint is not None:
+                            fingerprints[key] = fingerprint
                 except _DATA_ERRORS:
                     continue
+            if not self.matches_store_revision and fingerprints:
+                current = read_fingerprints(fingerprints.keys()) if read_fingerprints is not None else {}
+                for key, fingerprint in list(fingerprints.items()):
+                    if current.get(key) != fingerprint:
+                        del loaded[key]
+                        del fingerprints[key]
             if self._catalog.version != self._version:
                 return {}
+            self.loaded_fingerprints = fingerprints
             self.matches_loaded_candidates = len(loaded) == len(candidates) == session_count
             if self.matches_loaded_candidates and history_count == 1:
                 try:
@@ -327,6 +364,11 @@ class MonthCache:
         # Skip unsupported rows instead of partially reconstructing a session.
         if entry.ctx != self._context or _sort_key(entry.serialized, key[1]) != entry.sort_key:
             return b""
+        marker = entry.marker
+        if self._store_revision is not None:
+            if entry.store_revision != self._store_revision or entry.usage_fingerprint is None:
+                return b""
+            marker = (*marker, entry.usage_fingerprint)
         session = {
             field: value for field, value in entry.serialized.items()
             if field not in {"id", "title", "metadata"}
@@ -343,7 +385,7 @@ class MonthCache:
         if (bounds := session.get("_usage_bounds")) is not None:
             session["_usage_bounds"] = [value.isoformat() for value in bounds]
         key_hash = _digest(_json_bytes(key))
-        return key_hash + b" " + _json_bytes((entry.marker, session, list(entry.used_models))) + b"\n"
+        return key_hash + b" " + _json_bytes((marker, session, list(entry.used_models))) + b"\n"
 
     def save(
         self, entries: dict[_Key, _SessionEntry], *, is_current: Callable[[], bool] | None = None,
@@ -353,6 +395,8 @@ class MonthCache:
             return False
         try:
             body = bytearray()
+            if self._store_revision is not None:
+                body.extend(b"revision " + self._store_revision.encode("ascii") + b"\n")
             saved = 0
             # If a large month exhausts the limit, favor the most recent sessions.
             for key, entry in sorted(entries.items(), key=lambda item: item[1].sort_key, reverse=True):
@@ -373,7 +417,7 @@ class MonthCache:
                     pass
             # The writer can wait briefly for SQLite WAL recovery without
             # holding up the bill. Constructor and load checks stay nonblocking.
-            if (entries and not body) or not self._current(timeout=_WRITE_BUSY_TIMEOUT):
+            if (entries and not saved) or not self._current(timeout=_WRITE_BUSY_TIMEOUT):
                 return False
             self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             if _private_directory(self._path.parent):
