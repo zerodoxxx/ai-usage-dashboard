@@ -162,12 +162,15 @@ def conversation_db_path(base_dir: str | Path, session_id: str) -> Path | None:
 
 def parse_transcript(transcript_path: Path, session_id: str, base_dir: Path):
     """Port the legacy context accumulation, call detection and 45% cache rule."""
-    from src.parsers.contracts import TokenUsage, UsageEvent, UsageSession
+    from decimal import Decimal
+    from src.agy_usage import model_provider
+    from src.parsers.contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession
 
     capture_metadata = _capture_file_metadata(transcript_path)
     if capture_metadata is None:
         return None
     meta = get_session_metadata(base_dir, session_id)
+    provider = model_provider(meta["model"])
     context_tokens = 0
     first_ts = last_ts = None
     step_count = 0
@@ -212,7 +215,7 @@ def parse_transcript(transcript_path: Path, session_id: str, base_dir: Path):
                 )
                 events.append(UsageEvent(
                     timestamp=ts, model=meta["model"], usage=usage,
-                    cost=estimate_cost(meta["model"], usage, ts),
+                    cost=estimate_cost(meta["model"], usage, ts, provider),
                     event_id=f"{session_id}:step:{idx}",
                 ))
     first_ts = first_ts or datetime.now(timezone.utc).isoformat()
@@ -221,11 +224,21 @@ def parse_transcript(transcript_path: Path, session_id: str, base_dir: Path):
         key: sum(getattr(event.usage, key) for event in events)
         for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")
     })
+    if events:
+        priced = [event.cost for event in events if event.cost is not None]
+        session_cost = CostEstimate(
+            cached_usd=sum((item.cached_usd for item in priced), Decimal("0")),
+            uncached_usd=sum((item.uncached_usd for item in priced), Decimal("0")),
+            savings_usd=sum((item.savings_usd for item in priced), Decimal("0")),
+            source="estimated",
+        ) if priced else None
+    else:
+        session_cost = estimate_cost(meta["model"], usage, first_ts, provider)
     return UsageSession(
         id=session_id, tool=PROVIDER, provider=PROVIDER, model=meta["model"],
         title=meta["title"], created_at=first_ts, start_time=first_ts,
         end_time=last_ts, activity_at=last_ts, usage=usage, events=events,
-        cost=estimate_cost(meta["model"], usage, first_ts), call_count=len(events),
+        cost=session_cost, call_count=len(events),
         metadata={
             "estimated": True, "token_source": "estimated", "step_count": step_count,
             **capture_metadata,

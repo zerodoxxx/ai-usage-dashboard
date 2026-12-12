@@ -471,6 +471,7 @@ function spendHarness() {
       if (nowTokens !== undefined) ctx.models.push({ ...identity, est_cost_cached_usd: now, total_tokens: nowTokens, call_count: nowCalls });
       if (beforeTokens !== undefined) previousModels.push({ ...identity, cost_cached_usd: before, total_tokens: beforeTokens, call_count: beforeCalls });
     }
+    ctx.lastTotals = { current, previous, delta: Number((current - previous).toFixed(6)) };
     window.DashboardAnalytics.updateAnalytics({ comparison: {
       label: 'previous 30 days', current: { cost_cached_usd: current },
       previous: { cost_cached_usd: previous, models: previousModels },
@@ -479,6 +480,16 @@ function spendHarness() {
     return ctx.driversContent.innerHTML || '';
   };
   return { ctx, render, analytics: window.DashboardAnalytics };
+}
+
+// Net change is comparison.delta.cost_cached_usd rounded once (cents when both totals and the
+// change are material, else 4 decimals below $1), in 1/10,000-dollar units.
+function expectedNetUnits({ current, previous, delta }) {
+  const material = Math.abs(delta) >= 0.01 && current >= 1 && previous >= 1;
+  const cents = material || Math.abs(delta) >= 1;
+  const micros = Math.round(Math.abs(delta) * 1e6);
+  const steps = Math.round(micros / (cents ? 1e4 : 1e2));
+  return Math.sign(delta) * steps * (cents ? 100 : 1);
 }
 
 function spendDrivers() {
@@ -502,14 +513,15 @@ function spendDrivers() {
     const delta = deltas.pop();
     assert.equal(deltas.reduce((sum, number) => sum + number, 0), delta);
     const [current, before] = [...ctx.comparisonContent.innerHTML.matchAll(/class="cell-num[^\"]*">(\$[^<]+)</g)];
-    assert.equal(delta, displayedCostUnits(current[1]) - displayedCostUnits(before[1]));
+    assert.equal(delta, expectedNetUnits(ctx.lastTotals));
     const footer = html.split('<tfoot>')[1];
     assert.ok(footer.includes(current[1]) && footer.includes(before[1]));
   }
   checkTotal(markup);
   checkTotal(render(fixture.slice(0, 6)));
   checkTotal(render([['A', 2.001, 0], ['B', 0.005, 0], ['C', 0, 2.004]]));
-  assert.match(render([['A', 1.004, 1]]), /Spend by model didn't change\./);
+  assert.deepEqual(driverChanges(render([['A', 1.004, 1]])), ['+$0.0040', '+$0.0040']);
+  assert.match(render([['A', 1, 1]]), /Spend by model didn't change\./);
   analytics.updateAnalytics({ comparison: null }, {}, ctx);
   assert.match(ctx.driversContent.innerHTML, /All time has no previous period/);
   assert.doesNotMatch(ctx.driversContent.innerHTML, /<table/);
@@ -529,11 +541,11 @@ function spendDriverRounding() {
   const costRow = ctx.comparisonContent.innerHTML.match(/Est\. cost<\/th>\s*<td[^>]*>([^<]+)<\/td>\s*<td[^>]*>([^<]+)/);
   assert.deepEqual(costRow.slice(1), ['$1.01', '$1.00']);
   const changes = driverChanges(html);
-  assert.equal(changes.pop(), '+$0.0100');
-  assert.equal(changes.reduce((sum, amount) => sum + displayedCostUnits(amount), 0), 100);
+  assert.equal(changes.pop(), '+$0.0050');
+  assert.equal(changes.reduce((sum, amount) => sum + displayedCostUnits(amount), 0), 50);
 
-  // Mixed-precision totals keep 4 decimals on the footer while rows keep their own precision.
-  assert.deepEqual(driverChanges(render([['A', 2.5, 0.1234]])), ['+$2.38', '−$0.0034', '+$2.3766']);
+  // The net is the authoritative delta rounded once, so rows and footer share it.
+  assert.deepEqual(driverChanges(render([['A', 2.5, 0.1234]])), ['+$2.38', '+$2.38']);
 }
 
 function spendDriverSubcentRemainder() {
@@ -574,21 +586,22 @@ function driverRemainderSignRegression() {
 }
 
 function driverRoundingRow() {
-  const { render } = spendHarness();
-  const html = render([['A', 10.002, 9.996]]);
+  const { ctx, render } = spendHarness();
+  const html = render([['A', 10.0021, 9.0019], ['B', 5.0, 5.0035]]);
   const rows = driverBodyRows(html);
-  assert.deepEqual(rows.map((row) => row.name), ['A', 'Rounding']);
-  assert.ok(displayedCostUnits(rows[0].amount) > 0);
-  assert.equal(displayedCostUnits(rows[0].amount) + displayedCostUnits(rows[1].amount), 0);
-  assert.doesNotMatch(rows[1].markup, /drivers__bar/);
+  assert.deepEqual(rows.map((row) => row.name), ['A', '1 other model', 'Rounding']);
+  const net = displayedCostUnits(driverChanges(html.split('<tfoot>')[1]).at(-1));
+  assert.equal(net, expectedNetUnits(ctx.lastTotals));
+  assert.equal(rows.reduce((sum, row) => sum + displayedCostUnits(row.amount), 0), net);
+  assert.doesNotMatch(rows.at(-1).markup, /drivers__bar/);
 }
 
 function driverUnattributedRow() {
   const { render } = spendHarness();
   const html = render([], [2.50, 0.1234]);
   const rows = driverBodyRows(html);
-  assert.deepEqual(rows.map((row) => [row.name, row.amount]), [['Unattributed', '+$2.3766']]);
-  assert.deepEqual(driverChanges(html), ['+$2.3766', '+$2.3766']);
+  assert.deepEqual(rows.map((row) => [row.name, row.amount]), [['Unattributed', '+$2.38']]);
+  assert.deepEqual(driverChanges(html), ['+$2.38', '+$2.38']);
   assert.doesNotMatch(rows[0].markup, /drivers__bar/);
 }
 
@@ -604,9 +617,7 @@ function driverRoundingInvariants() {
     const fixture = Array.from({ length: 1 + Math.floor(random() * 9) }, (_, index) => [`Model ${index}`, cost(), cost()]);
     const html = render(fixture);
     const rows = driverBodyRows(html);
-    const expected = [...ctx.comparisonContent.innerHTML.matchAll(/class="cell-num[^"]*">(\$[^<]+)</g)]
-      .slice(0, 2).map((match) => displayedCostUnits(match[1]));
-    const difference = expected[0] - expected[1];
+    const difference = expectedNetUnits(ctx.lastTotals);
     const footer = driverChanges(html.split('<tfoot>')[1] || '').map(displayedCostUnits);
     const context = `trial ${trial}: ${JSON.stringify(fixture)}`;
     assert.equal(footer[0] ?? 0, difference, context);
@@ -660,7 +671,7 @@ function driverRepro1b() {
     assert.match(row.amount, /\.\d{2}$/, `${row.name} rendered ${row.amount}`);
   }
   const footer = driverChanges(html.split('<tfoot>')[1] || '');
-  assert.equal(footer[0], '−$49.92');
+  assert.equal(footer[0], '−$49.93');
   assert.equal(rows.reduce((sum, row) => sum + displayedCostUnits(row.amount), 0), displayedCostUnits(footer[0]));
 }
 
@@ -713,10 +724,7 @@ function driverRepro2() {
   const { render } = spendHarness();
   const html = render([['A', 10.002, 9.996]]);
   const rows = driverBodyRows(html);
-  assert.deepEqual(rows.map((row) => [row.name, row.amount]), [
-    ['A', '+$0.0060'],
-    ['Rounding', '−$0.0060'],
-  ]);
+  assert.deepEqual(rows.map((row) => [row.name, row.amount]), [['A', '+$0.0060']]);
 }
 
 function driverStatuses(html) {

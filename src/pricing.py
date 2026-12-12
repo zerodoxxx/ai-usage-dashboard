@@ -249,6 +249,15 @@ def _normalize(value: str | None) -> str:
     return value.strip().casefold() if isinstance(value, str) else ""
 
 
+_GPT_VERSION_RE = re.compile(r"gpt[-\s]?(\d+(?:\.\d+)*)")
+
+
+def _gpt_version(normalized: str) -> str | None:
+    """Explicit GPT version (e.g. ``6.3`` in ``gpt-6.3-astra``); dated suffixes are ignored."""
+    match = _GPT_VERSION_RE.search(normalized)
+    return match.group(1) if match else None
+
+
 _PROVIDER_ALIASES: dict[str, str] = {
     "agy": "antigravity", "antigravity": "antigravity", "gemini": "antigravity", "google": "antigravity",
     "claude": "claude", "claude-code": "claude", "anthropic": "claude",
@@ -534,8 +543,14 @@ class PricingCatalog:
             ]
         if not matches:
             fuzzy: list[tuple[PricingEntry, str, int]] = []
+            requested_version = _gpt_version(normalized_model)
             for entry, canonical, aliases in entries:
                 if entry.exact_only:
+                    continue
+                # A bare family alias (e.g. "astra") must not absorb a different explicit
+                # GPT version (gpt-6.3-astra) into the entry for another one (gpt-6-astra).
+                entry_version = _gpt_version(canonical)
+                if requested_version and entry_version and requested_version != entry_version:
                     continue
                 for key_normalized in (canonical, *aliases):
                     if key_normalized and key_normalized in normalized_model:
@@ -1175,6 +1190,25 @@ def _background_pricing_refresh(path: Path) -> None:
         logging.getLogger(__name__).exception("Background pricing refresh failed")
 
 
+def load_local_pricing(
+    *,
+    cache_path: str | Path | None = None,
+    ttl_seconds: int = PRICING_TTL_SECONDS,
+) -> dict[str, Any]:
+    """Activate locally cached LiteLLM pricing or bundled fallback without network I/O."""
+    path = Path(cache_path).expanduser() if cache_path is not None else pricing_cache_path()
+    state_key = str(path.resolve())
+    with _PRICING_STATE_LOCK:
+        now = datetime.now(timezone.utc).timestamp()
+        if cache_path is None and _ACTIVE_PRICING_CACHE_KEY is not None and state_key != _ACTIVE_PRICING_CACHE_KEY:
+            if not path.is_file():
+                return dict(_PRICING_STATES.get(_ACTIVE_PRICING_CACHE_KEY, _new_pricing_state()))
+        state = _PRICING_STATES.get(state_key)
+        if state is not None and state.get("initialized") and not _PRICING_INDEX_BY_KEY.get(state_key) and path.is_file():
+            state["initialized"] = False
+        return dict(_bootstrap_pricing(path, state_key, now, ttl_seconds))
+
+
 def schedule_pricing_refresh() -> None:
     """Activate local pricing and start a single background refresh if due."""
     global _PRICING_REFRESH_THREAD
@@ -1261,6 +1295,10 @@ def _token_count(value: int | None) -> int:
     return max(0, value or 0)
 
 
+def _rate_or(rate: float | None, fallback: float) -> float:
+    return fallback if rate is None else rate
+
+
 def _calculate_with_rates(
     rates: PricingRates,
     uncached_input: int | None,
@@ -1289,10 +1327,15 @@ def _calculate_with_rates(
     generic_creation_rate = rates.cache_creation if rates.cache_creation is not None else rates.cache_write
     write_5m_rate = rates.cache_write_5m if rates.cache_write_5m is not None else generic_write_rate
     write_1h_rate = rates.cache_write_1h if rates.cache_write_1h is not None else generic_creation_rate
-    write_cost = generic_writes * (generic_write_rate or 0.0) / 1_000_000.0
-    creation_cost = generic_creations * (generic_creation_rate or 0.0) / 1_000_000.0
-    creation_cost += writes_5m * (write_5m_rate or 0.0) / 1_000_000.0
-    creation_cost += writes_1h * (write_1h_rate or 0.0) / 1_000_000.0
+    # A write rate that is absent (None) means the provider publishes no separate
+    # write price, so written tokens are billed like regular input. An explicit
+    # rate, including 0.0, is always honoured as-is. ``rates`` is already the
+    # effective tier (e.g. DeepSeek peak/off-peak), so the fallback follows it.
+    fallback_rate = rates.uncached_input
+    write_cost = generic_writes * _rate_or(generic_write_rate, fallback_rate) / 1_000_000.0
+    creation_cost = generic_creations * _rate_or(generic_creation_rate, fallback_rate) / 1_000_000.0
+    creation_cost += writes_5m * _rate_or(write_5m_rate, fallback_rate) / 1_000_000.0
+    creation_cost += writes_1h * _rate_or(write_1h_rate, fallback_rate) / 1_000_000.0
 
     cost_cached = (u_in * rates.uncached_input + c_in * rates.cached_input + out * rates.output) / 1_000_000.0
     cost_cached += write_cost + creation_cost
@@ -1382,6 +1425,6 @@ __all__ = [
     "is_deepseek_peak_utc", "to_utc_datetime",
     "normalize_provider", "resolve_cost_strict", "resolve_pricing_strict",
     "LITELLM_PRICING_URL", "PRICING_TTL_SECONDS", "pricing_cache_path",
-    "refresh_pricing", "schedule_pricing_refresh", "apply_used_model_rates", "pricing_metadata",
+    "refresh_pricing", "schedule_pricing_refresh", "load_local_pricing", "apply_used_model_rates", "pricing_metadata",
     "active_pricing_payload",
 ]

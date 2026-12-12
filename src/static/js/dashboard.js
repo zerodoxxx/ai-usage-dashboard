@@ -160,6 +160,7 @@
     'projected_30d_usd',
     'monthly_projection_usd',
     'projection_basis',
+    'projection_days',
   ]);
 
   function analyticsWithoutVolatile(analytics) {
@@ -194,6 +195,9 @@
       insightsController = null;
     }
     insightsFetchState = null;
+    if (window.DashboardRoutingSimulator && typeof window.DashboardRoutingSimulator.abortPending === 'function') {
+      window.DashboardRoutingSimulator.abortPending();
+    }
     if (window.DashboardApi && typeof window.DashboardApi.abortSecondaryRequests === 'function') {
       window.DashboardApi.abortSecondaryRequests();
     }
@@ -566,34 +570,69 @@
     }
   }
 
-  function projectionAmount(analytics) {
+  function isMonthlyProjection(analytics, request) {
+    const basis = analytics && typeof analytics.projection_basis === 'string'
+      ? analytics.projection_basis.trim()
+      : '';
+    if (basis) return basis === 'current_month_run_rate';
+    return Boolean(request && request.timeRange === 'month');
+  }
+
+  function projectionAmount(analytics, request) {
     if (!analytics || typeof analytics !== 'object') return 0;
-    const parsed = Number(analytics.projected_30d_usd ?? analytics.monthly_projection_usd);
+    const raw = isMonthlyProjection(analytics, request)
+      ? (analytics.monthly_projection_usd ?? analytics.projected_30d_usd)
+      : (analytics.projected_30d_usd ?? analytics.monthly_projection_usd);
+    const parsed = Number(raw);
     return Number.isFinite(parsed) ? parsed : 0;
   }
 
   // Mirrors PROJECTION_LABELS / projectionBasisLabel in analytics.js (not exported).
-  const ANALYTICS_PROJECTION_LABELS = {
-    all_run_rate: 'All-time daily average × 30',
-    current_month_run_rate: 'Current-month daily average × 30',
-    custom_run_rate: 'Selected-range daily average × 30',
-    '30d_run_rate': '30-day daily average × 30',
-    '7d_run_rate': '7-day daily average × 30',
-    '24h_run_rate': '24-hour daily average × 30',
+  const ANALYTICS_PROJECTION_PREFIXES = {
+    all_run_rate: 'All-time daily average',
+    current_month_run_rate: 'Current-month daily average',
+    custom_run_rate: 'Selected-range daily average',
+    '30d_run_rate': '30-day daily average',
+    '7d_run_rate': '7-day daily average',
+    '24h_run_rate': '24-hour daily average',
   };
 
-  function analyticsProjectionBasisLabel(basis) {
-    return ANALYTICS_PROJECTION_LABELS[basis] || 'Filter daily average × 30';
+  function analyticsProjectionBasisLabel(basis, projectionDays, request) {
+    const prefix = ANALYTICS_PROJECTION_PREFIXES[basis] || 'Filter daily average';
+    const isMonthly = basis ? basis === 'current_month_run_rate' : Boolean(request && request.timeRange === 'month');
+    const parsedDays = Number(projectionDays);
+    const days = isMonthly && Number.isFinite(parsedDays) && parsedDays > 0
+      ? (Number.isInteger(parsedDays) ? parsedDays : Number(parsedDays.toFixed(1)))
+      : 30;
+    return `${prefix} × ${days}`;
+  }
+
+  function syncAnalyticsProjection(analytics, request) {
+    const details = analytics && typeof analytics === 'object' ? analytics : {};
+    const { formatUsd } = window.DashboardUtils;
+    if (elements.analyticsMonthlyProjection) {
+      const amount = projectionAmount(details, request);
+      const precision = Math.abs(amount) >= 1 ? 2 : 4;
+      elements.analyticsMonthlyProjection.textContent = formatUsd(amount, precision);
+    }
+    if (elements.analyticsProjectionBasis) {
+      elements.analyticsProjectionBasis.textContent = analyticsProjectionBasisLabel(
+        details.projection_basis,
+        details.projection_days,
+        request,
+      );
+    }
   }
 
   /** Apply follow-up run-rate projections to patched state and DOM before committing an ETag. */
-  function patchProjection(patched, nextData) {
+  function patchProjection(patched, nextData, request) {
     const nextAnalytics = nextData && typeof nextData.analytics === 'object' ? nextData.analytics : null;
     if (!nextAnalytics) return;
     const hasProjected30d = Object.hasOwn(nextAnalytics, 'projected_30d_usd');
     const hasMonthly = Object.hasOwn(nextAnalytics, 'monthly_projection_usd');
     const hasBasis = Object.hasOwn(nextAnalytics, 'projection_basis');
-    if (!hasProjected30d && !hasMonthly && !hasBasis) return;
+    const hasDays = Object.hasOwn(nextAnalytics, 'projection_days');
+    if (!hasProjected30d && !hasMonthly && !hasBasis && !hasDays) return;
 
     const currentAnalytics = patched.analytics && typeof patched.analytics === 'object' ? patched.analytics : {};
     const updatedAnalytics = { ...currentAnalytics };
@@ -606,10 +645,15 @@
     if (hasBasis) {
       updatedAnalytics.projection_basis = nextAnalytics.projection_basis;
     }
+    if (hasDays) {
+      updatedAnalytics.projection_days = nextAnalytics.projection_days;
+    } else if (hasBasis && nextAnalytics.projection_basis !== 'current_month_run_rate') {
+      delete updatedAnalytics.projection_days;
+    }
     patched.analytics = updatedAnalytics;
 
-    if (hasProjected30d || hasMonthly) {
-      const amount = projectionAmount(updatedAnalytics);
+    if (hasProjected30d || hasMonthly || hasBasis) {
+      const amount = projectionAmount(updatedAnalytics, request);
       const { formatUsd } = window.DashboardUtils;
       if (elements.readoutBurn) {
         elements.readoutBurn.textContent = formatUsd(amount, 2);
@@ -619,8 +663,8 @@
         elements.analyticsMonthlyProjection.textContent = formatUsd(amount, precision);
       }
     }
-    if (hasBasis) {
-      if (elements.cardBurnSubtext) {
+    if (hasBasis || hasDays) {
+      if (hasBasis && elements.cardBurnSubtext) {
         const unpricedCount = Number(patched.summary && patched.summary.unpriced_model_count);
         const burnSub = projectionSubtext(updatedAnalytics.projection_basis);
         elements.cardBurnSubtext.textContent = (Number.isFinite(unpricedCount) && unpricedCount > 0)
@@ -628,7 +672,11 @@
           : burnSub;
       }
       if (elements.analyticsProjectionBasis) {
-        elements.analyticsProjectionBasis.textContent = analyticsProjectionBasisLabel(updatedAnalytics.projection_basis);
+        elements.analyticsProjectionBasis.textContent = analyticsProjectionBasisLabel(
+          updatedAnalytics.projection_basis,
+          updatedAnalytics.projection_days,
+          request,
+        );
       }
     }
   }
@@ -674,7 +722,7 @@
                 comparison: data.analytics.comparison,
               };
             }
-            patchProjection(patched, data);
+            patchProjection(patched, data, request);
             if (Array.isArray(data.deferred) && data.deferred.length > 0) {
               patched.deferred = data.deferred;
             } else {
@@ -792,7 +840,7 @@
             comparison: data.analytics ? data.analytics.comparison : null,
           },
         };
-        patchProjection(patched, data);
+        patchProjection(patched, data, request);
         if (heatmapIncluded) {
           for (const field of HEATMAP_FIELDS) patched[field] = data[field];
         }
@@ -846,6 +894,9 @@
     const next = Boolean(open);
     if (insightsOpen === next) return;
     insightsOpen = next;
+    if (window.DashboardRoutingSimulator && typeof window.DashboardRoutingSimulator.setInsightsOpen === 'function') {
+      window.DashboardRoutingSimulator.setInsightsOpen(next);
+    }
     if (!next) {
       if (insightsController) {
         insightsController.abort();
@@ -1072,6 +1123,7 @@
       data.summary || {},
       buildAnalyticsContext(data, request),
     );
+    syncAnalyticsProjection(data.analytics || {}, request);
     updateSessionsBadgeFromSummary(data.summary || {});
     window.DashboardTables.renderModelLedger(data.models || [], elements.modelLedger);
     window.DashboardTables.renderModelTable(data.models || [], {
@@ -1120,6 +1172,13 @@
         console.error('Failed to update linked views:', featureErr);
       }
     }
+    if (window.DashboardRoutingSimulator && typeof window.DashboardRoutingSimulator.setScope === 'function') {
+      try {
+        window.DashboardRoutingSimulator.setScope(request);
+      } catch (featureErr) {
+        console.error('Failed to update routing simulator:', featureErr);
+      }
+    }
 
     hasRenderedOnce = true;
     lastUsageRender = { data, queryKey: ctx.queryKey, calendarKey };
@@ -1141,18 +1200,21 @@
       Object.entries((store && store.providers) || {}).forEach(([provider, details]) => {
         if (!(details.sessions > 0)) return;
         const timestamp = details.last_write_at;
-        const stale = timestamp && now - Date.parse(timestamp) > 24 * 60 * 60 * 1000;
+        const parsedTimestamp = timestamp ? Date.parse(timestamp) : NaN;
+        const known = Number.isFinite(parsedTimestamp);
+        const inactive = known && now - parsedTimestamp > 24 * 60 * 60 * 1000;
         const chip = document.createElement('li');
-        chip.className = `capture-status__chip${stale ? ' is-stale' : ''}`;
+        chip.className = `capture-status__chip${!known ? ' is-unknown' : inactive ? ' is-inactive' : ''}`;
         chip.innerHTML = toolDotHtml(provider);
         const text = document.createElement('span');
         const age = relativeTime(timestamp, now);
-        text.textContent = stale
-          ? `${toolLabel(provider)}: no capture in ${age.replace(/ ago$/, '')}`
-          : `${toolLabel(provider)} ${age}`;
+        text.textContent = !known
+          ? `${toolLabel(provider)}: capture status unknown`
+          : inactive
+            ? `${toolLabel(provider)}: last recorded ${age}`
+            : `${toolLabel(provider)} ${age}`;
         chip.appendChild(text);
-        chip.title = timestamp || 'Capture time unavailable';
-        if (stale) chip.title += '. Run python scripts/doctor.py to check the hooks.';
+        chip.title = known ? timestamp : 'Capture time unavailable';
         elements.captureStatus.appendChild(chip);
       });
       elements.captureStatus.hidden = !elements.captureStatus.children.length;
@@ -1408,7 +1470,7 @@
     const sessionCount = num(totals.session_count);
     const callCount = num(totals.call_count);
     const unpricedCount = num(totals.unpriced_model_count);
-    const burn = projectionAmount(details);
+    const burn = projectionAmount(details, request);
     const hasUsage = totalTokens > 0 || callCount > 0;
     const storeUnavailable = elements.storeHealthBanner && !elements.storeHealthBanner.hidden;
     const emptyText = storeUnavailable ? '' : NO_USAGE;

@@ -25,6 +25,8 @@ from pydantic import TypeAdapter
 from starlette.responses import Response
 
 from src.parsers.aggregator import UsageCacheKey, get_tool_sessions, get_tool_usage, usage_cache_key
+from src.parsers.routing_query import query_routing_simulation
+from src.parsers.routing_simulator import SimulationRole
 from src.pricing import active_pricing_payload, pricing_metadata
 from src.pricing import schedule_pricing_refresh as refresh_pricing  # Existing app-level test hook.
 from src.t3_agy_usage import T3AntigravityCapture
@@ -598,6 +600,66 @@ def api_usage_sessions(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error loading sessions: {e}")
+    return Response(_USAGE_RESPONSE_JSON.dump_json(payload), media_type="application/json")
+
+
+@app.get("/api/routing-simulation", response_model=dict[str, Any])
+def api_routing_simulation(
+    tool: str = Query(
+        default="all",
+        description="Filter usage by tool: 'all', 'codex', 'agy', 'antigravity', or 'claude-code'.",
+    ),
+    time_range: str = Query(
+        default=_DEFAULT_USAGE_TIME_RANGE,
+        description="Filter usage by time, using the same values as /api/usage.",
+    ),
+    start: str | None = Query(
+        default=None,
+        description="Inclusive custom-range start date (YYYY-MM-DD, dashboard local time). Required when time_range=custom.",
+    ),
+    end: str | None = Query(
+        default=None,
+        description="Inclusive custom-range end date (YYYY-MM-DD, dashboard local time). Optional; defaults to the current instant when omitted.",
+    ),
+    source_model: str | None = Query(
+        default=None,
+        description="Observed source model to route away from. Omit scenario parameters to list simulation options.",
+    ),
+    destination_model: str | None = Query(
+        default=None,
+        description="Priced destination model to route matched usage onto.",
+    ),
+    role: SimulationRole | None = Query(
+        default=None,
+        description="Session role filter for a simulation scenario: 'all', 'driver', or 'subagent'.",
+    ),
+    source_provider: str | None = Query(
+        default=None,
+        description="Optional provider constraint for disambiguating source_model.",
+    ),
+    destination_provider: str | None = Query(
+        default=None,
+        description="Optional provider constraint for disambiguating destination_model.",
+    ),
+) -> Response:
+    """List routing simulation options or run a counterfactual routing scenario."""
+    try:
+        refresh_pricing()
+        payload = query_routing_simulation(
+            tool,
+            time_range=time_range,
+            start=start,
+            end=end,
+            source_model=source_model,
+            destination_model=destination_model,
+            role=role,
+            source_provider=source_provider,
+            destination_provider=destination_provider,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error running routing simulation: {e}")
     return Response(_USAGE_RESPONSE_JSON.dump_json(payload), media_type="application/json")
 
 

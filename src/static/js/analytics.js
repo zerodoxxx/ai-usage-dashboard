@@ -5,21 +5,42 @@
 (function () {
   'use strict';
 
-  const PROJECTION_LABELS = {
-    all_run_rate: 'All-time daily average × 30',
-    current_month_run_rate: 'Current-month daily average × 30',
-    custom_run_rate: 'Selected-range daily average × 30',
-    '30d_run_rate': '30-day daily average × 30',
-    '7d_run_rate': '7-day daily average × 30',
-    '24h_run_rate': '24-hour daily average × 30',
+  const PROJECTION_PREFIXES = {
+    all_run_rate: 'All-time daily average',
+    current_month_run_rate: 'Current-month daily average',
+    custom_run_rate: 'Selected-range daily average',
+    '30d_run_rate': '30-day daily average',
+    '7d_run_rate': '7-day daily average',
+    '24h_run_rate': '24-hour daily average',
   };
+  // Rolling presets compare two adjacent elapsed windows, so calendar spans would overlap.
+  const ROLLING_WINDOW_NAMES = {
+    '24h_run_rate': '24 hours',
+    '7d_run_rate': '7 days',
+    '30d_run_rate': '30 days',
+  };
+  const DECOMPOSITION_COMPONENTS = [
+    { key: 'sessions', label: 'Sessions' },
+    { key: 'calls_per_session', label: 'Calls / session' },
+    { key: 'tokens_per_call', label: 'Tokens / call' },
+    { key: 'model_mix', label: 'Model mix' },
+    { key: 'token_composition', label: 'Token mix' },
+    { key: 'caching', label: 'Caching' },
+    { key: 'rate_tier', label: 'Rate tier' },
+    { key: 'other', label: 'Other' },
+  ];
   const DRIVER_LIMIT = 6;
   const DRIVER_MIN_CHANGE = 0.005;
   const DISPLAY_UNITS_PER_DOLLAR = 10000;
   const DISPLAY_UNITS_PER_CENT = 100;
 
-  function projectionBasisLabel(basis) {
-    return PROJECTION_LABELS[basis] || 'Filter daily average × 30';
+  function projectionBasisLabel(basis, projectionDays) {
+    const prefix = PROJECTION_PREFIXES[basis] || 'Filter daily average';
+    const rawDays = Number(projectionDays);
+    const days = basis === 'current_month_run_rate' && Number.isFinite(rawDays) && rawDays > 0
+      ? Math.round(rawDays)
+      : 30;
+    return `${prefix} × ${days}`;
   }
 
   function currencyPrecision(amount) {
@@ -37,12 +58,119 @@
     return `${numericValue > 0 ? '+' : ''}${numericValue.toFixed(1)}%`;
   }
 
+  function formatDay(value, includeYear = false) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ''));
+    if (!match) return String(value || '');
+    const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+    const options = includeYear
+      ? { month: 'short', day: 'numeric', year: 'numeric' }
+      : { month: 'short', day: 'numeric' };
+    return date.toLocaleDateString('en-US', options);
+  }
+
+  function formatDateRange(startDate, endDate) {
+    const startMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(startDate || ''));
+    const endMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(endDate || ''));
+    if (!startMatch && !endMatch) return '';
+    if (startMatch && !endMatch) return formatDay(startDate);
+    if (!startMatch && endMatch) return formatDay(endDate);
+    if (startDate === endDate) return formatDay(startDate);
+    const includeYear = startMatch[1] !== endMatch[1];
+    return `${formatDay(startDate, includeYear)} – ${formatDay(endDate, includeYear)}`;
+  }
+
+  function rollingWindowLabels(analytics) {
+    const name = ROLLING_WINDOW_NAMES[analytics?.projection_basis];
+    return name ? { current: `Last ${name}`, previous: `Prior ${name}` } : null;
+  }
+
+  function signedCount(value) {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return null;
+    const numeric = Math.round(Number(value));
+    const sign = numeric < 0 ? '−' : numeric > 0 ? '+' : '';
+    return `${sign}${Math.abs(numeric).toLocaleString()}`;
+  }
+
+  function signedCompact(value) {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return null;
+    const numeric = Number(value);
+    const sign = numeric < 0 ? '−' : numeric > 0 ? '+' : '';
+    return `${sign}${window.DashboardUtils.formatCompactNumber(Math.abs(numeric))}`;
+  }
+
+  function signedCurrencyDelta(value, currentValue, previousValue) {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return null;
+    const numeric = Number(value);
+    const cur = Number(currentValue || 0);
+    const prev = Number(previousValue || 0);
+    const precision = (Math.abs(numeric) >= 0.01 && Math.abs(cur) >= 1 && Math.abs(prev) >= 1)
+      ? 2
+      : currencyPrecision(numeric);
+    return signedCost(numeric, precision);
+  }
+
   function changeClass(value, lowerIsBetter = false) {
     if (value === null || value === undefined || !Number.isFinite(Number(value)) || Number(value) === 0) {
       return 'comparison-neutral';
     }
     const improved = lowerIsBetter ? Number(value) < 0 : Number(value) > 0;
     return improved ? 'comparison-positive' : 'comparison-negative';
+  }
+
+  function resolveEstimateCoverageElement(ctx) {
+    if (ctx?.analyticsEstimateCoverage) return ctx.analyticsEstimateCoverage;
+    const parent = ctx?.analyticsWindowBadge?.parentElement;
+    if (!parent || typeof parent.querySelector !== 'function' || typeof parent.appendChild !== 'function') {
+      return null;
+    }
+    let badge = parent.querySelector('[data-role="estimate-coverage"]');
+    if (!badge) {
+      const doc = ctx.analyticsWindowBadge.ownerDocument || (typeof document !== 'undefined' ? document : null);
+      if (!doc || typeof doc.createElement !== 'function') return null;
+      badge = doc.createElement('span');
+      badge.className = 'estimate-coverage';
+      if (badge.dataset) badge.dataset.role = 'estimate-coverage';
+      if (typeof badge.setAttribute === 'function') badge.setAttribute('data-role', 'estimate-coverage');
+      parent.appendChild(badge);
+    }
+    return badge;
+  }
+
+  function renderEstimateCoverage(summary, ctx) {
+    const el = resolveEstimateCoverageElement(ctx);
+    if (!el) return;
+    const coverage = summary && typeof summary === 'object' ? summary.estimate_coverage : null;
+    if (!coverage || typeof coverage !== 'object') {
+      el.hidden = true;
+      el.textContent = '';
+      if (typeof el.removeAttribute === 'function') el.removeAttribute('title');
+      return;
+    }
+    const { formatCompactNumber } = window.DashboardUtils;
+    const estimatedTokens = Number(coverage.estimated_tokens || 0);
+    const totalTokens = Number(coverage.total_tokens || 0);
+    const unknownTokens = Number(coverage.unknown_tokens || 0);
+    const rawPct = coverage.estimated_pct;
+    const hasPct = rawPct !== null && rawPct !== undefined && Number.isFinite(Number(rawPct));
+    let label;
+    if (!hasPct) {
+      label = unknownTokens > 0
+        ? `Estimate coverage: n/a · ${formatCompactNumber(unknownTokens)} unknown`
+        : 'Estimate coverage: n/a';
+    } else {
+      const pctNum = Number(rawPct);
+      const pctText = Number.isInteger(pctNum) ? `${pctNum}%` : `${pctNum.toFixed(1).replace(/\.0$/, '')}%`;
+      const base = `${pctText} estimated tokens`;
+      label = unknownTokens > 0 ? `${base} · ${formatCompactNumber(unknownTokens)} unknown` : base;
+    }
+    el.hidden = false;
+    el.textContent = label;
+    if (typeof el.setAttribute === 'function') {
+      el.setAttribute(
+        'title',
+        `${estimatedTokens.toLocaleString()} estimated / ${totalTokens.toLocaleString()} total tokens (${unknownTokens.toLocaleString()} unknown)`,
+      );
+    }
   }
 
   /**
@@ -55,16 +183,11 @@
     const { formatCompactNumber } = window.DashboardUtils;
     const details = analytics && typeof analytics === 'object' ? analytics : {};
     const totals = summary && typeof summary === 'object' ? summary : {};
-    const formatDay = (value) => {
-      const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ''));
-      if (!match) return String(value || '');
-      const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-      return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-    };
 
     if (ctx.analyticsWindowBadge) {
       ctx.analyticsWindowBadge.textContent = ctx.selectedRangeLabel || 'Selected range';
     }
+    renderEstimateCoverage(totals, ctx);
     if (ctx.analyticsCallCount) {
       ctx.analyticsCallCount.textContent = Number(totals.call_count || 0).toLocaleString();
     }
@@ -78,12 +201,16 @@
       ctx.analyticsAvgTokens.textContent = formatCompactNumber(Math.round(Number(details.avg_tokens_per_session || 0)));
     }
     if (ctx.analyticsMonthlyProjection) {
-      ctx.analyticsMonthlyProjection.textContent = formatCurrency(
-        details.projected_30d_usd ?? details.monthly_projection_usd
-      );
+      const projectionAmount = details.projection_basis === 'current_month_run_rate'
+        ? (details.monthly_projection_usd ?? details.projected_30d_usd)
+        : (details.projected_30d_usd ?? details.monthly_projection_usd);
+      ctx.analyticsMonthlyProjection.textContent = formatCurrency(projectionAmount);
     }
     if (ctx.analyticsProjectionBasis) {
-      ctx.analyticsProjectionBasis.textContent = projectionBasisLabel(details.projection_basis);
+      ctx.analyticsProjectionBasis.textContent = projectionBasisLabel(
+        details.projection_basis,
+        details.projection_days,
+      );
     }
 
     const peakDay = details.peak_day;
@@ -110,14 +237,33 @@
    * Render only the period comparison and spend-drivers sections.
    */
   function updateComparison(analytics, ctx) {
-    const { formatCompactNumber } = window.DashboardUtils;
+    const { escapeHtml, formatCompactNumber } = window.DashboardUtils;
     const details = analytics && typeof analytics === 'object' ? analytics : {};
     const comparison = details.comparison;
     const comparisonState = ctx && ctx.comparisonState;
-    renderSpendDrivers(comparison, ctx);
+    renderSpendDrivers(comparison, ctx, rollingWindowLabels(details));
+
+    const current = comparison?.current || {};
+    const previous = comparison?.previous || {};
+    const delta = comparison?.delta || {};
+    const changePct = comparison?.change_pct || {};
+    const rolling = comparison ? rollingWindowLabels(details) : null;
+    const currentRange = rolling ? '' : formatDateRange(current.start_date, current.end_date);
+    const previousRange = rolling ? '' : formatDateRange(previous.start_date, previous.end_date);
+    const currentHeading = rolling ? rolling.current : 'Current';
+    const previousHeading = rolling ? rolling.previous : 'Previous';
+
     if (ctx.comparisonSubtitle) {
       if (comparison) {
-        ctx.comparisonSubtitle.textContent = `Compared with the ${comparison.label}`;
+        if (rolling) {
+          ctx.comparisonSubtitle.textContent = `${rolling.current} vs ${rolling.previous}`;
+        } else if (currentRange && previousRange) {
+          ctx.comparisonSubtitle.textContent = `${currentRange} compared with the ${comparison.label} (${previousRange})`;
+        } else if (previousRange) {
+          ctx.comparisonSubtitle.textContent = `Compared with the ${comparison.label} (${previousRange})`;
+        } else {
+          ctx.comparisonSubtitle.textContent = `Compared with the ${comparison.label}`;
+        }
       } else if (comparisonState === 'loading') {
         ctx.comparisonSubtitle.textContent = 'Compared with the previous period';
       } else if (comparisonState === 'error') {
@@ -137,36 +283,87 @@
       return;
     }
 
+    const hasSessionMetric = (
+      current.session_count !== undefined
+      || previous.session_count !== undefined
+      || delta.session_count !== undefined
+      || changePct.session_count !== undefined
+    );
+    const hasCostPerSessionMetric = (
+      current.cost_per_session_usd !== undefined
+      || previous.cost_per_session_usd !== undefined
+      || delta.cost_per_session_usd !== undefined
+      || changePct.cost_per_session_usd !== undefined
+    );
+    const currentHasSessions = current.session_count === undefined || Number(current.session_count) > 0;
+    const previousHasSessions = previous.session_count === undefined || Number(previous.session_count) > 0;
+    const currentCostPerSessionAvailable = currentHasSessions && current.cost_per_session_usd != null && Number.isFinite(Number(current.cost_per_session_usd));
+    const previousCostPerSessionAvailable = previousHasSessions && previous.cost_per_session_usd != null && Number.isFinite(Number(previous.cost_per_session_usd));
+    const bothCostPerSessionAvailable = currentCostPerSessionAvailable && previousCostPerSessionAvailable;
+
     const comparisonRows = [
       {
         label: 'Est. cost',
-        current: formatCurrency(comparison.current?.cost_cached_usd),
-        previous: formatCurrency(comparison.previous?.cost_cached_usd),
-        change: comparison.change_pct?.cost_cached_usd,
+        current: formatCurrency(current.cost_cached_usd),
+        previous: formatCurrency(previous.cost_cached_usd),
+        deltaText: signedCurrencyDelta(delta.cost_cached_usd, current.cost_cached_usd, previous.cost_cached_usd),
+        change: changePct.cost_cached_usd,
         lowerIsBetter: true,
       },
       {
         label: 'Tokens',
-        current: formatCompactNumber(comparison.current?.total_tokens || 0),
-        previous: formatCompactNumber(comparison.previous?.total_tokens || 0),
-        change: comparison.change_pct?.total_tokens,
+        current: formatCompactNumber(current.total_tokens || 0),
+        previous: formatCompactNumber(previous.total_tokens || 0),
+        deltaText: signedCompact(delta.total_tokens),
+        change: changePct.total_tokens,
       },
+      ...(hasSessionMetric ? [{
+        label: 'Sessions',
+        current: Number(current.session_count || 0).toLocaleString(),
+        previous: Number(previous.session_count || 0).toLocaleString(),
+        deltaText: signedCount(delta.session_count),
+        change: changePct.session_count,
+      }] : []),
+      ...(hasCostPerSessionMetric ? [{
+        label: 'Cost / session',
+        current: currentCostPerSessionAvailable ? formatCurrency(current.cost_per_session_usd) : '–',
+        previous: previousCostPerSessionAvailable ? formatCurrency(previous.cost_per_session_usd) : '–',
+        deltaText: bothCostPerSessionAvailable
+          ? signedCurrencyDelta(delta.cost_per_session_usd, current.cost_per_session_usd, previous.cost_per_session_usd)
+          : null,
+        change: bothCostPerSessionAvailable ? changePct.cost_per_session_usd : null,
+        lowerIsBetter: true,
+      }] : []),
       {
         label: 'API calls',
-        current: Number(comparison.current?.call_count || 0).toLocaleString(),
-        previous: Number(comparison.previous?.call_count || 0).toLocaleString(),
-        change: comparison.change_pct?.call_count,
+        current: Number(current.call_count || 0).toLocaleString(),
+        previous: Number(previous.call_count || 0).toLocaleString(),
+        deltaText: signedCount(delta.call_count),
+        change: changePct.call_count,
       },
     ];
+
+    const hasPreviousUsage = (
+      Number(previous.cost_cached_usd || 0) > 0
+      || Number(previous.total_tokens || 0) > 0
+      || Number(previous.call_count || 0) > 0
+      || Number(previous.session_count || 0) > 0
+    );
+    const captionText = rolling
+      ? `${rolling.current} compared with ${rolling.previous}`
+      : currentRange && previousRange
+      ? `Current period (${currentRange}) compared with ${comparison.label} (${previousRange})`
+      : 'Current period compared with the previous period';
+
     ctx.comparisonContent.innerHTML = `
       <div class="table-scroll" role="region" aria-label="Period comparison table" tabindex="0">
         <table class="data-table">
-          <caption class="visually-hidden">Current period compared with the previous period</caption>
+          <caption class="visually-hidden">${escapeHtml(captionText)}</caption>
           <thead>
             <tr>
               <th scope="col">Metric</th>
-              <th scope="col" class="cell-right">Current</th>
-              <th scope="col" class="cell-right">Previous</th>
+              <th scope="col" class="cell-right">${escapeHtml(currentHeading)}${currentRange ? `<span class="comparison__range">${escapeHtml(currentRange)}</span>` : ''}</th>
+              <th scope="col" class="cell-right">${escapeHtml(previousHeading)}${previousRange ? `<span class="comparison__range">${escapeHtml(previousRange)}</span>` : ''}</th>
               <th scope="col" class="cell-right">Change</th>
             </tr>
           </thead>
@@ -176,12 +373,13 @@
                 <th scope="row" class="comparison__metric">${row.label}</th>
                 <td class="cell-num">${row.current}</td>
                 <td class="cell-num cell-muted">${row.previous}</td>
-                <td class="cell-num ${changeClass(row.change, row.lowerIsBetter)}">${formatChange(row.change)}</td>
+                <td class="cell-num ${changeClass(row.change, row.lowerIsBetter)}">${row.deltaText ? `<span class="comparison__delta">${escapeHtml(row.deltaText)}</span>` : ''}<span class="comparison__pct">${escapeHtml(formatChange(row.change))}</span></td>
               </tr>
             `).join('')}
           </tbody>
         </table>
       </div>
+      ${hasPreviousUsage ? '' : '<p class="comparison__note">No usage recorded in the previous period.</p>'}
     `;
   }
 
@@ -189,10 +387,6 @@
     // Costs come from the API rounded to millionths of a dollar.
     const micros = Math.round(Math.abs(amount) * 1e6);
     return Math.sign(amount) * Math.round(micros / (10 ** (6 - precision))) / (10 ** precision);
-  }
-
-  function displayedCostUnits(formatted) {
-    return Math.round(Number(formatted.replace(/[$,]/g, '')) * DISPLAY_UNITS_PER_DOLLAR);
   }
 
   function roundedDriverUnits(delta) {
@@ -248,11 +442,109 @@
     return Number(row?.total_tokens) > 0 || Number(row?.call_count) > 0;
   }
 
-  function renderSpendDrivers(comparison, ctx) {
+  function precisionForUnits(units) {
+    return units % DISPLAY_UNITS_PER_CENT ? 4 : currencyPrecision(units / DISPLAY_UNITS_PER_DOLLAR);
+  }
+
+  function decompositionTargetUnits(comparison) {
+    const cur = Number(comparison?.current?.cost_cached_usd || 0);
+    const prev = Number(comparison?.previous?.cost_cached_usd || 0);
+    const rawDelta = comparison?.delta?.cost_cached_usd;
+    const deltaCost = (rawDelta !== null && rawDelta !== undefined && Number.isFinite(Number(rawDelta)))
+      ? Number(rawDelta)
+      : (cur - prev);
+    const targetPrecision = (
+      (Math.abs(deltaCost) >= 0.01 && Math.abs(cur) >= 1 && Math.abs(prev) >= 1)
+      || Math.abs(deltaCost) >= 1
+    )
+      ? 2
+      : currencyPrecision(deltaCost);
+    // Round from integer micros so half-cent boundaries don't depend on float error.
+    const micros = Math.round(Math.abs(deltaCost) * 1e6);
+    const rounded = Math.sign(deltaCost) * Math.round(micros / (10 ** (6 - targetPrecision)));
+    return rounded * (targetPrecision === 2 ? DISPLAY_UNITS_PER_CENT : 1);
+  }
+
+  function buildSpendDecompositionHtml(comparison) {
+    const decomposition = comparison?.decomposition;
+    if (!decomposition || typeof decomposition !== 'object') return '';
+    const rawComponents = decomposition.components;
+    if (!rawComponents || typeof rawComponents !== 'object') {
+      if (decomposition.cost_complete !== false) return '';
+    }
+
+    const { escapeHtml } = window.DashboardUtils;
+    const target = decompositionTargetUnits(comparison);
+    const activeRows = DECOMPOSITION_COMPONENTS
+      .map(({ key, label }) => {
+        const raw = Number(rawComponents?.[key] || 0);
+        const delta = Number.isFinite(raw) ? roundCost(raw, 6) : 0;
+        return { key, label, delta };
+      })
+      .filter((row) => row.delta !== 0 && roundedDriverUnits(row.delta).amount !== 0)
+      .sort((a, b) => {
+        if (a.key === 'other' && b.key !== 'other') return 1;
+        if (b.key === 'other' && a.key !== 'other') return -1;
+        return Math.abs(b.delta) - Math.abs(a.delta);
+      });
+
+    const partialWarning = decomposition.cost_complete === false
+      ? '<p class="drivers__warning" role="note">Partial pricing: some usage lacks catalog rates, so totals and factor contributions reflect priced usage only.</p>'
+      : '';
+
+    if (!activeRows.length && !target) {
+      if (!partialWarning) return '';
+      return `<div class="drivers__decomposition" data-role="spend-explanation">${partialWarning}</div>`;
+    }
+
+    const leftover = activeRows.length ? reconcileDriverAmounts(activeRows, target) : target;
+    const visibleRows = activeRows.filter((row) => row.amount !== 0);
+    const maxAmount = Math.max(...visibleRows.map((row) => Math.abs(row.amount)), Math.abs(leftover || 0), 1);
+    const formatUnits = (units) => signedCost(units / DISPLAY_UNITS_PER_DOLLAR, precisionForUnits(units));
+
+    return `
+      <div class="drivers__decomposition" data-role="spend-explanation">
+        ${partialWarning}
+        <div class="table-scroll" role="region" aria-label="Spend explanation by factor" tabindex="0">
+          <table class="data-table drivers drivers--factors">
+            <caption class="visually-hidden">Additive spend attribution across usage factors compared with the previous period</caption>
+            <thead><tr>
+              <th scope="col">Factor</th>
+              <th scope="col" class="cell-right">Contribution</th>
+            </tr></thead>
+            <tbody>
+              ${visibleRows.map((row) => {
+                const direction = row.amount > 0 ? 'increase' : 'decrease';
+                return `<tr>
+                  <th scope="row" class="drivers__factor">${escapeHtml(row.label)}</th>
+                  <td class="cell-num"><div class="drivers__change">
+                    <span class="drivers__track" aria-hidden="true"><span class="drivers__bar drivers__bar--${direction}" style="width:${Math.abs(row.amount) / maxAmount * 50}%"></span></span>
+                    <span class="drivers__amount ${changeClass(row.amount, true)}">${escapeHtml(formatUnits(row.amount))}</span>
+                  </div></td>
+                </tr>`;
+              }).join('')}
+              ${leftover ? `<tr class="drivers__remainder">
+                <th scope="row">${visibleRows.length ? 'Rounding' : 'Other'}</th>
+                <td class="cell-num"><span class="drivers__amount">${escapeHtml(formatUnits(leftover))}</span></td>
+              </tr>` : ''}
+            </tbody>
+            <tfoot><tr>
+              <th scope="row">Net change</th>
+              <td class="cell-num"><span class="drivers__amount">${escapeHtml(formatUnits(target))}</span></td>
+            </tr></tfoot>
+          </table>
+        </div>
+        <p class="drivers__method">Additive attribution across usage factors (not causal). Reflects current catalog rates and reported amounts, not historical rates.</p>
+      </div>`;
+  }
+
+  function renderSpendDrivers(comparison, ctx, rolling = null) {
     const { driversSubtitle: subtitle, driversContent: content, comparisonState } = ctx;
     if (!content) return;
     if (subtitle) {
-      if (comparison) {
+      if (comparison && rolling) {
+        subtitle.textContent = `Change in estimated cost by model: ${rolling.current} vs ${rolling.previous}`;
+      } else if (comparison) {
         subtitle.textContent = `Change in estimated cost by model, compared with the ${comparison.label}`;
       } else if (comparisonState === 'loading') {
         subtitle.textContent = 'Comparing spend by model…';
@@ -289,13 +581,14 @@
         delta: roundCost(currentCost - previousCost, 6),
       };
     }).sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+    const decompositionHtml = buildSpendDecompositionHtml(comparison);
     const currentTotal = formatCurrency(comparison.current?.cost_cached_usd);
     const previousTotal = formatCurrency(comparison.previous?.cost_cached_usd);
-    const target = displayedCostUnits(currentTotal) - displayedCostUnits(previousTotal);
+    const target = decompositionTargetUnits(comparison);
     const top = rows.slice(0, DRIVER_LIMIT)
       .filter((row) => Math.abs(row.delta) >= DRIVER_MIN_CHANGE && roundedDriverUnits(row.delta).amount !== 0);
     if (!top.length && !target) {
-      content.innerHTML = '<p class="comparison__empty">Spend by model didn\'t change.</p>';
+      content.innerHTML = `${decompositionHtml}<p class="comparison__empty">Spend by model didn't change.</p>`;
       return;
     }
 
@@ -309,9 +602,6 @@
     remainder.delta = roundCost(remainder.delta, 6);
     const showRemainder = rest.length > 0 && roundedDriverUnits(remainder.delta).amount !== 0;
     const leftover = reconcileDriverAmounts(showRemainder ? [...top, remainder] : top, target);
-    const precisionForUnits = (units) => (
-      units % DISPLAY_UNITS_PER_CENT ? 4 : currencyPrecision(units / DISPLAY_UNITS_PER_DOLLAR)
-    );
     const net = target / DISPLAY_UNITS_PER_DOLLAR;
     const netPrecision = precisionForUnits(target);
     const max = Math.abs(top[0]?.delta ?? 0);
@@ -321,6 +611,7 @@
     const prices = (current, previous) => `<td class="cell-num">${current}</td>
       <td class="cell-num cell-muted drivers__before">${previous}</td>`;
     content.innerHTML = `
+      ${decompositionHtml}
       <div class="table-scroll" role="region" aria-label="Spend change by model table" tabindex="0">
         <table class="data-table drivers">
           <caption class="visually-hidden">Change in estimated cost by model compared with the previous period</caption>

@@ -156,17 +156,42 @@
           <dd class="readout__value"><span id="readout-tokens" class="readout__num">–</span></dd>
           <dd class="readout__spark"><div id="sparkline-tokens" class="spark" aria-hidden="true"></div></dd>
         </div>
-        <div class="readout__row is-empty">
-          <dt class="readout__label">Haiku share</dt>
+        <div id="haiku-row" class="readout__row is-empty">
+          <dt id="card-haiku-label" class="readout__label">Haiku share</dt>
           <dd class="readout__sub readout__sub--with-control">
             <span id="card-haiku-subtext">No data yet</span>
             <span id="haiku-basis" class="seg seg--mini" role="radiogroup" aria-label="Cache reads in Haiku share">
               <button type="button" class="seg__item" role="radio" data-basis="include" aria-checked="true" tabindex="0" title="Count cache reads">All</button>
               <button type="button" class="seg__item" role="radio" data-basis="exclude" aria-checked="false" tabindex="-1" title="Leave out cache reads">No cache</button>
             </span>
+            <button type="button" id="allocation-target-toggle" class="seg__item" aria-expanded="false" aria-controls="allocation-target-panel" title="Configure model allocation target">Target</button>
           </dd>
           <dd class="readout__value"><span id="readout-haiku" class="readout__num" aria-describedby="card-haiku-subtext">–</span><span id="haiku-breakdown" class="visually-hidden"></span></dd>
           <dd class="readout__spark"><div id="sparkline-haiku" class="spark" aria-hidden="true"></div></dd>
+          <dd id="allocation-target-panel" class="allocation-panel" role="region" aria-labelledby="allocation-target-toggle" hidden style="grid-column: 1 / -1; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); font-size: 12px;">
+            <form id="allocation-target-form" novalidate style="display: flex; flex-direction: column; gap: 8px;">
+              <fieldset style="border: 0; margin: 0; padding: 0;">
+                <legend style="color: var(--ink-2); font-weight: 500; margin-bottom: 6px;">Models to track (leave unchecked for Haiku default)</legend>
+                <div id="allocation-model-list" style="display: flex; flex-wrap: wrap; gap: 6px 12px; max-height: 110px; overflow-y: auto;"></div>
+              </fieldset>
+              <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;">
+                <label style="display: inline-flex; align-items: center; gap: 4px; color: var(--ink-2);">
+                  <span>Min %</span>
+                  <input id="allocation-min-input" type="number" min="0" max="100" step="0.1" value="60" style="width: 68px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-1); color: var(--ink); font-size: 12px;">
+                </label>
+                <label style="display: inline-flex; align-items: center; gap: 4px; color: var(--ink-2);">
+                  <span>Max %</span>
+                  <input id="allocation-max-input" type="number" min="0" max="100" step="0.1" value="70" style="width: 68px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-1); color: var(--ink); font-size: 12px;">
+                </label>
+                <div style="display: inline-flex; align-items: center; gap: 6px; margin-left: auto;">
+                  <button type="submit" id="allocation-target-apply" class="seg__item" aria-selected="true">Apply</button>
+                  <button type="button" id="allocation-target-reset" class="seg__item">Reset</button>
+                  <button type="button" id="allocation-target-cancel" class="seg__item">Cancel</button>
+                </div>
+              </div>
+              <p id="allocation-target-error" role="alert" aria-live="polite" hidden style="margin: 0; color: var(--danger, #e5534b);"></p>
+            </form>
+          </dd>
         </div>
         <div class="readout__row is-empty">
           <dt class="readout__label">Blended rate</dt>
@@ -470,6 +495,46 @@
               <p class="comparison__empty">Loading changes</p>
             </div>
           </div>
+          <section class="insight" id="routing-simulator" aria-labelledby="routing-sim-heading">
+            <div class="tray__head tray__head--wrap">
+              <div class="insight__head">
+                <h3 id="routing-sim-heading" class="insight__title">Model routing simulator</h3>
+                <p class="insight__sub">Estimate counterfactual spend if usage for one model had run on another</p>
+              </div>
+              <div class="tray__actions">
+                <button type="button" id="routing-sim-toggle" class="control" aria-expanded="false" aria-controls="routing-sim-panel">Simulate routing</button>
+              </div>
+            </div>
+            <div id="routing-sim-panel" role="region" aria-labelledby="routing-sim-toggle" hidden style="padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2);">
+              <form id="routing-sim-form" novalidate style="display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px;">
+                <div class="field" style="flex: 1 1 200px; min-width: 160px;">
+                  <label class="field__label" for="routing-sim-source">Source model</label>
+                  <select id="routing-sim-source" name="source_model" class="control control--select" disabled>
+                    <option value="">Select source model</option>
+                  </select>
+                </div>
+                <div class="field" style="flex: 0 1 140px; min-width: 120px;">
+                  <label class="field__label" for="routing-sim-role">Role</label>
+                  <select id="routing-sim-role" name="role" class="control control--select" disabled>
+                    <option value="all">All roles</option>
+                    <option value="driver">Driver</option>
+                    <option value="subagent">Subagent</option>
+                  </select>
+                </div>
+                <div class="field" style="flex: 1 1 200px; min-width: 160px;">
+                  <label class="field__label" for="routing-sim-destination">Destination model</label>
+                  <select id="routing-sim-destination" name="destination_model" class="control control--select" disabled>
+                    <option value="">Select destination model</option>
+                  </select>
+                </div>
+                <button type="submit" id="routing-sim-calculate" class="button" disabled>Calculate</button>
+              </form>
+              <p id="routing-sim-status" class="comparison__empty" role="status" aria-live="polite" hidden></p>
+              <div id="routing-sim-error" class="notice notice--inline" role="alert" aria-live="polite" hidden style="margin-top: 12px; margin-bottom: 0; color: var(--danger);"></div>
+              <div id="routing-sim-results" aria-live="polite" hidden style="margin-top: 16px;"></div>
+              <p id="routing-sim-assumptions" class="footnote">Simulation only — never mutates routing or pricing configuration. Assumes the destination model processes the same input, cache read/write, and output tokens across the same call attempts; does not predict output quality or retry differences.</p>
+            </div>
+          </section>
         </div>
       </div>
     </section>
@@ -483,12 +548,14 @@
   <script src="/static/js/utils.js"></script>
   <script src="/static/js/api.js"></script>
   <script src="/static/js/charts.js"></script>
+  <script src="/static/js/allocation-targets.js"></script>
   <script src="/static/js/tables.js"></script>
   <script src="/static/js/analytics.js"></script>
   <script src="/static/js/milestones.js"></script>
   <script src="/static/js/receipt.js"></script>
   <script src="/static/js/skyline.js"></script>
   <script src="/static/js/linked.js"></script>
+  <script src="/static/js/routing-simulator.js"></script>
   <script src="/static/js/dashboard.js"></script>
 </body>
 </html>

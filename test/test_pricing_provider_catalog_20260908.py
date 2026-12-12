@@ -169,3 +169,37 @@ def test_claude_5_5_sonnet_and_opus_have_pricing() -> None:
     assert opus_short.canonical_model == "Claude Opus 5.5"
 
 
+
+
+def _astra_catalog(*extra_models: str) -> PricingCatalog:
+    catalog = PricingCatalog()
+    for model in ("gpt-6-astra", *extra_models):
+        catalog.register("codex", model, uncached_input=2.0, cached_input=0.2, output=10.0, aliases=("astra",))
+    return catalog
+
+
+def test_bare_alias_does_not_absorb_different_explicit_gpt_version() -> None:
+    catalog = _astra_catalog()
+
+    assert catalog.resolve("gpt-6.3-astra").status == "unknown"
+    assert catalog.resolve("openai/gpt-6.3-astra").status == "unknown"
+    assert catalog.resolve("gpt-6.3-astra", provider="codex").rates is None
+
+
+def test_exact_version_gains_rates_once_registered() -> None:
+    catalog = _astra_catalog()
+    catalog.register("codex", "gpt-6.3-astra", uncached_input=3.0, cached_input=0.3, output=15.0)
+
+    resolution = catalog.resolve("gpt-6.3-astra")
+    assert resolution.status == "known"
+    assert resolution.canonical_model == "gpt-6.3-astra"
+    assert resolution.rates == PricingRates(3.0, 0.3, 15.0)
+    assert catalog.resolve("gpt-6-astra").canonical_model == "gpt-6-astra"
+
+
+def test_known_and_dated_aliases_still_resolve() -> None:
+    catalog = _astra_catalog()
+
+    for name in ("astra", "gpt-6-astra", "codex/gpt-6-astra", "gpt-6-astra-2026-10-01", "astra-preview"):
+        resolution = catalog.resolve(name)
+        assert (resolution.status, resolution.canonical_model) == ("known", "gpt-6-astra"), name

@@ -75,6 +75,7 @@
   let lastDonutPayload = { data: {}, ctx: {} };
   let haikuBasis = 'include';
   let lastHaikuPayload = {};
+  let renderedAllocationPayload = null;
   let focusedDays = null;
   let focusedTotals = null;
   let totalHeatmapCells = [];
@@ -2168,7 +2169,7 @@
     haikuBasis = basis;
     saveChartChoice(HAIKU_BASIS_STORAGE_KEY, basis);
     syncSegmentedControl(byId('haiku-basis'), 'basis', basis);
-    guard('readout-haiku', () => updateHaikuShare(lastHaikuPayload));
+    guard('readout-haiku', () => updateHaikuShare(lastHaikuPayload, { force: true }));
   }
 
   /* ------------------------------------------------------------------ sparklines */
@@ -2240,10 +2241,17 @@
     });
   }
 
-  function updateHaikuShare(data) {
+  function updateHaikuShare(data, options) {
+    lastHaikuPayload = data;
+    if (window.DashboardAllocationTargets && typeof window.DashboardAllocationTargets.render === 'function') {
+      // updateCharts already rendered this payload; the deferred sparkline draw must not repeat it.
+      if (!(options && options.force) && data === renderedAllocationPayload) return;
+      window.DashboardAllocationTargets.render(data);
+      renderedAllocationPayload = data;
+      return;
+    }
     const value = byId('readout-haiku');
     if (!value) return;
-    lastHaikuPayload = data;
     const excludeCache = haikuBasis === 'exclude';
     const { modelTier, formatCompactNumber, HAIKU_TARGET } = utils();
     const models = data.models || [];
@@ -2586,6 +2594,13 @@
         allowInactive: sectionAllowInactive && section.intersecting !== false,
         animate: active && section.intersecting !== false,
       };
+    }
+    // Render allocation before scheduleDraw: a synchronous sparkline draw then sees this payload as already rendered.
+    if (window.DashboardAllocationTargets && typeof window.DashboardAllocationTargets.render === 'function') {
+      guard('allocation-targets', () => {
+        window.DashboardAllocationTargets.render(payload);
+        renderedAllocationPayload = payload;
+      });
     }
     scheduleDraw();
   }
