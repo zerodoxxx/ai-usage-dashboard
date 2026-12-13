@@ -12,6 +12,29 @@ from src.parsers.contracts import TokenUsage, UsageEvent, UsageSession
 from src.parsers.estimate_coverage import build_estimate_coverage
 
 
+@pytest.mark.parametrize("source", ["reported", "estimated", "unknown"])
+@pytest.mark.parametrize("positions", [None, [3, 1, 3, 0], []])
+def test_compact_coverage_matches_rows_without_expansion(monkeypatch, source, positions):
+    rows = [
+        {"input_tokens": 10, "cached_input_tokens": 3, "output_tokens": 2, "token_source": "estimated"},
+        {"uncached_input_tokens": 7, "cached_input_tokens": 2, "cache_write_tokens": 4, "token_source": "reported"},
+        {"total_tokens": 19, "token_source": "unknown"},
+        {"input_tokens": -2, "uncached_input_tokens": 6, "cached_input_tokens": 1, "output_tokens": 3},
+    ]
+    packed = CompactUsageEvents.pack(((row, 1, None, None) for row in rows), fallback_time=None)
+    if positions is not None:
+        packed = packed.select(positions)
+    plain = list(packed)
+    session = {"total_tokens": 100, "token_source": source}
+    expected = build_estimate_coverage([session | {"usage_events": plain}])
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("coverage expanded a packed event")
+
+    monkeypatch.setattr(CompactUsageEvents, "_event", refuse)
+    assert build_estimate_coverage([session | {"usage_events": packed}]) == expected
+
+
 def test_empty_and_zero_token_sessions_return_none_pct():
     assert build_estimate_coverage([]) == {
         "estimated_tokens": 0,

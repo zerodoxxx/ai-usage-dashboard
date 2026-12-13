@@ -243,6 +243,8 @@ def _session_timestamp(session: dict[str, Any], local_tz) -> datetime | None:
 
 def _as_int(value: Any) -> int:
     """Convert a metric value to a non-negative integer."""
+    if type(value) is int:
+        return value if value >= 0 else 0
     try:
         return max(0, int(value or 0))
     except (TypeError, ValueError, OverflowError):
@@ -273,9 +275,8 @@ def _event_metrics(event: dict[str, Any]) -> tuple[int, int, int, int, int, int]
     """Read normalized token metrics from one usage event."""
     input_tokens = _as_int(event.get("input_tokens"))
     cached_input = _as_int(event.get("cached_input_tokens") or event.get("cached_input"))
-    uncached_input = _as_int(event.get("uncached_input_tokens") or event.get("uncached_input"))
     if input_tokens == 0:
-        input_tokens = uncached_input + cached_input
+        input_tokens = _as_int(event.get("uncached_input_tokens") or event.get("uncached_input")) + cached_input
     cached_input = min(input_tokens, cached_input)
     uncached_input = max(0, input_tokens - cached_input)
     cache_write = _as_int(
@@ -285,13 +286,12 @@ def _event_metrics(event: dict[str, Any]) -> tuple[int, int, int, int, int, int]
     )
     output = _as_int(event.get("output_tokens") or event.get("output"))
     reasoning_output = _as_int(event.get("reasoning_output_tokens") or event.get("reasoning_output"))
-    reported_total = _as_int(event.get("total_tokens"))
     component_total = input_tokens + cache_write + output
     # Contract reconciliation may inflate an event's provider total to cover a
     # session residual. Dashboard model/timeline rows must use the same
     # component-derived basis as the merged session aggregate, while preserving
     # a source total for events that provide no component fields at all.
-    total_tokens = component_total or reported_total
+    total_tokens = component_total or _as_int(event.get("total_tokens"))
     return uncached_input, cached_input, cache_write, output, reasoning_output, total_tokens
 
 
@@ -745,11 +745,18 @@ def _slice_session(
     include_end: bool,
     *,
     membership: _WindowMembership | None = None,
+    unreported_models: set[tuple[str, str | None, str]] | None = None,
 ) -> dict[str, Any] | None:
     """Slice a session to usage events inside a time interval."""
     local_tz = start.tzinfo
     raw_events = session.get("usage_events")
     has_events = isinstance(raw_events, _EVENT_SEQUENCES) and bool(raw_events)
+
+    def record_models(models: set[str]) -> None:
+        if unreported_models is not None and models:
+            tool = str(session.get("tool") or "").strip()
+            provider = str(session.get("provider") or tool or "").strip() or None
+            unreported_models.update((model, provider, tool) for model in models)
 
     def includes(timestamp: datetime) -> bool:
         return membership.includes(timestamp) if membership is not None else _timestamp_in_bounds(
@@ -762,6 +769,8 @@ def _slice_session(
             return None
         sliced = _strip_usage_events(session, keep_cost_split=True)
         sliced["activity_at"] = session_timestamp.isoformat()
+        if unreported_models is not None and session.get("reported_cost_usd") is None:
+            record_models({str(session.get("model") or "unknown")})
         return sliced
 
     selected_events: list[tuple[dict[str, Any], datetime]] = []
@@ -804,6 +813,8 @@ def _slice_session(
             return None
         sliced = _strip_usage_events(session, keep_cost_split=True)
         sliced["activity_at"] = session_timestamp.isoformat()
+        if unreported_models is not None and session.get("reported_cost_usd") is None:
+            record_models({str(session.get("model") or "unknown")})
         return sliced
 
     uncached_input = 0
@@ -818,6 +829,7 @@ def _slice_session(
     cost_uncached = 0.0
     savings = 0.0
     cost_split = [0.0] * len(_COST_SPLIT_KEYS)
+    models: set[str] = set()
     for event, _event_time in selected_events:
         event_uncached, event_cached, event_cache_write, event_output, event_reasoning, event_total = _event_metrics(event)
         uncached_input += event_uncached
@@ -836,10 +848,13 @@ def _slice_session(
             event_output,
             event_cache_write,
         )
+        if unreported_models is not None and not event_cost.get("reported"):
+            models.add(str(event.get("model") or session.get("model") or "unknown"))
         cost_cached += event_cost["cost_cached_usd"]
         cost_uncached += event_cost["cost_uncached_usd"]
         savings += event_cost["savings_usd"]
         _add_cost_split(cost_split, event_cost.get("_cost_split_usd"))
+    record_models(models)
 
     sliced = dict(session)
     if isinstance(raw_events, CompactUsageEvents):
@@ -877,6 +892,7 @@ def _filter_sessions_between(
     include_end: bool = True,
     *,
     membership: _WindowMembership | None = None,
+    unreported_models: set[tuple[str, str | None, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Return session aggregates sliced to a specific interval."""
     filtered: list[dict[str, Any]] = []
@@ -888,7 +904,12 @@ def _filter_sessions_between(
             if membership is not None:
                 membership.includes(bounds[1] if bounds[1] < start else bounds[0])
             continue
-        sliced = _slice_session(session, start, end, include_end, membership=membership)
+        if unreported_models is None:
+            sliced = _slice_session(session, start, end, include_end, membership=membership)
+        else:
+            sliced = _slice_session(
+                session, start, end, include_end, membership=membership, unreported_models=unreported_models,
+            )
         if sliced is not None:
             filtered.append(sliced)
     return filtered
@@ -994,6 +1015,11 @@ def _round_cost_fields(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+def _finalize_token_bucket(row: dict[str, Any]) -> dict[str, Any]:
+    row["cache_hit_rate"] = cache_hit_rate(row["uncached_input"], row["cached_input"], row["cache_write"])
+    return _round_cost_fields(row)
+
+
 def _add_token_metrics(
     row: dict[str, Any],
     uncached_input: int,
@@ -1006,27 +1032,18 @@ def _add_token_metrics(
     cost: Mapping[str, float],
 ) -> None:
     """Add one usage point into a daily, hourly, or weekday-hour bucket."""
-    row["total_tokens"] = int(row.get("total_tokens") or 0) + total_tokens
-    row["call_count"] = int(row.get("call_count") or 0) + call_count
-    row["cost_cached_usd"] = float(row.get("cost_cached_usd") or 0.0) + float(
-        cost.get("cost_cached_usd") or 0.0
-    )
+    row["total_tokens"] += total_tokens
+    row["call_count"] += call_count
+    row["cost_cached_usd"] += float(cost.get("cost_cached_usd") or 0.0)
     if "uncached_input" in row:
-        row["uncached_input"] = int(row.get("uncached_input") or 0) + uncached_input
-        row["cached_input"] = int(row.get("cached_input") or 0) + cached_input
-        row["cache_write"] = int(row.get("cache_write") or 0) + cache_write
-        row["total_input"] = int(row.get("total_input") or 0) + uncached_input + cached_input + cache_write
-        row["output"] = int(row.get("output") or 0) + output
-        row["reasoning_output"] = int(row.get("reasoning_output") or 0) + reasoning_output
-        row["cache_hit_rate"] = cache_hit_rate(
-            int(row.get("uncached_input") or 0),
-            int(row.get("cached_input") or 0),
-            int(row.get("cache_write") or 0),
-        )
-        row["cost_uncached_usd"] = float(row.get("cost_uncached_usd") or 0.0) + float(
-            cost.get("cost_uncached_usd") or 0.0
-        )
-        row["savings_usd"] = float(row.get("savings_usd") or 0.0) + float(cost.get("savings_usd") or 0.0)
+        row["uncached_input"] += uncached_input
+        row["cached_input"] += cached_input
+        row["cache_write"] += cache_write
+        row["total_input"] += uncached_input + cached_input + cache_write
+        row["output"] += output
+        row["reasoning_output"] += reasoning_output
+        row["cost_uncached_usd"] += float(cost.get("cost_uncached_usd") or 0.0)
+        row["savings_usd"] += float(cost.get("savings_usd") or 0.0)
 
 
 def _local_calendar_date(value: datetime, local_tz) -> date:
@@ -1102,16 +1119,23 @@ def _model_provider(model_name: str, fallback: str | None) -> str | None:
 
 
 def _usage_model_key(
-    session: Mapping[str, Any], event: Mapping[str, Any], tool: str = "all"
+    session: Mapping[str, Any], event: Mapping[str, Any], tool: str = "all",
+    cache: dict[tuple[str, str, str | None], str] | None = None,
 ) -> str:
     """Serialize the same provider/model grouping used by model rows."""
     tool_value = str(session.get("tool") or (tool if tool != "all" else "")).strip()
     raw_model = str(event.get("model") or session.get("model") or "unknown")
     provider_hint = str(session.get("provider") or tool_value or "").strip() or None
+    cache_key = (tool_value, raw_model, provider_hint)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
     provider = _model_provider(raw_model, provider_hint)
     resolved = PRICING_CATALOG.resolve(raw_model, provider)
     canonical_model = resolved.canonical_model or _canonical_model_name(raw_model)
-    return f"{provider or tool_value or 'unknown'}|{canonical_model}"
+    result = f"{provider or tool_value or 'unknown'}|{canonical_model}"
+    if cache is not None:
+        cache[cache_key] = result
+    return result
 
 
 def _blank_tool_day() -> dict[str, Any]:
@@ -1264,10 +1288,10 @@ def _event_timing(
     session: Mapping[str, Any], event: Mapping[str, Any]
 ) -> tuple[int, float] | None:
     """Read a trustworthy completed call, excluding unsupported sources."""
-    if normalize_source_key(str(session.get("tool") or "")) not in ("codex", "claude-code", "antigravity"):
-        return None
     metadata = event.get("metadata")
     if not (type(metadata) is dict or isinstance(metadata, Mapping)) or not metadata.get("tps_trustworthy") or metadata.get("synthetic"):
+        return None
+    if normalize_source_key(str(session.get("tool") or "")) not in ("codex", "claude-code", "antigravity"):
         return None
     if _event_call_count(event) != 1:
         return None
@@ -1284,13 +1308,13 @@ def _event_ttft(
     session: Mapping[str, Any], event: Mapping[str, Any]
 ) -> tuple[float, str] | None:
     """Read the time to first token for one measured call."""
-    if normalize_source_key(str(session.get("tool") or "")) not in ("codex", "claude-code", "antigravity"):
-        return None
     metadata = event.get("metadata")
     if not (type(metadata) is dict or isinstance(metadata, Mapping)) or metadata.get("synthetic") or _event_call_count(event) != 1:
         return None
     seconds = metadata.get("ttft_seconds")
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        return None
+    if normalize_source_key(str(session.get("tool") or "")) not in ("codex", "claude-code", "antigravity"):
         return None
     kind = metadata.get("ttft_kind")
     if not 0 < seconds <= 300 or not isinstance(kind, str) or kind not in ("recorded", "derived", "turn"):
@@ -1377,6 +1401,10 @@ class _PricedSessions:
     comparison_ranges: OrderedDict[
         tuple[str, str, str | None], tuple[_WindowMembership, dict[str, Any]]
     ] = field(default_factory=OrderedDict)
+    month_bill: tuple[_WindowMembership, dict[str, Any]] | None = None
+    session_window: tuple[
+        tuple[str, str, str | None, str | None, str], _WindowMembership, list[dict[str, Any]]
+    ] | None = None
     heatmap: tuple[str, date, _HeatmapUsage] | None = None
     history_lock: RLock = field(default_factory=RLock)
 
@@ -1450,6 +1478,7 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[st
     model_cost_sources: dict[tuple[str, str], set[str]] = defaultdict(set)
     model_tps_samples: dict[tuple[str, str], list[float]] = defaultdict(list)
     model_ttft_samples: dict[tuple[str, str], list[float]] = defaultdict(list)
+    resolutions = {}
     for session_index, session in enumerate(sessions):
         session_key = f"{session.get('tool', '')}:{session.get('id', session_index)}"
         session_token_source = str(
@@ -1460,10 +1489,15 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[st
         provider_hint = str(session.get("provider") or tool_value or "").strip() or None
         for contribution in _session_model_contributions(session):
             raw_model = str(contribution["model"] or "unknown")
-            contribution_provider = _model_provider(raw_model, provider_hint)
-            resolved = PRICING_CATALOG.resolve(raw_model, contribution_provider)
-            canonical_model = resolved.canonical_model or _canonical_model_name(raw_model)
-            model_key = (contribution_provider or tool_value or "unknown", canonical_model)
+            resolution_key = (raw_model, provider_hint, tool_value)
+            cached_resolution = resolutions.get(resolution_key)
+            if cached_resolution is None:
+                contribution_provider = _model_provider(raw_model, provider_hint)
+                resolved = PRICING_CATALOG.resolve(raw_model, contribution_provider)
+                canonical_model = resolved.canonical_model or _canonical_model_name(raw_model)
+                model_key = (contribution_provider or tool_value or "unknown", canonical_model)
+                cached_resolution = resolutions[resolution_key] = (contribution_provider, resolved, model_key)
+            contribution_provider, resolved, model_key = cached_resolution
             uncached_input = int(contribution["uncached_input"])
             cached_input = int(contribution["cached_input"])
             cache_write = int(contribution["cache_write"])
@@ -1609,6 +1643,44 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[st
     return models_list
 
 
+def _summarize_sessions(
+    sessions_combined: list[dict[str, Any]], unpriced_models: list[str],
+) -> tuple[dict[str, Any], list[float]]:
+    uncached_input = sum(int(s.get("uncached_input") or 0) for s in sessions_combined)
+    cached_input = sum(int(s.get("cached_input") or 0) for s in sessions_combined)
+    cache_write = sum(int(s.get("cache_write") or 0) for s in sessions_combined)
+    output = sum(int(s.get("output") or 0) for s in sessions_combined)
+    reasoning_output = sum(int(s.get("reasoning_output") or 0) for s in sessions_combined)
+    comparison_metrics = _sum_comparison_metrics(sessions_combined)
+    cost_cached = comparison_metrics["cost_cached_usd"]
+    cost_uncached = round(sum(float(s.get("cost_uncached_usd") or 0.0) for s in sessions_combined), 6)
+    savings = round(sum(float(s.get("savings_usd") or 0.0) for s in sessions_combined), 6)
+    cost_split = [0.0] * len(_COST_SPLIT_KEYS)
+    for session in sessions_combined:
+        _add_cost_split(cost_split, session.get("_cost_split_usd"))
+    summary = {
+        "total_tokens": comparison_metrics["total_tokens"],
+        "uncached_input": uncached_input,
+        "cached_input": cached_input,
+        "total_input": uncached_input + cached_input + cache_write,
+        "cache_write": cache_write,
+        "output": output,
+        "reasoning_output": reasoning_output,
+        "cost_cached_usd": cost_cached,
+        "cost_uncached_usd": cost_uncached,
+        "savings_usd": savings,
+        "total_cost_usd": cost_cached,
+        "cache_hit_rate": cache_hit_rate(uncached_input, cached_input, cache_write),
+        "session_count": comparison_metrics["session_count"],
+        "call_count": comparison_metrics["call_count"],
+        "unpriced_model_count": len(unpriced_models),
+        "cost_complete": not unpriced_models,
+        "unpriced_models": sorted(unpriced_models),
+        "estimate_coverage": build_estimate_coverage(sessions_combined),
+    }
+    return summary, cost_split
+
+
 def _aggregate_usage_history(
     sessions: list[dict[str, Any]],
     tool: str,
@@ -1620,6 +1692,7 @@ def _aggregate_usage_history(
     sessions_combined = [s for s in sessions if isinstance(s, dict)]
     sessions_combined.sort(key=_session_response_sort_key, reverse=True)
     models_list = _aggregate_models(sessions_combined, tool)
+    model_key_cache = {}
 
     timeline_map: dict[str, dict[str, Any]] = defaultdict(_blank_day_row)
     model_days: dict[str, dict[str, dict[str, Any]]] = {}
@@ -1742,7 +1815,7 @@ def _aggregate_usage_history(
                     event_total,
                     _event_call_count(event),
                     event_cost,
-                    _usage_model_key(session, event, tool),
+                    _usage_model_key(session, event, tool, model_key_cache),
                     session_tool,
                 )
             continue
@@ -1765,7 +1838,7 @@ def _aggregate_usage_history(
                 _as_int(session.get("total_tokens")),
                 _as_int(session.get("call_count")),
                 session_cost,
-                _usage_model_key(session, {}, tool),
+                _usage_model_key(session, {}, tool, model_key_cache),
                 session_tool,
             )
             continue
@@ -1797,7 +1870,7 @@ def _aggregate_usage_history(
         tokens = _as_int(session.get("total_tokens"))
         calls = _as_int(session.get("call_count"))
         _add_series_day(
-            model_days, _usage_model_key(session, {}, tool), date_key, tokens, calls, session_cost,
+            model_days, _usage_model_key(session, {}, tool, model_key_cache), date_key, tokens, calls, session_cost,
             cached_input=_as_int(session.get("cached_input")),
         )
         _add_series_day(tool_days, session_tool, date_key, tokens, calls, session_cost)
@@ -1805,13 +1878,13 @@ def _aggregate_usage_history(
     for date_key, day in timeline_map.items():
         day["date"] = date_key
         day["session_count"] = len(timeline_session_ids.get(date_key, set()))
-        _round_cost_fields(day)
+        _finalize_token_bucket(day)
 
     hourly_timeline = []
     for hour in range(24):
         row = hourly_map[hour]
         row["session_count"] = len(hourly_session_ids.get(hour, set()))
-        hourly_timeline.append(_round_cost_fields(row))
+        hourly_timeline.append(_finalize_token_bucket(row))
 
     weekday_hour = []
     for weekday in range(7):
@@ -1820,43 +1893,9 @@ def _aggregate_usage_history(
             row["session_count"] = len(weekday_session_ids.get((weekday, hour), set()))
             weekday_hour.append(_round_cost_fields(row))
 
-    uncached_input = sum(int(s.get("uncached_input") or 0) for s in sessions_combined)
-    cached_input = sum(int(s.get("cached_input") or 0) for s in sessions_combined)
-    cache_write = sum(int(s.get("cache_write") or 0) for s in sessions_combined)
-    total_input = uncached_input + cached_input + cache_write
-    output = sum(int(s.get("output") or 0) for s in sessions_combined)
-    reasoning_output = sum(int(s.get("reasoning_output") or 0) for s in sessions_combined)
-    comparison_metrics = _sum_comparison_metrics(sessions_combined)
-    cost_cached = comparison_metrics["cost_cached_usd"]
-    cost_uncached = round(sum(float(s.get("cost_uncached_usd") or 0.0) for s in sessions_combined), 6)
-    savings = round(sum(float(s.get("savings_usd") or 0.0) for s in sessions_combined), 6)
-    unpriced_count = sum(1 for m in models_list if m.get("unpriced"))
-    cost_split = [0.0] * len(_COST_SPLIT_KEYS)
-    for session in sessions_combined:
-        _add_cost_split(cost_split, session.get("_cost_split_usd"))
-
-    summary = {
-        "total_tokens": comparison_metrics["total_tokens"],
-        "uncached_input": uncached_input,
-        "cached_input": cached_input,
-        "total_input": total_input,
-        "cache_write": cache_write,
-        "output": output,
-        "reasoning_output": reasoning_output,
-        "cost_cached_usd": cost_cached,
-        "cost_uncached_usd": cost_uncached,
-        "savings_usd": savings,
-        "total_cost_usd": cost_cached,
-        "cache_hit_rate": cache_hit_rate(uncached_input, cached_input, cache_write),
-        "session_count": comparison_metrics["session_count"],
-        "call_count": comparison_metrics["call_count"],
-        "unpriced_model_count": unpriced_count,
-        "cost_complete": unpriced_count == 0,
-        "unpriced_models": sorted(
-            str(m.get("model") or "unknown") for m in models_list if m.get("unpriced")
-        ),
-        "estimate_coverage": build_estimate_coverage(sessions_combined),
-    }
+    summary, cost_split = _summarize_sessions(
+        sessions_combined, [str(m.get("model") or "unknown") for m in models_list if m.get("unpriced")],
+    )
 
     unpriced_models = [
         {
@@ -1951,6 +1990,11 @@ def _get_rolling_history(
         ):
             membership = _WindowMembership(cutoff, current)
             selected = _filter_sessions_between(snapshot.sessions, cutoff, current, membership=membership)
+            snapshot.session_window = (
+                (tool, time_range, start, None, timezone_name(current.tzinfo)),
+                membership,
+                [_strip_usage_events(session) for session in selected],
+            )
             restored = snapshot.restart_month if key == _MONTH_HISTORY_KEY else None
             if restored is not None:
                 snapshot.restart_month = None
@@ -2568,6 +2612,7 @@ def _build_heatmap_daily(
         for day in _iter_dates(start_day, end_day)
     }
     session_ids: dict[str, set[str]] = defaultdict(set)
+    model_keys = {}
 
     def record_point(
         when: datetime,
@@ -2657,7 +2702,7 @@ def _build_heatmap_daily(
                     event_total,
                     _event_call_count(event),
                     event_cost,
-                    _usage_model_key(session, event, tool),
+                    _usage_model_key(session, event, tool, model_keys),
                     session_tool,
                 )
             continue
@@ -2680,7 +2725,7 @@ def _build_heatmap_daily(
                 _as_int(session.get("total_tokens")),
                 _as_int(session.get("call_count")),
                 session_cost,
-                _usage_model_key(session, {}, tool),
+                _usage_model_key(session, {}, tool, model_keys),
                 session_tool,
             )
             continue
@@ -2705,13 +2750,13 @@ def _build_heatmap_daily(
                 _as_int(session.get("total_tokens")),
                 _as_int(session.get("call_count")),
                 session_cost,
-                _usage_model_key(session, {}, tool),
+                _usage_model_key(session, {}, tool, model_keys),
                 session_tool,
             )
 
     for date_key, row in rows.items():
         row["session_count"] = len(session_ids.get(date_key, set()))
-        _round_cost_fields(row)
+        _finalize_token_bucket(row)
     return list(rows.values())
 
 
@@ -3221,14 +3266,17 @@ def _memoize_serialized_costs(
     local_tz = local_timezone()
     fallback = _session_timestamp(serialized, local_tz)
     timestamps = []
+    time_dependent_models = {}
+    provider_hint = str(serialized.get("provider") or serialized.get("tool") or "") or None
     for event_index, (event, row) in enumerate(zip(session.events, serialized.get("usage_events", []))):
         model = str(row.get("model") or serialized.get("model") or "")
-        provider = _model_provider(model, str(serialized.get("provider") or serialized.get("tool") or "") or None)
-        resolution = PRICING_CATALOG.resolve(model, provider)
+        if model not in time_dependent_models:
+            provider = _model_provider(model, provider_hint)
+            time_dependent_models[model] = PRICING_CATALOG.resolve(model, provider).pricing_tier is not None
         event_time = row.get("timestamp") or serialized.get("created_at") or serialized.get("start_time")
         priced_time = event.timestamp or session.created_at or session.start_time or session.end_time or session.activity_at
         priced_time = priced_time.isoformat() if priced_time is not None else None
-        time_dependent = resolution.pricing_tier is not None
+        time_dependent = time_dependent_models[model]
         if (row.get("reported_cost_usd") is None
                 and serialized.get("reported_cost_usd") is None
                 and event.cost is not None
@@ -3453,6 +3501,7 @@ class _MonthCacheWrite(NamedTuple):
 class _MonthCachePlan:
     restored: tuple[tuple[Any, ...], _RollingUsage] | None = None
     write: _MonthCacheWrite | None = None
+    exact_hit: bool = False
 
 
 # The write runs after aggregation and never takes the priced-session cache lock.
@@ -3994,6 +4043,7 @@ def _read_priced_sessions_incremental(
                     history = _decode_month_history(month_cache.history, dashboard_tz)
                     if history is not None:
                         month_plan.restored = (ctx_applied, history)
+                    month_plan.exact_hit = month_cache.matches_store_revision
                 # Prepare a replacement even on a full priced hit. Current
                 # window validation may still reject the saved aggregate.
                 month_plan.write = _MonthCacheWrite(
@@ -4064,6 +4114,13 @@ def _inherit_month_history(snapshot: _PricedSessions, revision: tuple[Any, ...])
         if not donor.history_lock.acquire(blocking=False):
             continue
         try:
+            if snapshot.heatmap is None and donor.heatmap is not None:
+                heatmap_start = donor.heatmap[1] - timedelta(days=29)
+                heatmap_cutoff = datetime(
+                    heatmap_start.year, heatmap_start.month, heatmap_start.day, tzinfo=local_timezone(),
+                )
+                if donor_coverage <= heatmap_cutoff:
+                    snapshot.heatmap = donor.heatmap
             for key, cached in reversed(donor.rolling_ranges.items()):
                 if key[1] == "month" and cached.membership.start >= donor_coverage:
                     snapshot.rolling_ranges.setdefault(key, cached)
@@ -4168,6 +4225,56 @@ def _required_coverage_start(
     return min(candidates)
 
 
+def _month_bill(
+    sessions: list[dict[str, Any]], snapshot: _PricedSessions | None, current: datetime,
+) -> dict[str, Any]:
+    cutoff, current = _time_range_cutoff("month", current)
+    assert cutoff is not None
+
+    def build() -> tuple[_WindowMembership, dict[str, Any]]:
+        membership = _WindowMembership(cutoff, current)
+        models: set[tuple[str, str | None, str]] = set()
+        selected = _filter_sessions_between(
+            sessions, cutoff, current, membership=membership, unreported_models=models,
+        )
+        if snapshot is not None:
+            snapshot.session_window = (
+                ("all", "month", None, None, timezone_name(current.tzinfo)), membership,
+                [_strip_usage_events(session) for session in selected],
+            )
+        selected.sort(key=_session_response_sort_key, reverse=True)
+        unpriced: set[tuple[str, str]] = set()
+        for raw_model, provider_hint, tool_value in models:
+            provider = _model_provider(raw_model, provider_hint)
+            result = PRICING_CATALOG.resolve(raw_model, provider)
+            if result.status != "known":
+                model = result.canonical_model or _canonical_model_name(raw_model)
+                unpriced.add((provider or tool_value or "unknown", model))
+        summary, cost_split = _summarize_sessions(selected, [model for _provider, model in unpriced])
+        summary["cost_split_usd"] = dict(zip(_COST_SPLIT_KEYS, cost_split))
+        return membership, summary
+
+    if snapshot is None:
+        _, summary = build()
+    else:
+        with snapshot.history_lock:
+            cached = snapshot.month_bill
+            if cached is None or cached[0].start != cutoff or not cached[0].matches(cutoff, current):
+                cached = snapshot.month_bill = build()
+            summary = deepcopy(cached[1])
+    current_cost = round(float(summary["cost_cached_usd"] or 0.0), 6)
+    period_days = _filter_period_days(cutoff, current, [])
+    return {
+        "view": "bill", "tool": "all", "time_range": "month", "timezone": timezone_name(current.tzinfo),
+        "summary": summary,
+        "analytics": {
+            "monthly_projection_usd": _projected_cost(current_cost, period_days, float(monthrange(current.year, current.month)[1])),
+            "projected_30d_usd": _projected_30d_cost(current_cost, period_days),
+            "projection_basis": "current_month_run_rate",
+        },
+    }
+
+
 def get_tool_usage(
     tool: str = "all",
     codex_dir: str | Path | None = None,
@@ -4183,6 +4290,7 @@ def get_tool_usage(
     include_cost_breakdown: bool = False,
     defer: Iterable[str] = (),
     now: datetime | None = None,
+    _bill_only: bool = False,
 ) -> dict[str, Any]:
     """Extract and aggregate usage through registered provider adapters.
 
@@ -4236,23 +4344,28 @@ def get_tool_usage(
     month_write = month_plan.write if month_plan is not None else None
 
     try:
-        result = _filter_usage_data(
-            {"tool": result_tool, "sessions": sessions},
-            time_range_normalized,
-            now=current_now,
-            start=start,
-            end=end,
-            snapshot=snapshot,
-            include_sessions=include_sessions,
-            include_cost_breakdown=include_cost_breakdown,
-            defer=normalized_defer,
-        )
+        if _bill_only:
+            result = _month_bill(sessions, snapshot, current_now)
+        else:
+            result = _filter_usage_data(
+                {"tool": result_tool, "sessions": sessions},
+                time_range_normalized,
+                now=current_now,
+                start=start,
+                end=end,
+                snapshot=snapshot,
+                include_sessions=include_sessions,
+                include_cost_breakdown=include_cost_breakdown,
+                defer=normalized_defer,
+            )
         result["store"] = _dashboard_store_status(health)
     except BaseException:
         if month_write is not None:
             month_write.discard()
         raise
     if month_write is not None:
+        if _bill_only and month_plan.exact_hit:
+            return result
         if snapshot is not None:
             with snapshot.history_lock:
                 rolling = snapshot.rolling_ranges.get(_MONTH_HISTORY_KEY)
@@ -4289,12 +4402,11 @@ def get_tool_sessions(
     if offset < 0 or limit < 0:
         raise ValueError("Session offset and limit must be non-negative.")
 
-    coverage_start: datetime | None = None
-    if _BOUNDED_READS and normalized != "all":
-        coverage_start, _ = _time_range_cutoff(normalized, current_now, start, end)
+    cutoff, current = _time_range_cutoff(normalized, current_now, start, end)
+    coverage_start = cutoff if _BOUNDED_READS and normalized != "all" else None
 
     result_tool, sources = _resolve_usage_sources(tool, DEFAULT_SOURCE_REGISTRY)
-    sessions, _ = _read_cached_priced_sessions(
+    sessions, snapshot = _read_cached_priced_sessions(
         sources, {}, store_readable=read_store_health()["readable"], coverage_start=coverage_start,
     )
     query = q.strip().lower()
@@ -4303,7 +4415,21 @@ def get_tool_sessions(
             session for session in sessions
             if any(query in str(session.get(field) or "").lower() for field in ("title", "model", "tool", "id"))
         ]
-    selected = _filter_sessions(sessions, normalized, now=current_now, start=start, end=end)
+    if grouped and snapshot is not None and cutoff is not None:
+        key = (result_tool, normalized, start, end, timezone_name(current.tzinfo))
+        with snapshot.history_lock:
+            cached = snapshot.session_window
+            if cached is None or cached[0] != key or not (
+                (normalized != "month" or cached[1].start == cutoff)
+                and cached[1].matches(cutoff, current)
+            ):
+                membership = _WindowMembership(cutoff, current)
+                selected = _filter_sessions_between(sessions, cutoff, current, membership=membership)
+                selected = [_strip_usage_events(session) for session in selected]
+                cached = snapshot.session_window = (key, membership, selected)
+            selected = cached[2]
+    else:
+        selected = _filter_sessions(sessions, normalized, now=current_now, start=start, end=end)
     if grouped:
         from ..usage_store import read_session_identities
         from .session_groups import group_sessions

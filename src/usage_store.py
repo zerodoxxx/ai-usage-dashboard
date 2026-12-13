@@ -824,6 +824,10 @@ def _read_usage_fingerprints(
         session_fields = sorted(session_columns & _READ_SESSION_COLUMNS)
         event_fields = sorted((event_columns & _READ_EVENT_COLUMNS) | {"step_index"} | (event_columns & {"id"}))
         prefix = json.dumps([session_fields, event_fields], separators=(",", ":")).encode() + b"\n"
+        encode_row = json.JSONEncoder(separators=(",", ":"), allow_nan=False).encode
+        session_id_index = session_fields.index("session_id")
+        event_session_id_index = event_fields.index("session_id")
+        connection.row_factory = None
         session_selection = ", ".join(session_fields)
         event_selection = ", ".join(event_fields)
         order = "session_id, step_index" + (", id" if "id" in event_columns else "")
@@ -839,17 +843,17 @@ def _read_usage_fingerprints(
                 parameters,
             ):
                 digest = hashlib.sha256(prefix)
-                digest.update(json.dumps(list(row), separators=(",", ":"), allow_nan=False).encode())
-                hashes[str(row["session_id"])] = digest
+                digest.update(encode_row(row).encode())
+                hashes[str(row[session_id_index])] = digest
             for row in connection.execute(
                 f"SELECT {event_selection} FROM token_events WHERE provider = ? "
                 f"AND session_id IN ({placeholders}) ORDER BY {order}",
                 parameters,
             ):
-                digest = hashes.get(str(row["session_id"]))
+                digest = hashes.get(str(row[event_session_id_index]))
                 if digest is not None:
                     digest.update(b"\n")
-                    digest.update(json.dumps(list(row), separators=(",", ":"), allow_nan=False).encode())
+                    digest.update(encode_row(row).encode())
         return {stored_id: digest.hexdigest() for stored_id, digest in hashes.items()}
     except (sqlite3.Error, OSError, TypeError, ValueError):
         return None

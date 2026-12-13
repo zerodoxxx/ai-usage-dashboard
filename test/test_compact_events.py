@@ -105,6 +105,27 @@ def test_compact_session_matches_plain_rows_in_every_aggregation(monkeypatch, re
     _assert_same_events(compact, plain)
 
 
+def test_history_and_heatmap_resolve_repeated_models_once_per_build(monkeypatch) -> None:
+    session = _serialize(monkeypatch, compact=True)
+    session["usage_events"] = list(session["usage_events"]) * 10
+    resolve = aggregator.PRICING_CATALOG.resolve
+    calls = []
+
+    def counted(model, provider=None):
+        calls.append((model, provider))
+        return resolve(model, provider)
+
+    monkeypatch.setattr(aggregator.PRICING_CATALOG, "resolve", counted)
+    history = aggregator._aggregate_usage_history([session], "all", _at(23))
+    assert len(history.data["models"]) == 3
+    assert len(calls) <= 8
+    calls.clear()
+    models = {}
+    aggregator._build_heatmap_daily([session], DAY.date(), DAY.date(), timezone.utc, _at(23), model_days=models)
+    assert len(models) == 3
+    assert len(calls) <= 4
+
+
 def test_compact_event_prices_follow_a_pricing_refresh(monkeypatch) -> None:
     compact = _serialize(monkeypatch, compact=True)
     event = next(item for item in compact["usage_events"] if item.get("model") == "gpt-5.6-sol")

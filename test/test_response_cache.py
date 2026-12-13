@@ -608,8 +608,7 @@ def test_prewarm_and_first_defer_request_share_one_build(monkeypatch, defer_stor
     build = Mock(wraps=app_module.get_tool_usage)
     monkeypatch.setattr(app_module, "get_tool_usage", build)
     dashboard_query = (
-        "tool=all&time_range=month&view=summary&include_window_bounds=false"
-        "&include_cost_breakdown=true&defer=heatmap,comparison,session_groups"
+        "tool=all&time_range=month&view=bill"
     )
     with _count_result_waiters(monkeypatch) as (waiters, reached), _blocked_refresh(monkeypatch) as (started, release):
         with ThreadPoolExecutor(max_workers=2) as workers:
@@ -623,13 +622,15 @@ def test_prewarm_and_first_defer_request_share_one_build(monkeypatch, defer_stor
             response = first.result(timeout=5)
     assert build.call_count == 1
     assert build.call_args.kwargs["defer"] == ("comparison", "heatmap", "session_groups")
-    assert response.get("deferred") == ["comparison", "heatmap", "session_groups"]
+    assert build.call_args.kwargs["_bill_only"] is True
+    assert response["view"] == "bill"
     assert "top_sessions" not in response["analytics"]
 
 
 @pytest.mark.parametrize("retry_until_stable", [True, False])
+@pytest.mark.parametrize("view", ["summary", "bill"])
 def test_restart_cache_waits_for_a_stable_bill_to_be_published(
-    monkeypatch, defer_store, retry_until_stable,
+    monkeypatch, defer_store, retry_until_stable, view,
 ) -> None:
     client = defer_store
     real_usage = app_module.get_tool_usage
@@ -666,7 +667,7 @@ def test_restart_cache_waits_for_a_stable_bill_to_be_published(
     monkeypatch.setattr(app_module._UsageJob, "set_result", record_result)
     monkeypatch.setattr(aggregator, "_queue_month_cache_write", record_submission)
     response = client.get(
-        "/api/usage?tool=all&time_range=month&view=summary&include_window_bounds=false"
+        f"/api/usage?tool=all&time_range=month&view={view}&include_window_bounds=false"
         "&include_cost_breakdown=true&defer=heatmap,comparison,session_groups"
     )
     assert response.status_code == 200

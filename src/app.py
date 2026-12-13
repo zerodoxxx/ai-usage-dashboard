@@ -64,7 +64,7 @@ class _UsageResponse(NamedTuple):
     etag: str
 
 
-_UsageQuery = tuple[str, str, str | None, str | None, bool, bool, bool, tuple[str, ...]]
+_UsageQuery = tuple[str, str, str | None, str | None, bool, bool, bool, tuple[str, ...], bool]
 _ALLOWED_DEFER_TOKENS = frozenset({"heatmap", "comparison", "session_groups"})
 _USAGE_RESPONSE_CACHE: OrderedDict[tuple[Any, ...], _UsageResponse] = OrderedDict()
 _USAGE_RESPONSE_CACHE_LOCK = RLock()
@@ -188,7 +188,7 @@ def _parse_defer_query(raw: Any) -> tuple[str, ...]:
 
 
 def _usage_response_key(query: _UsageQuery, *, check_health: bool = True) -> UsageCacheKey | None:
-    tool, time_range, start, end, include_sessions, include_window_bounds, include_cost_breakdown, defer = query
+    tool, time_range, start, end, include_sessions, include_window_bounds, include_cost_breakdown, defer, bill_only = query
     key = usage_cache_key(
         tool, time_range, start, end, include_sessions=include_sessions,
         include_window_bounds=include_window_bounds, check_health=check_health,
@@ -200,6 +200,8 @@ def _usage_response_key(query: _UsageQuery, *, check_health: bool = True) -> Usa
         extra.append("cost_breakdown")
     if defer:
         extra.append(("defer", defer))
+    if bill_only:
+        extra.append("bill")
     if extra:
         return key._replace(view=(*key.view, *extra))
     return key
@@ -218,15 +220,17 @@ def _build_usage_response(
     start key, which no longer matches the current key (polls may serve it; the
     next fresh request rebuilds).
     """
-    tool, time_range, start, end, include_sessions, include_window_bounds, include_cost_breakdown, defer = query
+    tool, time_range, start, end, include_sessions, include_window_bounds, include_cost_breakdown, defer, bill_only = query
     breakdown_options = {"include_cost_breakdown": True} if include_cost_breakdown else {}
     defer_options = {"defer": defer} if defer else {}
     payload = get_tool_usage(
         tool, time_range=time_range, start=start, end=end, include_sessions=include_sessions,
-        **breakdown_options, **defer_options,
+        **breakdown_options, **defer_options, **({"_bill_only": True} if bill_only else {}),
     )
     # Aggregation can discover models and update the active rates.
-    payload["pricing"] = active_pricing_payload(refresh=False)
+    pricing = active_pricing_payload(refresh=False)
+    if not bill_only:
+        payload["pricing"] = pricing
     if not include_window_bounds:
         payload["analytics"] = {
             name: value for name, value in payload["analytics"].items()
@@ -241,12 +245,12 @@ def _build_usage_response(
     if final_key is None or final_key.view != key.view:
         return usage, None, False
     stable = _same_revision(
-        key, provenance, final_key, _pricing_provenance(payload["pricing"]["__meta__"]),
+        key, provenance, final_key, _pricing_provenance(pricing["__meta__"]),
     )
     if not final_attempt and not stable:
         raise _RevisionChanged
     # Use the discovered pricing version; keep the starting store and minute.
-    entry = _UsageResponse(key._replace(pricing=final_key.pricing), payload["pricing"]["__meta__"], body, usage.etag)
+    entry = _UsageResponse(key._replace(pricing=final_key.pricing), pricing["__meta__"], body, usage.etag)
     return usage, entry, stable
 
 
@@ -343,20 +347,20 @@ def _run_usage_response_job(
 def _get_usage_response(
     tool: str, time_range: str, start: str | None = None, end: str | None = None,
     *, allow_stale: bool = False, include_sessions: bool = True, include_window_bounds: bool = True,
-    include_cost_breakdown: bool = False, defer: Iterable[str] = (),
+    include_cost_breakdown: bool = False, defer: Iterable[str] = (), bill_only: bool = False,
 ) -> bytes:
     """Return the serialized usage response; see ``_get_usage_body``."""
     return _get_usage_body(
         tool, time_range, start, end, allow_stale=allow_stale, include_sessions=include_sessions,
         include_window_bounds=include_window_bounds, include_cost_breakdown=include_cost_breakdown,
-        defer=defer,
+        defer=defer, bill_only=bill_only,
     ).body
 
 
 def _get_usage_body(
     tool: str, time_range: str, start: str | None = None, end: str | None = None,
     *, allow_stale: bool = False, include_sessions: bool = True, include_window_bounds: bool = True,
-    include_cost_breakdown: bool = False, defer: Iterable[str] = (),
+    include_cost_breakdown: bool = False, defer: Iterable[str] = (), bill_only: bool = False,
 ) -> _UsageBody:
     """Return the serialized usage response together with its ETag.
 
@@ -371,7 +375,7 @@ def _get_usage_body(
     normalized_defer = _normalize_defer_tokens(defer) if _staging_enabled() else ()
     query = (
         tool, time_range, start, end, include_sessions, include_window_bounds,
-        include_cost_breakdown, normalized_defer,
+        include_cost_breakdown, normalized_defer, bill_only,
     )
     for waits_left in (1, 0):
         key = _usage_response_key(query)
@@ -435,7 +439,7 @@ def _prewarm_usage_caches() -> None:
     defer_options = {"defer": ("comparison", "heatmap", "session_groups")} if _staging_enabled() else {}
     _get_usage_response(
         "all", "month", include_sessions=False, include_window_bounds=False,
-        include_cost_breakdown=True, **defer_options,
+        include_cost_breakdown=True, bill_only=_staging_enabled(), **defer_options,
     )
 
 
@@ -554,11 +558,12 @@ def api_usage(
             "Initial loads, manual refreshes and filter changes omit it and wait for current data."
         ),
     ),
-    view: Literal["full", "summary"] = Query(
+    view: Literal["full", "summary", "bill"] = Query(
         default="full",
         description=(
             "'full' includes the session rows; 'summary' omits them and returns per-tool costs "
-            "in their place. Page sessions with /api/usage/sessions."
+            "in their place. 'bill' returns the default month bill figures. "
+            "Page sessions with /api/usage/sessions."
         ),
     ),
     include_window_bounds: bool = Query(
@@ -571,13 +576,20 @@ def api_usage(
 ) -> Response:
     """Return real-time usage metrics, summaries, model breakdowns, timelines, and sessions."""
     try:
+        staged = _staging_enabled()
+        if view == "bill" and (tool != "all" or time_range != "month" or start is not None or end is not None):
+            raise ValueError("The bill view is available only for the all-tools month without custom dates.")
+        if view == "bill":
+            include_window_bounds = False
+            include_cost_breakdown = True
+            defer = "heatmap,comparison,session_groups" if staged else ""
         breakdown_options = {"include_cost_breakdown": True} if include_cost_breakdown else {}
-        normalized_defer = _parse_defer_query(defer) if _staging_enabled() else ()
+        normalized_defer = _parse_defer_query(defer) if staged else ()
         defer_options = {"defer": normalized_defer} if normalized_defer else {}
         usage = _get_usage_body(
             tool, time_range, start, end, allow_stale=allow_stale, include_sessions=view == "full",
             include_window_bounds=include_window_bounds,
-            **breakdown_options, **defer_options,
+            **breakdown_options, **defer_options, **({"bill_only": True} if view == "bill" and staged else {}),
         )
         if _etag_matches(if_none_match, usage.etag):
             return Response(status_code=304, headers={"ETag": usage.etag})

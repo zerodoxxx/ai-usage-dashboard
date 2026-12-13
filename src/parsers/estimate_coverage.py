@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
+from .compact_events import CompactUsageEvents
+
 
 def _as_int(value: Any) -> int:
     """Convert a metric value to a non-negative integer."""
@@ -98,29 +100,23 @@ def build_estimate_coverage(sessions: Iterable[Mapping[str, Any]] | None) -> dic
         session_total = _session_total_tokens(session)
 
         raw_events = session.get("usage_events")
-        events = (
-            [event for event in raw_events if isinstance(event, Mapping)]
-            if isinstance(raw_events, Sequence) and not isinstance(raw_events, (str, bytes, bytearray))
-            else []
-        )
-
-        if not events:
-            total_tokens += session_total
-            if session_provenance == "estimated":
-                estimated_tokens += session_total
-            elif session_provenance == "unknown":
-                unknown_tokens += session_total
-            continue
-
-        event_sum = 0
-        for event in events:
-            tokens = _event_total_tokens(event)
-            event_sum += tokens
-            provenance = _resolve_provenance(event, fallback=session_provenance)
-            if provenance == "estimated":
-                estimated_tokens += tokens
-            elif provenance == "unknown":
-                unknown_tokens += tokens
+        if isinstance(raw_events, CompactUsageEvents):
+            event_sum, estimated, unknown = raw_events._coverage_totals(session_provenance)
+            estimated_tokens += estimated
+            unknown_tokens += unknown
+        else:
+            event_sum = 0
+            if isinstance(raw_events, Sequence) and not isinstance(raw_events, (str, bytes, bytearray)):
+                for event in raw_events:
+                    if not isinstance(event, Mapping):
+                        continue
+                    tokens = _event_total_tokens(event)
+                    event_sum += tokens
+                    provenance = _resolve_provenance(event, fallback=session_provenance)
+                    if provenance == "estimated":
+                        estimated_tokens += tokens
+                    elif provenance == "unknown":
+                        unknown_tokens += tokens
 
         residual = max(0, session_total - event_sum)
         if residual:

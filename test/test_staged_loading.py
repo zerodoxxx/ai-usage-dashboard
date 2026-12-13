@@ -136,7 +136,7 @@ function makeElement(id, tag = 'div', extra = {}) {
   return el;
 }
 
-function createHarness() {
+function createHarness({ useBillView = false } = {}) {
   const elements = {};
   const elementIds = [
     'topbar', 'tool-filter', 'range-control', 'range-popover', 'time-range-select',
@@ -239,10 +239,17 @@ function createHarness() {
     getDatasetMeta() { return { data: [] }; }
   }
 
-  const odometerCalls = { boot: [], update: [] };
+  const odometerCalls = { boot: [], update: [], immediate: [] };
   class RollingOdometer {
     boot(v) { odometerCalls.boot.push(v); }
-    update(v) { odometerCalls.update.push(v); }
+    update(v, immediate) {
+      odometerCalls.update.push(v);
+      if (immediate) odometerCalls.immediate.push(v);
+    }
+  }
+  if (useBillView) {
+    RollingOdometer.prototype.startLoading = function () { odometerCalls.loading = (odometerCalls.loading || 0) + 1; };
+    RollingOdometer.prototype.stopLoading = function () { odometerCalls.stopped = (odometerCalls.stopped || 0) + 1; };
   }
 
   const spyCounts = {
@@ -395,6 +402,8 @@ function createHarness() {
   for (const name of ['utils', 'api', 'analytics', 'charts', 'skyline', 'linked']) {
     vm.runInContext(fs.readFileSync(`${jsDir}/${name}.js`, 'utf8'), sandbox, { filename: `${name}.js` });
   }
+  // Keep the existing scenarios focused on the legacy staged summary.
+  if (!useBillView) delete window.DashboardApi.requestMonthBill;
 
   // Wrap public entry points to count invocations without replacing real implementations.
   const origUpdateCharts = window.DashboardCharts.updateCharts;
@@ -559,6 +568,18 @@ function makeBillPayload(overrides = {}) {
   delete payload.analytics.avg_tokens_per_session;
   delete payload.analytics.top_sessions;
   return payload;
+}
+
+function makeBillView() {
+  const { tool, time_range, timezone, summary, store, analytics } = makeUsagePayload();
+  return {
+    view: 'bill', tool, time_range, timezone, summary, store,
+    analytics: {
+      monthly_projection_usd: 80,
+      projected_30d_usd: analytics.projected_30d_usd,
+      projection_basis: analytics.projection_basis,
+    },
+  };
 }
 
 function makeHeatmapFields() {
@@ -805,6 +826,140 @@ async function scenarioBillThenStage2() {
   );
   await h.flushMicrotasks();
   h.flushIdle();
+}
+
+async function startBillView() {
+  const h = createHarness({ useBillView: true });
+  await h.start();
+  assert.equal(h.odometerCalls.loading, 1);
+  assert.equal(h.fetchCalls.length, 1);
+  assert.match(h.fetchCalls[0].url, /tool=all&time_range=month&view=bill/);
+  assert.doesNotMatch(h.fetchCalls[0].url, /allow_stale/);
+  h.fetchCalls[0].resolveJson(makeBillView(), { etag: '"preview"' });
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 2);
+  assert.match(h.fetchCalls[1].url, /view=summary.*defer=comparison%2Csession_groups$/);
+  assert.deepEqual(h.fetchCalls[1].headers, {});
+  assert.deepEqual(h.odometerCalls.immediate, [12.5]);
+  assert.deepEqual(h.odometerCalls.boot, []);
+  assert.match(h.elements['readout-burn'].textContent, /80\.00/);
+  for (const id of ['models-count-badge', 'card-haiku-subtext']) {
+    assert.equal(h.elements[id].textContent, 'Loading models…');
+  }
+  assert.equal(h.spyCounts.updateCharts, 0);
+  assert.equal(h.spyCounts.updateAnalytics, 0);
+  assert.equal(h.hasRefreshTimer(), true);
+  return h;
+}
+
+async function scenarioInitialBillThenDetails() {
+  const h = await startBillView();
+  h.openTab(2);
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 2);
+  h.fetchCalls[1].resolveJson(
+    makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }),
+    { etag: '"details"' },
+  );
+  await h.flushMicrotasks();
+  h.flushIdle();
+  assert.deepEqual(h.odometerCalls.boot, []);
+  assert.deepEqual(h.odometerCalls.update, [12.5]);
+  assert.equal(h.spyCounts.updateCharts, 1);
+  assert.equal(h.spyCounts.updateAnalytics, 1);
+  assert.match(h.elements['daily-usage-heatmap'].innerHTML, /heatmap-calendar/);
+  assert.equal(h.fetchCalls.length, 3);
+  assert.match(h.fetchCalls[2].url, /view=summary/);
+  assert.doesNotMatch(h.fetchCalls[2].url, /defer|allow_stale/);
+  h.openTab(0);
+  await h.firePoll();
+  assert.equal(h.fetchCalls[2].aborted, true);
+  assert.match(h.fetchCalls[3].url, /allow_stale=true/);
+  assert.deepEqual(h.fetchCalls[3].headers, { 'If-None-Match': '"details"' });
+}
+
+async function scenarioInitialBillDetailsFailure() {
+  const h = await startBillView();
+  for (let i = 1; i <= 3; i += 1) {
+    h.fetchCalls[i].resolveHttpError();
+    await h.flushMicrotasks();
+    if (i < 3) await h.fireTimer((t) => t.callback?.name === 'onStage2Retry');
+  }
+  assert.deepEqual(h.odometerCalls.update, [12.5]);
+  assert.match(h.elements['readout-burn'].textContent, /80\.00/);
+  for (const id of ['models-count-badge', 'card-haiku-subtext']) {
+    assert.equal(h.elements[id].textContent, 'Models unavailable');
+  }
+  assert.equal(h.spyCounts.updateCharts, 0);
+  assert.match(h.toasts.at(-1)?.msg, /couldn.t load dashboard details/i);
+  h.manualRefresh();
+  await h.flushMicrotasks();
+  for (const id of ['models-count-badge', 'card-haiku-subtext']) {
+    assert.equal(h.elements[id].textContent, 'Loading models…');
+  }
+  assert.match(h.fetchCalls[4].url, /view=summary/);
+  h.fetchCalls[4].resolveJson(makeUsagePayload({ ...makeHeatmapFields() }));
+  await h.flushMicrotasks();
+  assert.equal(h.spyCounts.updateCharts, 1);
+}
+
+async function scenarioInitialBillDetailsSuperseded() {
+  const h = await startBillView();
+  h.selectRange('7d');
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls[1].aborted, true);
+  assert.match(h.fetchCalls[2].url, /time_range=7d&view=summary/);
+  h.fetchCalls[1].resolveJson(makeUsagePayload({ ...makeHeatmapFields() }));
+  const weekly = makeUsagePayload({ time_range: '7d' });
+  weekly.summary.cost_cached_usd = 4;
+  h.fetchCalls[2].resolveJson(weekly);
+  await h.flushMicrotasks();
+  assert.deepEqual(h.odometerCalls.update, [12.5, 4]);
+  assert.deepEqual(h.odometerCalls.boot, []);
+  assert.equal(h.spyCounts.updateCharts, 1);
+}
+
+async function scenarioInitialBillDisabledOrUnsupported() {
+  for (const unsupported of [false, true]) {
+    const h = createHarness({ useBillView: true });
+    await h.start();
+    assert.match(h.fetchCalls[0].url, /view=bill/);
+    if (unsupported) {
+      h.fetchCalls[0].resolveHttpError(422);
+      await h.flushMicrotasks();
+      assert.match(h.fetchCalls[1].url, /view=summary.*defer=heatmap%2Ccomparison%2Csession_groups$/);
+    }
+    const request = h.fetchCalls[unsupported ? 1 : 0];
+    request.resolveJson(makeUsagePayload({ ...makeHeatmapFields() }));
+    await h.flushMicrotasks();
+    h.flushIdle();
+    assert.equal(h.fetchCalls.length, unsupported ? 2 : 1);
+    assert.deepEqual(h.odometerCalls.immediate, [12.5]);
+    assert.equal(h.spyCounts.updateCharts, 1);
+    assert.match(h.elements['daily-usage-heatmap'].innerHTML, /heatmap-calendar/);
+  }
+}
+
+async function scenarioInitialBillFailureStopsLoading() {
+  const h = createHarness({ useBillView: true });
+  await h.start();
+  assert.equal(h.odometerCalls.loading, 1);
+  h.fetchCalls[0].resolveHttpError(422);
+  await h.flushMicrotasks();
+  h.fetchCalls[1].resolveHttpError(500);
+  await h.flushMicrotasks();
+  assert.equal(h.odometerCalls.stopped, 1);
+}
+
+async function scenarioInitialBillSupersededStopsLoading() {
+  const h = createHarness({ useBillView: true });
+  await h.start();
+  h.selectRange('7d');
+  await h.flushMicrotasks();
+  assert.equal(h.odometerCalls.stopped, 1);
+  h.fetchCalls[1].resolveJson(makeUsagePayload({ time_range: '7d' }));
+  await h.flushMicrotasks();
+  assert.equal(h.odometerCalls.stopped, 1);
 }
 
 async function scenarioInsightsGroupedSessions() {
@@ -1999,6 +2154,12 @@ const scenarios = {
   legacyRetryDropsConditionalValidator: scenarioLegacyRetryDropsConditionalValidator,
   unrelatedBadRequestIsNotRetried: scenarioUnrelatedBadRequestIsNotRetried,
   billThenStage2: scenarioBillThenStage2,
+  initialBillThenDetails: scenarioInitialBillThenDetails,
+  initialBillDetailsFailure: scenarioInitialBillDetailsFailure,
+  initialBillDetailsSuperseded: scenarioInitialBillDetailsSuperseded,
+  initialBillDisabledOrUnsupported: scenarioInitialBillDisabledOrUnsupported,
+  initialBillFailureStopsLoading: scenarioInitialBillFailureStopsLoading,
+  initialBillSupersededStopsLoading: scenarioInitialBillSupersededStopsLoading,
   insightsGroupedSessions: scenarioInsightsGroupedSessions,
   filterChangeDiscardsStage2: scenarioFilterChangeDiscardsStage2,
   mismatchedSubsetFullRender: scenarioMismatchedSubsetFullRender,
@@ -2051,6 +2212,12 @@ scenarios[scenario]().then(
         "legacyRetryDropsConditionalValidator",
         "unrelatedBadRequestIsNotRetried",
         "billThenStage2",
+        "initialBillThenDetails",
+        "initialBillDetailsFailure",
+        "initialBillDetailsSuperseded",
+        "initialBillDisabledOrUnsupported",
+        "initialBillFailureStopsLoading",
+        "initialBillSupersededStopsLoading",
         "insightsGroupedSessions",
         "filterChangeDiscardsStage2",
         "mismatchedSubsetFullRender",

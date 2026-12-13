@@ -231,8 +231,15 @@
     }
   }
 
+  function requestMonthBill() {
+    return requestUsage('all', 'month', false, {}, {
+      view: 'bill',
+      includeWindowBounds: false,
+    });
+  }
+
   /**
-   * Fetch a follow-up usage representation (stage 2 heatmap or Insights)
+   * Fetch follow-up usage details, heatmap data, or Insights
    * without blocking or disturbing primary usage polling state.
    */
   async function requestUsageStage(
@@ -321,6 +328,7 @@
     updatePricingStatus,
     getModelRates,
     requestUsage,
+    requestMonthBill,
     requestUsageStage,
     supportsSessionGroupDeferral: () => sessionGroupDeferralSupported,
     abortSecondaryRequests,

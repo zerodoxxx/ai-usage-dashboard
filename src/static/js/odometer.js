@@ -136,10 +136,12 @@
       this.slots = []; // Mounted slot descriptors: { type: 'digit'|'sep', char, element, ribbon, ... }
       this._nixie = false;
       this._boot = null;
+      this._loadingPending = false;
       this._pendingRafs = new Set();
       if (global.PageActivity && typeof global.PageActivity.onChange === 'function') {
         this._activityUnsubscribe = global.PageActivity.onChange((active) => {
           if (!active) this._deactivate();
+          else if (this._loadingPending) this.startLoading();
         });
       }
 
@@ -173,11 +175,13 @@
     _syncMode() {
       const next = this._wantNixie();
       if (next === this._nixie) return;
+      const loading = this._loadingPending;
       this._cancelBoot();
       this._nixie = next;
       this.el.classList.toggle('register--nixie', next);
       this.slots = []; // forces a rebuild in the new form
       this.update(this.currentValue, true);
+      if (loading) this.startLoading();
     }
 
     /**
@@ -243,6 +247,8 @@
      * @param {boolean} [forceImmediate=false]
      */
     update(newValue, forceImmediate = false) {
+      this._loadingPending = false;
+      if (this._boot?.loading) this._cancelBoot();
       const parsed = Number(newValue);
       const num = Number.isFinite(parsed) ? parsed : 0;
       const formatted = this._formatValue(num);
@@ -310,6 +316,7 @@
     }
 
     _deactivate() {
+      const loading = this._loadingPending;
       this._cancelBoot();
       this._pendingRafs.forEach((raf) => global.cancelAnimationFrame(raf));
       this._pendingRafs.clear();
@@ -332,6 +339,7 @@
         if (slot.element) slot.element.classList.remove('is-cycling');
       });
       this.update(this.currentValue, true);
+      if (loading) this.startLoading();
     }
 
     _animateExistingSlots(descs, immediate) {
@@ -553,6 +561,24 @@
 
     /* --------------------------------------------------------------- boot */
 
+    startLoading() {
+      if (this._boot?.loading) return;
+      this._loadingPending = true;
+      this._cancelBoot();
+      this.el.setAttribute('aria-label', 'Loading API value');
+      if (prefersReducedMotion() || !pageIsActive()) return;
+      if (!this.slots.some((slot) => slot.type === 'digit')) return;
+      this._boot = { loading: true, raf: 0, anims: [], cleanup: null };
+      if (this._nixie) this._bootTubes();
+      else this._bootDrums();
+    }
+
+    stopLoading() {
+      this._loadingPending = false;
+      if (this._boot?.loading) this._cancelBoot();
+      this.update(this.currentValue, true);
+    }
+
     /**
      * The once-per-page-load sequence. The aria-label already reads the final
      * value; reduced motion shows it instantly.
@@ -620,7 +646,7 @@
         let pending = 0;
         slots.forEach((slot, i) => {
           if (slot.locked) return;
-          if (t >= slot.lockAt) {
+          if (!boot.loading && t >= slot.lockAt) {
             slot.locked = true;
             if (final[i].lead) {
               // Fade to blank: let the normal transitions run.
@@ -679,14 +705,16 @@
         ribbon.style.transition = 'none';
         ribbon.style.transform = 'translateY(0%)';
 
-        const endY = -((total - 10 + digit) * 100) / total;
+        const endY = -((total - 10 + (boot.loading ? 0 : digit)) * 100) / total;
         const blur = '.032em';
         const spin = ribbon.animate(
           [
             { transform: 'translateY(0%)', filter: `blur(${blur})` },
             { transform: `translateY(${endY}%)`, filter: 'blur(0)' },
           ],
-          { duration: settleAt, easing: BOOT_DRUM_EASING, fill: 'forwards' },
+          boot.loading
+            ? { duration: 800, easing: 'linear', iterations: Infinity, delay: -i * 83 }
+            : { duration: settleAt, easing: BOOT_DRUM_EASING, fill: 'forwards' },
         );
         slot.animation = spin;
         boot.anims.push(spin);
