@@ -88,6 +88,7 @@
   }
 
   function needsDeferredInsights(data) {
+    if (data?.view === 'bill') return true;
     const deferred = deferredSections(data);
     return INSIGHTS_DEFER.some((section) => deferred.includes(section));
   }
@@ -424,7 +425,7 @@
   }
 
   function insightsSectionState(data, section) {
-    if (deferredSections(data).includes(section)) {
+    if (data?.view === 'bill' || deferredSections(data).includes(section)) {
       return deferredErrors.insights ? 'error' : 'loading';
     }
     return 'ready';
@@ -519,12 +520,14 @@
     return true;
   }
 
-  async function applyFullFallbackPayload(data, request, generation, etag) {
+  async function applyFullFallbackPayload(data, request, generation, etag, signal) {
+    const snapshotId = committedSnapshotId;
     const hasUsagePricing = applyUsagePricing(data, generation);
     if (!hasUsagePricing) {
       await fetchPricing(generation);
     }
-    if (!isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
+    if (signal?.aborted || !isCurrentUsageRequest(generation)
+      || !activeFilterMatches(request) || snapshotId !== committedSnapshotId) return;
     state.lastFetchAt = Date.now();
     if (!PageActivity.isActive()) {
       state.pendingRender = {
@@ -534,9 +537,11 @@
       return;
     }
     state.pendingRender = null;
+    const completesInitialBill = state.currentUsageData?.view === 'bill'
+      && sessionsView.scopeKey === sessionsScopeKey(request);
     renderUsagePayload(data, request, hasUsagePricing, false, etag || null, true);
     setupAutoRefresh();
-    refreshSessionsAfterUsage();
+    if (!completesInitialBill) refreshSessionsAfterUsage();
     if (insightsOpen && needsDeferredInsights(data)) {
       loadDeferredInsights(generation, request).catch((err) => console.error('Error loading Insights:', err));
     }
@@ -786,7 +791,7 @@
               });
             }
           } else {
-            await applyFullFallbackPayload(data, request, generation, result.etag || null);
+            await applyFullFallbackPayload(data, request, generation, result.etag || null, controller.signal);
           }
           return;
         } catch (err) {
@@ -825,28 +830,36 @@
     }
   }
 
+  function insightsSnapshotIsCurrent(fetchState) {
+    // In the bill's generation, only its details response can replace it before Insights completes.
+    return committedSnapshotId === fetchState.snapshotId
+      || (fetchState.startedFromBill && committedSnapshotId === fetchState.snapshotId + 1);
+  }
+
   async function loadDeferredInsights(generation, request) {
     if (!request || !isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
     if (!needsDeferredInsights(state.currentUsageData)) return;
     if (!window.DashboardApi || typeof window.DashboardApi.requestUsageStage !== 'function') return;
     const requestKey = usageValidatorKey(request);
     const snapshotId = committedSnapshotId;
+    const startedFromBill = state.currentUsageData.view === 'bill';
     if (
       insightsFetchState
       && insightsFetchState.generation === generation
       && insightsFetchState.key === requestKey
-      && insightsFetchState.snapshotId === snapshotId
+      && insightsSnapshotIsCurrent(insightsFetchState)
     ) {
       return;
     }
-    if (deferredErrors.insights) {
+    if (startedFromBill || deferredErrors.insights) {
       deferredErrors.insights = false;
       patchInsightsConsumers(state.currentUsageData, request);
     }
     if (insightsController) insightsController.abort();
     const controller = new AbortController();
     insightsController = controller;
-    insightsFetchState = { generation, key: requestKey, snapshotId };
+    const fetchState = { generation, key: requestKey, snapshotId, startedFromBill };
+    insightsFetchState = fetchState;
     try {
       const result = await window.DashboardApi.requestUsageStage(
         request.tool,
@@ -864,19 +877,27 @@
         || !insightsOpen
         || !isCurrentUsageRequest(generation)
         || !activeFilterMatches(request)
-        || snapshotId !== committedSnapshotId
+        || !insightsSnapshotIsCurrent(fetchState)
       ) {
         return;
       }
       if (result.status !== 'ok') return;
 
-      // The full Insights response supersedes an in-flight stage-2 heatmap fetch.
+      const data = result.data;
+      const canPatch = state.currentUsageData.view !== 'bill'
+        && billSubsetMatches(state.currentUsageData, data);
+      if (snapshotId !== committedSnapshotId && !canPatch) {
+        // Details committed a different snapshot. Fetch Insights for that snapshot.
+        insightsFetchState = null;
+        return loadDeferredInsights(generation, request);
+      }
+
+      // The full Insights response supersedes any in-flight details request.
       if (stage2Controller) {
         stage2Controller.abort();
         stage2Controller = null;
       }
-      const data = result.data;
-      if (billSubsetMatches(state.currentUsageData, data)) {
+      if (canPatch) {
         const needsHeatmap = deferredSections(state.currentUsageData).includes('heatmap');
         // A full response carries the heatmap; take it whenever present so the committed
         // (full) representation and ETag never outlive a stale calendar.
@@ -920,6 +941,7 @@
         }
         patchInsightsConsumers(patched, request, { sessionGroups: sessionGroupsChanged });
       } else {
+        // This full response now owns dashboard completion, even if Insights closes.
         await applyFullFallbackPayload(data, request, generation, result.etag || null);
       }
     } catch (err) {
@@ -928,7 +950,7 @@
         || (err && err.name === 'AbortError')
         || !isCurrentUsageRequest(generation)
         || !activeFilterMatches(request)
-        || snapshotId !== committedSnapshotId
+        || !insightsSnapshotIsCurrent(fetchState)
       ) {
         return;
       }
@@ -1180,6 +1202,7 @@
     updateMeter(data.summary || {}, data.analytics || {}, request, { immediate: true });
     updateSessionsBadgeFromSummary(data.summary || {});
     markUsageSynced(data.timezone || '');
+    refreshSessionsAfterUsage();
   }
 
   function renderUsagePayload(

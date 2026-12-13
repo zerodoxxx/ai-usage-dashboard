@@ -10,6 +10,7 @@ import threading
 import time
 import urllib.request
 import urllib.error
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
 import uvicorn
@@ -141,6 +142,7 @@ def _defer_usage_client(monkeypatch, calls: list[tuple[str, ...]]) -> TestClient
     monkeypatch.setattr(app_module, "refresh_pricing", lambda: None)
     real_key = app_module.usage_cache_key
     real_usage = app_module.get_tool_usage
+    now = datetime(2026, 6, 15, 12, tzinfo=timezone.utc)
 
     def fixed_minute(*args, **kwargs):
         key = real_key(*args, **kwargs)
@@ -148,14 +150,18 @@ def _defer_usage_client(monkeypatch, calls: list[tuple[str, ...]]) -> TestClient
 
     def get_tool_usage(tool, **kwargs):
         calls.append(tuple(sorted(kwargs.get("defer", ()))))
-        return real_usage(tool, **kwargs)
+        return real_usage(tool, now=now, **kwargs)
 
     monkeypatch.setattr(app_module, "usage_cache_key", fixed_minute)
     monkeypatch.setattr(app_module, "get_tool_usage", get_tool_usage)
-    write_usage_sessions("codex", [_make_session(
+    session = _make_session(
         "codex", "defer-1", "One", "gpt-6-luna",
         input_tokens=1_000, cached_tokens=0, output_tokens=100, reported_cost=0.5,
-    )])
+    )
+    timestamp = now - timedelta(days=1)
+    session.created_at = session.start_time = session.end_time = session.activity_at = timestamp
+    session.events[0].timestamp = timestamp
+    write_usage_sessions("codex", [session])
     return TestClient(app_module.app)
 
 
@@ -257,6 +263,7 @@ def test_month_bill_view_is_distinct_and_matches_summary(monkeypatch) -> None:
     assert bill.status_code == summary.status_code == 200
     assert bill.json()["view"] == "bill"
     assert bill.json()["summary"] == summary.json()["summary"]
+    assert bill.json()["analytics"]["monthly_projection_usd"] > 0
     for field in ("monthly_projection_usd", "projected_30d_usd", "projection_basis"):
         assert bill.json()["analytics"][field] == summary.json()["analytics"][field]
     assert "pricing" not in bill.json()
