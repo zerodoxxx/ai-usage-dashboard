@@ -218,6 +218,25 @@ class CompactUsageEvents(Sequence):
     def __len__(self) -> int:
         return self._count
 
+    def _coverage_totals(self, fallback: str) -> tuple[int, int, int]:
+        total = estimated = unknown = 0
+        positions = self._selection if self._selection is not None else range(self._count)
+        ints = self._ints
+        for position in positions:
+            offset = position * _INT_STRIDE
+            inputs = max(0, ints[offset])
+            if not inputs:
+                inputs = max(0, ints[offset + 1]) + max(0, ints[offset + 2])
+            tokens = inputs + max(0, ints[offset + 3]) + max(0, ints[offset + 6])
+            tokens = tokens or max(0, ints[offset + 5])
+            provenance = (ints[offset + 11] & _PROVENANCE_MASK) >> _PROVENANCE_SHIFT
+            if provenance == _PROVENANCE_ESTIMATED or (provenance == _PROVENANCE_NONE and fallback == "estimated"):
+                estimated += tokens
+            elif provenance == _PROVENANCE_UNKNOWN or (provenance == _PROVENANCE_NONE and fallback == "unknown"):
+                unknown += tokens
+            total += tokens
+        return total, estimated, unknown
+
     def select(self, positions: Iterable[int], placed: Mapping[int, str] | None = None) -> "CompactUsageEvents":
         """Return a view of the events at ``positions``, in that order.
 

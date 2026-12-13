@@ -81,6 +81,29 @@ def _await_writes() -> None:
     aggregator._MONTH_CACHE_WRITER.submit(lambda: None).result(timeout=5)
 
 
+def test_bill_only_restart_does_not_rewrite_matching_priced_cache(monkeypatch) -> None:
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
+    _write("priced-only")
+    probe = _PROBE.replace('defer=("comparison", "heatmap", "session_groups"), now=now,',
+                           'defer=("comparison", "heatmap", "session_groups"), now=now, _bill_only=True,')
+
+    def request():
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", probe, _NOW.isoformat(), "bill"],
+            check=True, capture_output=True, text=True, timeout=15,
+        )
+        return json.loads(result.stdout)
+
+    first = request()
+    cache_path, = Path(os.environ["XDG_CACHE_HOME"]).rglob("priced-month.cache")
+    original = cache_path.stat()
+    second = request()
+    assert first[0] == second[0]
+    assert second[2] == []
+    reused = cache_path.stat()
+    assert (reused.st_ino, reused.st_mtime_ns) == (original.st_ino, original.st_mtime_ns)
+
+
 def test_restarts_only_fetch_sessions_with_changed_markers(monkeypatch) -> None:
     monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
     _write("keep")

@@ -16,9 +16,9 @@
   const THEME_KEY = 'aiud.theme';
   const DEFAULT_TIME_RANGE = 'month';
   const DEFAULT_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
-  const STAGE2_HEATMAP_TIMEOUT_MS = 15000;
-  const STAGE2_HEATMAP_MAX_RETRIES = 2;
-  const STAGE2_HEATMAP_RETRY_DELAYS_MS = [1000, 2000];
+  const STAGE2_TIMEOUT_MS = 15000;
+  const STAGE2_MAX_RETRIES = 2;
+  const STAGE2_RETRY_DELAYS_MS = [1000, 2000];
 
   const RANGE_PHRASES = {
     all: 'all time',
@@ -88,6 +88,7 @@
   }
 
   function needsDeferredInsights(data) {
+    if (data?.view === 'bill') return true;
     const deferred = deferredSections(data);
     return INSIGHTS_DEFER.some((section) => deferred.includes(section));
   }
@@ -243,6 +244,7 @@
   const odometers = {
     totalCost: null,
   };
+  let initialMeterLoading = false;
 
   // DOM Elements cache
   const elements = {};
@@ -423,7 +425,7 @@
   }
 
   function insightsSectionState(data, section) {
-    if (deferredSections(data).includes(section)) {
+    if (data?.view === 'bill' || deferredSections(data).includes(section)) {
       return deferredErrors.insights ? 'error' : 'loading';
     }
     return 'ready';
@@ -518,12 +520,14 @@
     return true;
   }
 
-  async function applyFullFallbackPayload(data, request, generation, etag) {
+  async function applyFullFallbackPayload(data, request, generation, etag, signal) {
+    const snapshotId = committedSnapshotId;
     const hasUsagePricing = applyUsagePricing(data, generation);
     if (!hasUsagePricing) {
       await fetchPricing(generation);
     }
-    if (!isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
+    if (signal?.aborted || !isCurrentUsageRequest(generation)
+      || !activeFilterMatches(request) || snapshotId !== committedSnapshotId) return;
     state.lastFetchAt = Date.now();
     if (!PageActivity.isActive()) {
       state.pendingRender = {
@@ -533,9 +537,11 @@
       return;
     }
     state.pendingRender = null;
+    const completesInitialBill = state.currentUsageData?.view === 'bill'
+      && sessionsView.scopeKey === sessionsScopeKey(request);
     renderUsagePayload(data, request, hasUsagePricing, false, etag || null, true);
     setupAutoRefresh();
-    refreshSessionsAfterUsage();
+    if (!completesInitialBill) refreshSessionsAfterUsage();
     if (insightsOpen && needsDeferredInsights(data)) {
       loadDeferredInsights(generation, request).catch((err) => console.error('Error loading Insights:', err));
     }
@@ -560,7 +566,7 @@
     });
   }
 
-  async function requestStage2HeatmapAttempt(request, parentSignal) {
+  async function requestStage2UsageAttempt(request, parentSignal) {
     const attemptController = new AbortController();
     let timedOut = false;
     const onParentAbort = () => attemptController.abort();
@@ -573,7 +579,7 @@
       timedOut = true;
       attemptController.abort();
     }
-    const timeoutId = setTimeout(onStage2Timeout, STAGE2_HEATMAP_TIMEOUT_MS);
+    const timeoutId = setTimeout(onStage2Timeout, STAGE2_TIMEOUT_MS);
     try {
       const result = await window.DashboardApi.requestUsageStage(
         request.tool,
@@ -587,14 +593,14 @@
         },
       );
       if (result.status === 'aborted' && timedOut && !parentSignal.aborted) {
-        const err = new Error('Stage-2 heatmap request timed out');
+        const err = new Error('Dashboard details request timed out');
         err.isTimeout = true;
         throw err;
       }
       return result;
     } catch (err) {
       if (err && err.name === 'AbortError' && timedOut && !parentSignal.aborted) {
-        const timeoutErr = new Error('Stage-2 heatmap request timed out');
+        const timeoutErr = new Error('Dashboard details request timed out');
         timeoutErr.isTimeout = true;
         throw timeoutErr;
       }
@@ -716,31 +722,34 @@
     }
   }
 
-  async function runStage2Heatmap(generation, request) {
+  async function runStage2Usage(generation, request) {
     if (!isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
     if (!window.DashboardApi || typeof window.DashboardApi.requestUsageStage !== 'function') return;
     const snapshotId = committedSnapshotId;
+    const isBillView = state.currentUsageData?.view === 'bill';
+    if (!isBillView && !deferredSections(state.currentUsageData).includes('heatmap')) return;
     if (deferredErrors.heatmap && state.currentUsageData) {
       deferredErrors.heatmap = false;
       patchHeatmapConsumers(state.currentUsageData, request);
     }
     if (stage2Controller) stage2Controller.abort();
+    if (isBillView) setBillModelStatus('Loading models…');
     const controller = new AbortController();
     stage2Controller = controller;
     let lastError = null;
     try {
-      for (let attempt = 0; attempt <= STAGE2_HEATMAP_MAX_RETRIES; attempt += 1) {
+      for (let attempt = 0; attempt <= STAGE2_MAX_RETRIES; attempt += 1) {
         if (controller.signal.aborted || !isCurrentUsageRequest(generation) || !activeFilterMatches(request) || snapshotId !== committedSnapshotId) return;
-        if (!state.currentUsageData || !deferredSections(state.currentUsageData).includes('heatmap')) return;
+        if (!isBillView && !deferredSections(state.currentUsageData).includes('heatmap')) return;
 
         try {
-          const result = await requestStage2HeatmapAttempt(request, controller.signal);
+          const result = await requestStage2UsageAttempt(request, controller.signal);
           if (controller.signal.aborted || !isCurrentUsageRequest(generation) || !activeFilterMatches(request) || snapshotId !== committedSnapshotId) return;
-          if (result.status === 'aborted' || result.status !== 'ok') return;
-          if (!state.currentUsageData || !deferredSections(state.currentUsageData).includes('heatmap')) return;
+          if (result.status !== 'ok') return;
+          if (!isBillView && !deferredSections(state.currentUsageData).includes('heatmap')) return;
 
           const data = result.data;
-          if (billSubsetMatches(state.currentUsageData, data)) {
+          if (!isBillView && billSubsetMatches(state.currentUsageData, data)) {
             const patched = {
               ...state.currentUsageData,
               heatmap_daily: data.heatmap_daily,
@@ -782,7 +791,7 @@
               });
             }
           } else {
-            await applyFullFallbackPayload(data, request, generation, result.etag || null);
+            await applyFullFallbackPayload(data, request, generation, result.etag || null, controller.signal);
           }
           return;
         } catch (err) {
@@ -796,9 +805,9 @@
             return;
           }
           lastError = err;
-          if (attempt < STAGE2_HEATMAP_MAX_RETRIES) {
-            const delay = STAGE2_HEATMAP_RETRY_DELAYS_MS[attempt]
-              ?? STAGE2_HEATMAP_RETRY_DELAYS_MS[STAGE2_HEATMAP_RETRY_DELAYS_MS.length - 1];
+          if (attempt < STAGE2_MAX_RETRIES) {
+            const delay = STAGE2_RETRY_DELAYS_MS[attempt]
+              ?? STAGE2_RETRY_DELAYS_MS[STAGE2_RETRY_DELAYS_MS.length - 1];
             const shouldContinue = await waitForRetry(delay, controller.signal);
             if (!shouldContinue) return;
           }
@@ -806,6 +815,13 @@
       }
 
       if (controller.signal.aborted || !isCurrentUsageRequest(generation) || !activeFilterMatches(request) || snapshotId !== committedSnapshotId) return;
+      if (isBillView) {
+        console.warn('Failed to fetch dashboard details:', lastError);
+        setBillModelStatus('Models unavailable');
+        setSyncState('error');
+        window.DashboardUtils.showToast("Couldn't load dashboard details. Refresh to retry.", 'error');
+        return;
+      }
       console.warn('Failed to fetch stage-2 heatmap:', lastError);
       deferredErrors.heatmap = true;
       if (state.currentUsageData) patchHeatmapConsumers(state.currentUsageData, request);
@@ -814,28 +830,36 @@
     }
   }
 
+  function insightsSnapshotIsCurrent(fetchState) {
+    // In the bill's generation, only its details response can replace it before Insights completes.
+    return committedSnapshotId === fetchState.snapshotId
+      || (fetchState.startedFromBill && committedSnapshotId === fetchState.snapshotId + 1);
+  }
+
   async function loadDeferredInsights(generation, request) {
     if (!request || !isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
     if (!needsDeferredInsights(state.currentUsageData)) return;
     if (!window.DashboardApi || typeof window.DashboardApi.requestUsageStage !== 'function') return;
     const requestKey = usageValidatorKey(request);
     const snapshotId = committedSnapshotId;
+    const startedFromBill = state.currentUsageData.view === 'bill';
     if (
       insightsFetchState
       && insightsFetchState.generation === generation
       && insightsFetchState.key === requestKey
-      && insightsFetchState.snapshotId === snapshotId
+      && insightsSnapshotIsCurrent(insightsFetchState)
     ) {
       return;
     }
-    if (deferredErrors.insights) {
+    if (startedFromBill || deferredErrors.insights) {
       deferredErrors.insights = false;
       patchInsightsConsumers(state.currentUsageData, request);
     }
     if (insightsController) insightsController.abort();
     const controller = new AbortController();
     insightsController = controller;
-    insightsFetchState = { generation, key: requestKey, snapshotId };
+    const fetchState = { generation, key: requestKey, snapshotId, startedFromBill };
+    insightsFetchState = fetchState;
     try {
       const result = await window.DashboardApi.requestUsageStage(
         request.tool,
@@ -853,19 +877,27 @@
         || !insightsOpen
         || !isCurrentUsageRequest(generation)
         || !activeFilterMatches(request)
-        || snapshotId !== committedSnapshotId
+        || !insightsSnapshotIsCurrent(fetchState)
       ) {
         return;
       }
       if (result.status !== 'ok') return;
 
-      // The full Insights response supersedes an in-flight stage-2 heatmap fetch.
+      const data = result.data;
+      const canPatch = state.currentUsageData.view !== 'bill'
+        && billSubsetMatches(state.currentUsageData, data);
+      if (snapshotId !== committedSnapshotId && !canPatch) {
+        // Details committed a different snapshot. Fetch Insights for that snapshot.
+        insightsFetchState = null;
+        return loadDeferredInsights(generation, request);
+      }
+
+      // The full Insights response supersedes any in-flight details request.
       if (stage2Controller) {
         stage2Controller.abort();
         stage2Controller = null;
       }
-      const data = result.data;
-      if (billSubsetMatches(state.currentUsageData, data)) {
+      if (canPatch) {
         const needsHeatmap = deferredSections(state.currentUsageData).includes('heatmap');
         // A full response carries the heatmap; take it whenever present so the committed
         // (full) representation and ETag never outlive a stale calendar.
@@ -909,6 +941,7 @@
         }
         patchInsightsConsumers(patched, request, { sessionGroups: sessionGroupsChanged });
       } else {
+        // This full response now owns dashboard completion, even if Insights closes.
         await applyFullFallbackPayload(data, request, generation, result.etag || null);
       }
     } catch (err) {
@@ -917,7 +950,7 @@
         || (err && err.name === 'AbortError')
         || !isCurrentUsageRequest(generation)
         || !activeFilterMatches(request)
-        || snapshotId !== committedSnapshotId
+        || !insightsSnapshotIsCurrent(fetchState)
       ) {
         return;
       }
@@ -956,15 +989,15 @@
     }
   }
 
-  /** Start any deferred Insights and stage-2 heatmap fetches still missing from data. */
+  /** Start any deferred usage sections still missing from data. */
   function loadDeferredSections(data, generation, request) {
     const remaining = deferredSections(data);
     if (insightsOpen && needsDeferredInsights(data)) {
       loadDeferredInsights(generation, request)
         .catch((err) => console.error('Error loading Insights:', err));
     }
-    if (remaining.includes('heatmap')) {
-      return runStage2Heatmap(generation, request);
+    if (data.view === 'bill' || remaining.includes('heatmap')) {
+      return runStage2Usage(generation, request);
     }
     return Promise.resolve();
   }
@@ -972,7 +1005,7 @@
   /**
    * A failed or skipped poll leaves any in-flight deferred fetch on a stale generation (its
    * response is discarded). Relaunch whatever the committed data still lacks, under the
-   * current generation. loadDeferredInsights/runStage2Heatmap abort and replace older
+   * current generation. loadDeferredInsights/runStage2Usage abort and replace older
    * requests, so at most one of each stays in flight.
    */
   function resumeDeferredSections(generation) {
@@ -999,6 +1032,10 @@
       return;
     }
     if (isUserInitiated) {
+      if (initialMeterLoading) {
+        odometers.totalCost.stopLoading();
+        initialMeterLoading = false;
+      }
       state.pendingRender = null;
       abortSecondaryUsageRequests();
     }
@@ -1026,9 +1063,29 @@
       refreshIcon.classList.add('spin');
     }
     setSyncState('loading');
+    if (state.currentUsageData?.view === 'bill') setBillModelStatus('Loading models…');
 
     try {
-      const result = await window.DashboardApi.requestUsage(
+      let result;
+      if (generation === 1 && !isUserInitiated && !isPoll
+        && request.tool === 'all' && request.timeRange === DEFAULT_TIME_RANGE
+        && typeof window.DashboardApi.requestMonthBill === 'function') {
+        try {
+          result = await window.DashboardApi.requestMonthBill();
+        } catch {
+          // Pages left open during a server downgrade can still request the staged summary.
+        }
+        if (!isCurrentUsageRequest(generation)) return;
+        if (result?.status === 'ok' && result.data.view === 'bill') {
+          renderMonthBill(result.data, request);
+          setupAutoRefresh();
+          loadDeferredSections(result.data, generation, request)
+            .catch((err) => console.error('Error fetching deferred usage sections:', err));
+          return;
+        }
+      }
+
+      result ??= await window.DashboardApi.requestUsage(
         request.tool,
         request.timeRange,
         isUserInitiated,
@@ -1069,6 +1126,10 @@
         return;
       }
       if (result.status !== 'ok') {
+        if (initialMeterLoading) {
+          odometers.totalCost.stopLoading();
+          initialMeterLoading = false;
+        }
         // 'skipped' (background poll while fetching) or 'aborted'
         // (superseded by a newer user-initiated fetch): silently exit.
         resumeDeferredSections(generation);
@@ -1106,6 +1167,10 @@
         .catch((err) => console.error('Error fetching deferred usage sections:', err));
     } catch (err) {
       if (!isCurrentUsageRequest(generation)) return;
+      if (initialMeterLoading) {
+        odometers.totalCost.stopLoading();
+        initialMeterLoading = false;
+      }
       console.warn('Failed to fetch usage metrics:', err);
       // Keep the pricing badge useful on first launch if usage itself failed.
       if (!state.pricingData) await fetchPricing(generation);
@@ -1121,6 +1186,24 @@
     }
   }
 
+  function setBillModelStatus(message) {
+    for (const element of [elements.modelsCountBadge, elements.cardHaikuSubtext]) {
+      if (element) element.textContent = message;
+    }
+  }
+
+  function renderMonthBill(data, request) {
+    state.lastFetchAt = Date.now();
+    state.appliedRequest = request;
+    state.currentUsageData = data;
+    committedSnapshotId += 1;
+    resetSessionsScopeIfChanged(request);
+    updateStoreHealth(data.store);
+    updateMeter(data.summary || {}, data.analytics || {}, request, { immediate: true });
+    updateSessionsBadgeFromSummary(data.summary || {});
+    markUsageSynced(data.timezone || '');
+    refreshSessionsAfterUsage();
+  }
 
   function renderUsagePayload(
     data,
@@ -1152,13 +1235,17 @@
       return;
     }
 
+    const initialBill = state.currentUsageData?.view === 'bill' ? state.currentUsageData : null;
     lastUsageRender = null;
     committedUsage = null;
     committedSnapshotId += 1;
     state.currentUsageData = data;
 
     // Update UI components
-    updateMeter(data.summary || {}, data.analytics || {}, request, ctx);
+    updateMeter(data.summary || {}, data.analytics || {}, request, {
+      boot: ctx.boot && !initialBill,
+      previousSummary: initialBill?.summary,
+    });
     markUsageSynced(data.timezone || '');
     window.DashboardAnalytics.updateAnalytics(
       data.analytics || {},
@@ -1495,7 +1582,7 @@
    * Update the drum register and the four readout rows. Only the register rolls;
    * the readout values are plain text.
    */
-  function updateMeter(summary, analytics, request, ctx) {
+  function updateMeter(summary, analytics, request, { boot = false, immediate = false, previousSummary } = {}) {
     const totals = summary && typeof summary === 'object' ? summary : {};
     const details = analytics && typeof analytics === 'object' ? analytics : {};
     const { formatUsd, formatRate, formatInt, formatCompactSig } = window.DashboardUtils;
@@ -1535,8 +1622,14 @@
     if (elements.meterLabel) {
       elements.meterLabel.textContent = `API value, ${describeRange(request.timeRange, request.start, request.end)}`;
     }
-    if (odometers.totalCost) {
-      if (ctx && ctx.boot) {
+    const previousCost = previousSummary
+      ? num(previousSummary.cost_cached_usd ?? previousSummary.total_cost_usd)
+      : null;
+    if (odometers.totalCost && previousCost !== totalCost) {
+      if (immediate || initialMeterLoading) {
+        odometers.totalCost.update(totalCost, true);
+        initialMeterLoading = false;
+      } else if (boot) {
         if (typeof odometers.totalCost.boot === 'function') odometers.totalCost.boot(totalCost);
         else odometers.totalCost.update(totalCost);
       } else {
@@ -2294,6 +2387,7 @@
 
     elements.modelLedger = document.getElementById('model-ledger');
     elements.modelsCountBadge = document.getElementById('models-count-badge');
+    elements.cardHaikuSubtext = document.getElementById('card-haiku-subtext');
     elements.pricingStatus = document.getElementById('pricing-status');
     elements.modelsTableBody = document.getElementById('models-table-body');
 
@@ -2314,6 +2408,10 @@
     cacheElements();
     initOdometers();
     setupTheme();
+    if (typeof odometers.totalCost?.startLoading === 'function') {
+      odometers.totalCost.startLoading();
+      initialMeterLoading = true;
+    }
     setupEventListeners();
 
     // Usage includes the matching pricing catalog on current servers.

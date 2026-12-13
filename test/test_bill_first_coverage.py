@@ -257,6 +257,105 @@ _CLOCK_CASES = [
 ]
 
 
+@pytest.mark.parametrize("with_usage", [False, True])
+@pytest.mark.parametrize(("_label", "now", "tz_name"), _CLOCK_CASES)
+def test_bill_only_matches_month_summary_without_building_history(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, with_usage: bool,
+    _label: str, now: datetime, tz_name: str,
+) -> None:
+    db_path = tmp_path / "bill-only.db"
+    monkeypatch.setenv("AI_USAGE_DB_PATH", str(db_path))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    _freeze_clock(monkeypatch, now, tz_name)
+    if with_usage:
+        _seed_parity_fixture(db_path, now)
+        usage = TokenUsage(input_tokens=100, output_tokens=10)
+        write_usage_sessions("codex", [
+            UsageSession(
+                id="unknown-model", tool="codex", model="unknown-bill-model",
+                created_at=now, activity_at=now, usage=usage,
+                events=[UsageEvent(timestamp=now, model="unknown-bill-model", usage=usage)],
+                call_count=1,
+            ),
+            UsageSession(
+                id="reported-unknown", tool="codex", model="reported-unknown-model",
+                created_at=now, activity_at=now, usage=usage,
+                cost=CostEstimate(cached_usd=1, uncached_usd=1, savings_usd=0, reported_usd=1, source="reported"),
+                events=[UsageEvent(timestamp=now, model="reported-unknown-model", usage=usage,
+                                   cost=CostEstimate(cached_usd=1, uncached_usd=1, savings_usd=0,
+                                                     reported_usd=1, source="reported"))],
+                call_count=1,
+            ),
+            UsageSession(
+                id="mixed-unpriced", tool="codex", model="unknown-bill-model",
+                created_at=now, activity_at=now,
+                usage=TokenUsage(input_tokens=200, output_tokens=20),
+                events=[
+                    UsageEvent(timestamp=now, model="reported-unknown-model", usage=usage,
+                               cost=CostEstimate(cached_usd=1, uncached_usd=1, savings_usd=0,
+                                                 reported_usd=1, source="reported")),
+                    UsageEvent(timestamp=None, model="unknown-bill-model", usage=usage),
+                ],
+                call_count=2,
+            ),
+            UsageSession(
+                id="untimed-unpriced", tool="codex", model="untimed-unknown-model",
+                created_at=now, activity_at=now, usage=usage,
+                events=[UsageEvent(timestamp=None, model="other-unknown-model", usage=usage)],
+                call_count=1,
+            ),
+        ], db_path)
+    else:
+        write_usage_sessions("codex", [], db_path)
+
+    options = dict(time_range="month", include_sessions=False, include_cost_breakdown=True,
+                   defer=("comparison", "heatmap", "session_groups"), now=now)
+    expected = aggregator.get_tool_usage("all", **options)
+    aggregator._SESSION_CACHE.clear()
+    aggregator._SESSION_ENTRY_CACHE.clear()
+    for name in ("_aggregate_usage_history", "_aggregate_models", "_build_heatmap_daily", "_session_model_contributions"):
+        monkeypatch.setattr(aggregator, name, Mock(side_effect=AssertionError(name)))
+    bill = aggregator.get_tool_usage("all", _bill_only=True, **options)
+    assert set(bill) == {"view", "tool", "time_range", "timezone", "summary", "analytics", "store"}
+    assert bill["view"] == "bill"
+    assert bill["summary"] == expected["summary"]
+    assert bill["store"] == expected["store"]
+    for key in ("monthly_projection_usd", "projected_30d_usd", "projection_basis"):
+        assert bill["analytics"][key] == expected["analytics"][key]
+
+
+def test_month_bill_reuses_window_until_membership_changes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    now = datetime(2026, 3, 15, 12, tzinfo=timezone.utc)
+    db_path = tmp_path / "bill-window.db"
+    monkeypatch.setenv("AI_USAGE_DB_PATH", str(db_path))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    _freeze_clock(monkeypatch, now, "UTC")
+    _seed_parity_fixture(db_path, now)
+    options = dict(time_range="month", include_sessions=False, include_cost_breakdown=True,
+                   defer=("comparison", "heatmap", "session_groups"))
+    future = now + timedelta(days=6)
+    expected = aggregator.get_tool_usage("all", now=now, **options)
+    expected_future = aggregator.get_tool_usage("all", now=future, **options)
+    aggregator._SESSION_CACHE.clear()
+    aggregator._SESSION_ENTRY_CACHE.clear()
+    sliced = Mock(wraps=aggregator._slice_session)
+    monkeypatch.setattr(aggregator, "_slice_session", sliced)
+
+    first = aggregator.get_tool_usage("all", now=now, _bill_only=True, **options)
+    assert first["summary"] == expected["summary"]
+    count = sliced.call_count
+    assert count > 0
+    first["summary"]["total_tokens"] = -1
+    second = aggregator.get_tool_usage("all", now=now + timedelta(hours=1), _bill_only=True, **options)
+    assert sliced.call_count == count
+    assert second["summary"] == expected["summary"]
+    assert second["analytics"]["monthly_projection_usd"] != first["analytics"]["monthly_projection_usd"]
+
+    updated = aggregator.get_tool_usage("all", now=future, _bill_only=True, **options)
+    assert sliced.call_count > count
+    assert updated["summary"] == expected_future["summary"]
+
+
 @pytest.mark.parametrize(("label", "clock_dt", "tz_name"), _CLOCK_CASES, ids=[c[0] for c in _CLOCK_CASES])
 def test_bounded_reads_parity_matrix(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, label: str, clock_dt: datetime, tz_name: str) -> None:
     db_path = tmp_path / f"{label}.db"
@@ -466,6 +565,44 @@ def test_month_history_reused_for_wider_heatmap_and_comparison(
     assert with_heatmap == month(("comparison",))
     aggregator._SESSION_CACHE.clear()
     assert with_comparison == month()
+
+
+@pytest.mark.parametrize("change", ("write", "day"))
+def test_heatmap_reused_when_month_comparison_widens_coverage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change: str,
+) -> None:
+    now = datetime(2026, 3, 15, 12, tzinfo=timezone.utc)
+    db_path = tmp_path / "heatmap-stages.db"
+    monkeypatch.setenv("AI_USAGE_DB_PATH", str(db_path))
+    _seed_parity_fixture(db_path, now)
+    _freeze_clock(monkeypatch, now, "UTC")
+    build = Mock(wraps=aggregator._build_heatmap_daily)
+    monkeypatch.setattr(aggregator, "_build_heatmap_daily", build)
+
+    def month(defer=()):
+        return aggregator.get_tool_usage(
+            "all", time_range="month", include_sessions=False,
+            include_cost_breakdown=True, defer=defer, now=now,
+        )
+
+    calendar = month(("comparison", "session_groups"))
+    insights = month()
+    for key in ("heatmap_daily", "heatmap_by_model", "heatmap_by_tool"):
+        assert calendar[key] == insights[key]
+    assert build.call_count == 1
+
+    if change == "write":
+        write_usage_sessions("codex", [
+            UsageSession(
+                id="added", tool="codex", model="gpt-6-luna", activity_at=now,
+                usage=TokenUsage(input_tokens=100), call_count=1,
+            ),
+        ], db_path)
+    else:
+        now += timedelta(days=1)
+    updated = month(("comparison", "session_groups"))
+    assert build.call_count == 2
+    assert updated["heatmap_daily"] != calendar["heatmap_daily"]
 
 
 @pytest.mark.parametrize("change", ("write", "future-event", "month-rollover"))
