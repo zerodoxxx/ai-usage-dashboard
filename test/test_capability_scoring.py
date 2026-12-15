@@ -69,6 +69,18 @@ def test_thresholds_use_nine_decimal_rounding():
     assert score(frontier=4.9999999996)['caveats']
 
 
+def test_half_values_round_like_guide_for_losses_and_gap():
+    source = Evidence(intelligence=1.2345678905, frontiercode=1.2345678905, terminalbench=0)
+    destination = Evidence(intelligence=0, frontiercode=0, terminalbench=0)
+    result = score_capability(source, destination, 100, 1)
+    assert result['intelligence_loss'] == 1.234567891
+    assert result['frontiercode_loss'] == 1.234567891
+
+    source = Evidence(frontiercode=1.234567890, terminalbench=1.234567891)
+    result = score_capability(source, destination, 100, 0.5)
+    assert result['coding_gap'] == 1.234567891
+
+
 def test_credit_tie_tolerance():
     assert score(intelligence=3, frontier=4.75, terminal=4.75)['limiting_factor'] == 'both'
     assert score(intelligence=3, frontier=4.750000005, terminal=4.750000005)['limiting_factor'] == 'both'

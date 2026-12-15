@@ -12,16 +12,22 @@ class CapabilityEvidence(Protocol):
     cost_per_task: float
 
 
+def _round_score(value: float) -> float:
+    scaled = value * 1e9
+    whole = int(scaled)
+    return (whole + (scaled - whole >= 0.5)) / 1e9
+
+
 def score_capability(
     source: CapabilityEvidence,
     destination: CapabilityEvidence,
     baseline: float,
     weight: float,
 ) -> dict:
-    intelligence_loss = round(max(0.0, source.intelligence - destination.intelligence), 9)
-    frontiercode_loss = round(max(0.0, source.frontiercode - destination.frontiercode), 9)
-    terminalbench_loss = round(max(0.0, source.terminalbench - destination.terminalbench), 9)
-    coding_gap = round(weight * frontiercode_loss + (1 - weight) * terminalbench_loss, 9)
+    intelligence_loss = _round_score(max(0.0, source.intelligence - destination.intelligence))
+    frontiercode_loss = _round_score(max(0.0, source.frontiercode - destination.frontiercode))
+    terminalbench_loss = _round_score(max(0.0, source.terminalbench - destination.terminalbench))
+    coding_gap = _round_score(weight * frontiercode_loss + (1 - weight) * terminalbench_loss)
 
     intelligence_credit = max(0.0, 1 - (intelligence_loss / 6) ** 2)
     coding_credit = max(0.0, min(1.0, (10 - coding_gap) / 7))
