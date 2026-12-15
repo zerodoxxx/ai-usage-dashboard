@@ -28,6 +28,34 @@ def _identity(value: str) -> str:
     return _MODEL_ALIASES.get(identity, identity)
 
 
+def _model_identity(provider: str, model: str, *, strict: bool = False) -> str:
+    identity = _identity(model)
+    if provider == "claude":
+        match = re.fullmatch(r"(claude (?:opus|sonnet|haiku) \d+(?: \d+)?) (\d{8})", identity)
+        if match:
+            try:
+                date.fromisoformat(match.group(2))
+            except ValueError:
+                if strict:
+                    raise
+            else:
+                return match.group(1)
+    return identity
+
+
+class _DuplicateKey(ValueError):
+    pass
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateKey
+        result[key] = value
+    return result
+
+
 def _has_explicit_generation(provider: str, identity: str) -> bool:
     if re.search(r"[a-z]", identity) and any(part.isdecimal() for part in identity.split()):
         return True
@@ -63,11 +91,12 @@ class Snapshot:
     _rows: dict[tuple[str, str, str], Evidence] = field(default_factory=dict)
 
     def lookup(self, provider: str, model: str, effort: str) -> Evidence | None:
-        return self._rows.get((_PROVIDERS.get(provider.casefold(), ""), _identity(model), effort.casefold()))
+        normalized_provider = _PROVIDERS.get(provider.casefold(), "")
+        return self._rows.get((normalized_provider, _model_identity(normalized_provider, model), effort.casefold()))
 
     def efforts(self, provider: str, model: str) -> list[str]:
         normalized_provider = _PROVIDERS.get(provider.casefold(), "")
-        identity = _identity(model)
+        identity = _model_identity(normalized_provider, model)
         return [effort for effort in _EFFORTS if (normalized_provider, identity, effort) in self._rows]
 
 
@@ -106,7 +135,7 @@ def _parse(data: Any) -> Snapshot:
             raise ValueError
         provider = _PROVIDERS.get(provider.casefold())
         effort = effort.casefold()
-        identity = _identity(model)
+        identity = _model_identity(provider or "", model, strict=True)
         if provider is None or effort not in _EFFORTS or not _has_explicit_generation(provider, identity):
             raise ValueError
         entry = Evidence(
@@ -133,8 +162,10 @@ def load_snapshot(path: Path | None = None) -> Snapshot:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
                 return Snapshot(reason="snapshot_invalid")
-            return _parse(json.load(handle))
+            return _parse(json.load(handle, object_pairs_hook=_unique_object))
     except OSError:
         return Snapshot(reason="snapshot_unavailable")
+    except _DuplicateKey:
+        return Snapshot(reason="snapshot_ambiguous")
     except (ValueError, TypeError, OverflowError, UnicodeError, RecursionError):
         return Snapshot(reason="snapshot_invalid")

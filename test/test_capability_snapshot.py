@@ -43,6 +43,34 @@ def test_duplicate_normalized_identity_is_ambiguous(tmp_path, snapshot_data):
     assert load_snapshot(write_snapshot(tmp_path / "scores.json", snapshot_data)).reason == "snapshot_ambiguous"
 
 
+def test_dated_claude_generation_matches_exact_snapshot(tmp_path, snapshot_data):
+    snapshot_data["rows"][0]["model"] = "Claude Haiku 4.5"
+    snapshot = load_snapshot(write_snapshot(tmp_path / "scores.json", snapshot_data))
+    assert snapshot.lookup("claude", "claude-haiku-4-5-20251001", "high").model == "Claude Haiku 4.5"
+    assert snapshot.efforts("anthropic", "claude-haiku-4-5-20251001") == ["high"]
+    assert snapshot.lookup("claude", "claude-haiku-4-6-20251001", "high") is None
+    assert snapshot.lookup("claude", "claude-haiku-4-5-20250230", "high") is None
+    assert snapshot.lookup("claude", "claude-haiku-4-5-future", "high") is None
+    assert snapshot.lookup("codex", "claude-haiku-4-5-20251001", "high") is None
+
+
+def test_dated_claude_alias_rows_are_ambiguous(tmp_path, snapshot_data):
+    snapshot_data["rows"].append({**snapshot_data["rows"][0], "model": "claude-opus-5-5-20260922"})
+    assert load_snapshot(write_snapshot(tmp_path / "scores.json", snapshot_data)).reason == "snapshot_ambiguous"
+
+
+def test_invalid_dated_claude_row_is_rejected(tmp_path, snapshot_data):
+    snapshot_data["rows"][0]["model"] = "claude-haiku-4-5-20250230"
+    assert load_snapshot(write_snapshot(tmp_path / "scores.json", snapshot_data)).reason == "snapshot_invalid"
+
+
+def test_duplicate_json_object_keys_are_ambiguous(tmp_path, snapshot_data):
+    path = write_snapshot(tmp_path / "scores.json", snapshot_data)
+    content = path.read_text(encoding="utf-8").replace('"intelligence": 50', '"intelligence": 49, "intelligence": 50')
+    path.write_text(content, encoding="utf-8")
+    assert load_snapshot(path).reason == "snapshot_ambiguous"
+
+
 def test_fuzzy_pricing_does_not_supply_benchmark_identity(tmp_path, snapshot_data):
     assert PRICING_CATALOG.resolve("claude-opus-5-7", "claude").status == "known"
     snapshot = load_snapshot(write_snapshot(tmp_path / "scores.json", snapshot_data))
