@@ -44,9 +44,8 @@
 
   const ESTIMATE_FALLBACK_REASONS = {
     no_data: 'Task-cost benchmark data is unavailable.',
-    unmatched: 'Selected model pair could not be matched to Artificial Analysis benchmarks.',
-    unpriced: 'Artificial Analysis benchmark lacks cost-per-task pricing for the selected model pair.',
-    mixed_effort: 'Could not match a unique reasoning effort for both models.',
+    unmatched: 'A unique High reasoning benchmark is unavailable for one or both models.',
+    unpriced: 'The source model has no API rate for this usage.',
   };
 
   const EXCLUDED_REASON_LABELS = {
@@ -613,7 +612,7 @@
       const simulatedUsd = formatUsdSmart(routed.simulated_cost_usd || 0);
       const formulaPart = hasCosts
         ? `${escapeHtml(srcName)} (${escapeHtml(srcCpt)}/task) → ${escapeHtml(destName)} (${escapeHtml(destCpt)}/task)<br>API cost ${escapeHtml(baselineUsd)} × (${escapeHtml(destCpt)} / ${escapeHtml(srcCpt)}) ≈ ${escapeHtml(simulatedUsd)}`
-        : `${escapeHtml(srcName)} → ${escapeHtml(destName)}<br>Estimated separately for each reasoning effort. API cost ${escapeHtml(baselineUsd)} → ${escapeHtml(simulatedUsd)}`;
+        : `${escapeHtml(srcName)} → ${escapeHtml(destName)}<br>API cost ${escapeHtml(baselineUsd)} → ${escapeHtml(simulatedUsd)}`;
       const hasTasks = estimate.estimated_tasks !== null
         && estimate.estimated_tasks !== undefined
         && Number.isFinite(Number(estimate.estimated_tasks));

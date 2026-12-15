@@ -116,7 +116,7 @@ The prompt hides the key and saves it in the owner-only file `~/.config/ai-usage
 
 When the simulator is first opened, the server uses the key to fetch the paginated benchmark catalog. It sends no usage data to Artificial Analysis. The private catalog cache is stored at `${XDG_CACHE_HOME:-$HOME/.cache}/ai-usage-dashboard/aa-task-costs.json` for seven days. Stale data remains available while a refresh runs in the background. The dashboard credits Artificial Analysis as the source and does not redistribute its data. See the [API documentation](https://artificialanalysis.ai/data-api/docs) and [access terms](https://artificialanalysis.ai/data-api) for details.
 
-If a key or compatible benchmark data is unavailable, the simulator falls back to estimating with the observed tokens and target model rates.
+For every model pair, the simulator uses the High reasoning effort cost per task for both models, regardless of recorded session effort. If a key or usable snapshot is unavailable, or either model lacks a unique High benchmark, the simulator falls back to estimating with the observed tokens and target model rates. It does not substitute an unspecified effort benchmark.
 
 ## Data sources
 

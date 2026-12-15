@@ -1124,7 +1124,7 @@ async function scenarioTaskCostAndBenchmarkStates() {
       method: 'task',
       reason: null,
       source_name: 'Opus <script>4.6 (High)',
-      destination_name: 'Sonnet 4.6 (Medium)',
+      destination_name: 'Sonnet 4.6 (High)',
       source_cost_per_task: 0.06,
       destination_cost_per_task: 0.02,
       estimated_tasks: 200,
@@ -1135,11 +1135,11 @@ async function scenarioTaskCostAndBenchmarkStates() {
   const taskHtml = h.elements['routing-sim-results'].innerHTML;
   assert.match(taskHtml, /Task cost/);
   assert.match(taskHtml, /Stale/);
-  assert.match(taskHtml, /Opus &lt;script&gt;4\.6 \(High\) \(\$0\.060\/task\) → Sonnet 4\.6 \(Medium\) \(\$0\.020\/task\)/);
+  assert.match(taskHtml, /Opus &lt;script&gt;4\.6 \(High\) \(\$0\.060\/task\) → Sonnet 4\.6 \(High\) \(\$0\.020\/task\)/);
   assert.match(taskHtml, /API cost \$12\.00 × \(\$0\.020 \/ \$0\.060\) ≈ \$4\.00/);
   assert.match(taskHtml, /~200 benchmark-equivalent tasks/);
   assert.match(taskHtml, /at source API rates/);
-  assert.match(taskHtml, /Routed \$4\.00 at Sonnet 4\.6 \(Medium\) cost per task/);
+  assert.match(taskHtml, /Routed \$4\.00 at Sonnet 4\.6 \(High\) cost per task/);
   assert.match(taskHtml, /href="https:\/\/artificialanalysis\.ai\/"/);
   assert.doesNotMatch(taskHtml, /<script>4\.6/);
   assert.doesNotMatch(taskHtml, /at Claude Sonnet 4\.6 rates/);
@@ -1228,7 +1228,7 @@ async function scenarioTaskCostAndBenchmarkStates() {
       method: 'task',
       reason: null,
       source_name: 'Claude Opus 4.6 (High)',
-      destination_name: 'Claude Sonnet 4.6',
+      destination_name: 'Claude Sonnet 4.6 (High)',
       source_cost_per_task: 0.2,
       destination_cost_per_task: 0.05,
       estimated_tasks: 0.004,
@@ -1332,7 +1332,7 @@ async function scenarioTaskCostAndBenchmarkStates() {
 
   const fallbackHtml = h.elements['routing-sim-results'].innerHTML;
   assert.match(fallbackHtml, /Same-token fallback/);
-  assert.match(fallbackHtml, /could not be matched to Artificial Analysis benchmarks/);
+  assert.match(fallbackHtml, /A unique High reasoning benchmark is unavailable for one or both models/);
   assert.doesNotMatch(fallbackHtml, /href="https:\/\/artificialanalysis\.ai\/"/);
   assert.equal(h.elements['routing-sim-benchmark-note'].hidden, false);
   assert.match(h.elements['routing-sim-benchmark-note'].innerHTML, /Key invalid/);
@@ -1551,7 +1551,7 @@ def test_index_html_has_accessible_routing_simulator() -> None:
     assert html.index('src="/static/js/routing-simulator-loader.js"') < html.index('src="/static/js/dashboard.js"')
 
     assumptions = html.split('id="routing-sim-assumptions"', 1)[1].split("</p>", 1)[0].lower()
-    for keyword in ("configuration stay unchanged", "cache", "attempts", "quality", "retry"):
+    for keyword in ("configuration stay unchanged", "cache", "attempts", "quality", "retry", "high reasoning benchmarks for both models", "regardless of recorded effort"):
         assert keyword in assumptions, f"Missing assumptions keyword {keyword!r}"
 
 

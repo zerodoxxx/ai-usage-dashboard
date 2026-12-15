@@ -73,7 +73,7 @@ Antigravity records time to first token directly. Codex reports it once per turn
 
 - Pricing uses bundled rates and a locally cached LiteLLM price list, refreshed when online. AGY capture reads the bundled catalog and local cache without network access; there is no historical rate archive, so later dashboard aggregation may price stored usage with the rates currently available.
 - A model without a known rate gets an `unpriced` tag instead of a guessed price, and the dashboard marks totals that include it as partial.
-- The Model Simulator uses [Artificial Analysis](https://artificialanalysis.ai/) Intelligence Index cost per task when compatible benchmark data is available. It otherwise estimates using the observed tokens and target model rates. Set up an optional key using the [setup guide](docs/SETUP.md#optional-model-simulator-setup).
+- The Model Simulator compares [Artificial Analysis](https://artificialanalysis.ai/) Intelligence Index cost per task at High reasoning effort for both models, regardless of recorded session effort. If either High benchmark is missing or ambiguous, it estimates using the observed tokens and target model rates. Set up an optional key using the [setup guide](docs/SETUP.md#optional-model-simulator-setup).
 - SQL summaries sum the costs stored with usage rows; those stored costs may differ from dashboard totals when aggregation reprices usage.
 - Some standalone Antigravity sessions have no recorded token counts. For those, the writer estimates tokens from transcript text with `tiktoken`, or with a regex count if `tiktoken` is not installed.
 - Estimated rows carry an `est.` tag. Totals that combine estimated and reported counts show `mixed`.
