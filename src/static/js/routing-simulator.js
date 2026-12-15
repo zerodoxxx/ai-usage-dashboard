@@ -72,6 +72,7 @@
     loadingOptions: false,
     loadingSimulation: false,
     savedSelections: null,
+    capabilityEfforts: null,
     recalculateWeight: false,
   };
 
@@ -210,6 +211,10 @@
   function scopeKeyFor(scope) {
     if (!scope) return null;
     return JSON.stringify([scope.tool, scope.timeRange, scope.start, scope.end]);
+  }
+
+  function optionsKey(capability = Boolean(el.capability && el.capability.checked)) {
+    return state.scopeKey ? `${state.scopeKey}|${capability ? 'capability' : 'cost'}` : null;
   }
 
   function buildSimulationUrl(scope, scenario = null) {
@@ -351,7 +356,7 @@
     const destinations = Array.isArray(state.options && state.options.destination_models)
       ? state.options.destination_models
       : [];
-    const hasOptions = state.loadedScopeKey === state.scopeKey
+    const hasOptions = state.loadedScopeKey === optionsKey()
       && sources.length > 0
       && destinations.length > 0;
     const disableInputs = state.loadingOptions || !hasOptions;
@@ -529,6 +534,7 @@
     const gen = state.optionsGeneration;
     const scope = state.scope;
     const scopeKey = state.scopeKey;
+    const loadedKey = optionsKey();
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     state.optionsController = controller;
     state.loadingOptions = true;
@@ -552,7 +558,7 @@
       if (gen !== state.optionsGeneration || scopeKey !== state.scopeKey || !canLoadOptions()) return;
 
       state.options = data && typeof data === 'object' ? data : {};
-      state.loadedScopeKey = scopeKey;
+      state.loadedScopeKey = loadedKey;
       state.benchmarkStatus = String((state.options.benchmark && state.options.benchmark.status) || '');
       populateSelects(state.options);
       renderCapabilityReason(state.options.capability_reason);
@@ -1024,7 +1030,7 @@
       syncControlAvailability();
       return;
     }
-    if ((state.loadedScopeKey !== state.scopeKey || needsBenchmarkRefresh()) && state.insightsOpen) {
+    if ((state.loadedScopeKey !== optionsKey() || needsBenchmarkRefresh()) && state.insightsOpen) {
       loadOptions().catch((err) => console.error('Error loading simulator options:', err));
     } else {
       syncControlAvailability();
@@ -1039,7 +1045,7 @@
       abortPending();
       return;
     }
-    if (state.expanded && state.scope && (state.loadedScopeKey !== state.scopeKey || needsBenchmarkRefresh())) {
+    if (state.expanded && state.scope && (state.loadedScopeKey !== optionsKey() || needsBenchmarkRefresh())) {
       loadOptions().catch((err) => console.error('Error loading simulator options:', err));
     }
   }
@@ -1048,7 +1054,7 @@
     const normalized = normalizeScope(request);
     const nextKey = scopeKeyFor(normalized);
     if (nextKey === state.scopeKey) {
-      if (canLoadOptions() && state.loadedScopeKey !== state.scopeKey && !state.loadingOptions) {
+      if (canLoadOptions() && state.loadedScopeKey !== optionsKey() && !state.loadingOptions) {
         loadOptions().catch((err) => console.error('Error loading simulator options:', err));
       }
       return;
@@ -1110,6 +1116,21 @@
     if (el.role) el.role.addEventListener('change', handleSelectionChange);
     if (el.destination) el.destination.addEventListener('change', () => { populateEfforts(el.destination); handleSelectionChange(); });
     if (el.capability) el.capability.addEventListener('change', () => {
+      if (!el.capability.checked) {
+        if (state.loadedScopeKey === optionsKey(true)) {
+          state.capabilityEfforts = {
+            source: el.source.value, destination: el.destination.value,
+            sourceEffort: el.sourceEffort.value, destinationEffort: el.destinationEffort.value,
+          };
+        }
+      } else {
+        const kept = state.capabilityEfforts;
+        state.savedSelections = {
+          source: el.source.value, destination: el.destination.value, role: el.role.value,
+          sourceEffort: kept && kept.source === el.source.value ? kept.sourceEffort : undefined,
+          destinationEffort: kept && kept.destination === el.destination.value ? kept.destinationEffort : undefined,
+        };
+      }
       handleSelectionChange();
       syncCapabilityVisibility();
       renderCapabilityReason(null);

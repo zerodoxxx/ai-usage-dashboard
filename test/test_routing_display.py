@@ -1709,7 +1709,72 @@ async function scenarioCapabilityOptions() {
   assert.equal(h.elements['routing-sim-cost-assumptions'].hidden, true);
 }
 
+function makeCapabilityOptions() {
+  const options = makeOptionsPayload();
+  options.source_models.forEach((m) => { m.default_effort = 'medium'; m.available_efforts = ['medium', 'high', 'xhigh']; });
+  options.destination_models.forEach((m) => { m.default_effort = 'high'; m.available_efforts = ['high', 'max']; });
+  return options;
+}
+
+async function scenarioCapabilityEffortsSurviveModeToggle() {
+  const h = createHarness({restoredCapability: true});
+  await h.start();
+  h.usageCalls()[0].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.openTab(2);
+  h.elements['routing-sim-toggle'].fire('click');
+  h.simCalls()[0].resolveJson(makeCapabilityOptions());
+  await h.flushMicrotasks();
+  const source = h.elements['routing-sim-source'];
+  const destination = h.elements['routing-sim-destination'];
+  const sourceEffort = h.elements['routing-sim-source-effort'];
+  const destinationEffort = h.elements['routing-sim-destination-effort'];
+  source.value = 'claude|Claude Opus 4.6';
+  source.fire('change');
+  destination.value = 'claude|Claude Sonnet 4.6';
+  destination.fire('change');
+  assert.equal(sourceEffort.value, 'medium');
+  destinationEffort.value = 'max';
+  h.elements['routing-sim-capability'].checked = false;
+  h.elements['routing-sim-capability'].fire('change');
+  h.simCalls()[1].resolveJson(makeOptionsPayload());
+  await h.flushMicrotasks();
+  h.elements['routing-sim-capability'].checked = true;
+  h.elements['routing-sim-capability'].fire('change');
+  h.simCalls()[2].resolveJson(makeCapabilityOptions());
+  await h.flushMicrotasks();
+  assert.equal(source.value, 'claude|Claude Opus 4.6');
+  assert.equal(sourceEffort.value, 'medium');
+  assert.equal(destinationEffort.value, 'max');
+}
+
+async function scenarioCollapseDuringModeToggleReloadsOptions() {
+  const h = createHarness({restoredCapability: true});
+  await h.start();
+  h.usageCalls()[0].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.openTab(2);
+  h.elements['routing-sim-toggle'].fire('click');
+  h.simCalls()[0].resolveJson(makeCapabilityOptions());
+  await h.flushMicrotasks();
+  h.elements['routing-sim-capability'].checked = false;
+  h.elements['routing-sim-capability'].fire('change');
+  assert.doesNotMatch(h.simCalls()[1].url, /capability=true/);
+  h.elements['routing-sim-toggle'].fire('click');
+  assert.equal(h.simCalls()[1].aborted, true);
+  h.elements['routing-sim-toggle'].fire('click');
+  assert.equal(h.simCalls().length, 3);
+  assert.doesNotMatch(h.simCalls()[2].url, /capability=true/);
+  assert.equal(h.elements['routing-sim-calculate'].disabled, true);
+  h.simCalls()[2].resolveJson(makeOptionsPayload());
+  await h.flushMicrotasks();
+  assert.equal(h.elements['routing-sim-calculate'].disabled, false);
+  assert.doesNotMatch(h.elements['routing-sim-status'].textContent, /Loading/);
+}
+
 const scenarios = {
+  capabilityEffortsSurviveModeToggle: scenarioCapabilityEffortsSurviveModeToggle,
+  collapseDuringModeToggleReloadsOptions: scenarioCollapseDuringModeToggleReloadsOptions,
   capabilityOptions: scenarioCapabilityOptions,
   capabilityAssessment: scenarioCapabilityAssessment,
   lazyLoadAndSavings: scenarioLazyLoadAndSavings,
@@ -1895,3 +1960,11 @@ def test_capability_assessment_controls_rendering_and_stale_results() -> None:
 
 def test_capability_options_restore_and_explain_snapshot() -> None:
     _run_node("capabilityOptions")
+
+
+def test_capability_efforts_survive_mode_toggle() -> None:
+    _run_node("capabilityEffortsSurviveModeToggle")
+
+
+def test_collapse_during_mode_toggle_reloads_options() -> None:
+    _run_node("collapseDuringModeToggleReloadsOptions")
