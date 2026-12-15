@@ -696,7 +696,8 @@ def api_routing_simulation(
                 raise ValueError(f"Unsupported query parameters: {', '.join(sorted(unknown))}.")
         elif any(name in request.query_params for name in ("source_effort", "destination_effort", "frontiercode_weight")):
             raise ValueError("Effort and weight parameters require capability=true.")
-        refresh_pricing()
+        if not capability:
+            refresh_pricing()
         payload = query_routing_simulation(
             tool,
             time_range=time_range,

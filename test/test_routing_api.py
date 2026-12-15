@@ -518,7 +518,10 @@ def test_routing_invalid_parameters_rejected() -> None:
         assert "unknown_destination_model" in unknown_dest.json()["reasons"]
 
 
-def test_capability_query_validation_and_options() -> None:
+def test_capability_query_validation_and_options(tmp_path, monkeypatch) -> None:
+    from src.parsers import capability_snapshot
+
+    monkeypatch.setattr(capability_snapshot, "SNAPSHOT_PATH", tmp_path / "missing.json")
     with TestClient(app_module.app) as client:
         endpoint = "/api/routing-simulation"
         options = client.get(f"{endpoint}?capability=true&time_range=all")
@@ -558,7 +561,28 @@ def test_capability_options_with_unknown_provider(monkeypatch) -> None:
     assert source["available_efforts"] == []
 
 
+def test_capability_requests_do_not_fetch_benchmarks(monkeypatch) -> None:
+    from src import aa_catalog
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("capability requests must stay offline")
+
+    write_usage_sessions("codex", [_make_session(
+        "codex", "offline-1", "Offline", "gpt-6-luna", input_tokens=100, cached_tokens=0, output_tokens=10,
+    )])
+    monkeypatch.setattr(app_module, "refresh_pricing", forbidden)
+    monkeypatch.setattr(aa_catalog, "get_catalog", forbidden)
+    with TestClient(app_module.app) as client:
+        endpoint = "/api/routing-simulation?capability=true&time_range=all"
+        assert client.get(endpoint).status_code == 200
+        response = client.get(endpoint + "&source_model=gpt-6-luna&destination_model=gpt-6-luna")
+        assert response.status_code == 200
+        assert response.json()["assessment"]["status"] == "comparable"
+
+
 def test_capability_options_and_scenario_dispatch(tmp_path, monkeypatch) -> None:
+    from src.parsers import capability_snapshot
+
     monkeypatch.setenv("HOME", str(tmp_path))
     snapshot = tmp_path / ".config/ai-usage-dashboard/capabilities.json"
     snapshot.parent.mkdir(parents=True)
@@ -569,6 +593,7 @@ def test_capability_options_and_scenario_dispatch(tmp_path, monkeypatch) -> None
                   "intelligence": 50, "frontiercode": 40, "terminalbench": 60, "cost_per_task": 4}],
     }))
     snapshot.chmod(0o600)
+    monkeypatch.setattr(capability_snapshot, "SNAPSHOT_PATH", snapshot)
     write_usage_sessions("codex", [
         _make_session("codex", "capability-1", "Scenario", "gpt-6-luna", input_tokens=100, cached_tokens=0, output_tokens=10),
         _make_session("codex", "capability-2", "Unknown", "unknown-model", input_tokens=100, cached_tokens=0, output_tokens=10),
@@ -583,7 +608,9 @@ def test_capability_options_and_scenario_dispatch(tmp_path, monkeypatch) -> None
         params = {"time_range": "all", "source_model": "gpt-6-luna", "destination_model": "gpt-6-luna"}
         legacy = client.get(f"{endpoint}?{urlencode(params)}").json()
         result = client.get(f"{endpoint}?{urlencode({**params, 'capability': 'true'})}").json()
-        assert {k: v for k, v in result.items() if k != "assessment"} == legacy
+        assert {k: v for k, v in result.items() if k not in ("assessment", "benchmark")} == {
+            k: v for k, v in legacy.items() if k != "benchmark"
+        }
         assert result["status"] == "partial"
         assert result["excluded"]["by_reason"]["unknown_price"]["total_tokens"] == 110
         assert result["assessment"]["inputs"]["frontiercode_weight"] == 60

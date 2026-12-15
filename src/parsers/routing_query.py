@@ -115,20 +115,27 @@ def query_routing_simulation(
         now=now,
     )
     parents = _read_parents_optional()
-    from src.aa_catalog import get_catalog
-
-    benchmark = get_catalog()
-    metadata = {
-        "status": benchmark.status,
-        "version": benchmark.version,
-        "fetched_at": benchmark.fetched_at,
-    }
-
     snapshot = None
     if capability:
         from src.parsers.capability_snapshot import load_snapshot
 
         snapshot = load_snapshot()
+        metadata = {
+            "status": snapshot.reason or "local",
+            "version": snapshot.provenance.get("versions", {}).get("intelligence"),
+            "fetched_at": None,
+        }
+        task_cost_rows = snapshot.task_cost_rows()
+    else:
+        from src.aa_catalog import get_catalog
+
+        benchmark = get_catalog()
+        metadata = {
+            "status": benchmark.status,
+            "version": benchmark.version,
+            "fetched_at": benchmark.fetched_at,
+        }
+        task_cost_rows = benchmark.rows
 
     if not has_scenario_params:
         result = list_simulation_models(sessions, parents=parents, catalog=PRICING_CATALOG)
@@ -163,7 +170,7 @@ def query_routing_simulation(
         source_provider=source_provider.strip() if source_provider is not None else None,
         destination_provider=destination_provider.strip() if destination_provider is not None else None,
         catalog=PRICING_CATALOG,
-        task_cost_rows=benchmark.rows,
+        task_cost_rows=task_cost_rows,
         **capability_args,
     )
     if result.get("ok", True):
