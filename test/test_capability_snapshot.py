@@ -3,6 +3,7 @@ import json
 import pytest
 
 from src.parsers.capability_snapshot import default_effort, load_snapshot
+from src import pricing
 from src.pricing import PRICING_CATALOG
 
 
@@ -156,3 +157,26 @@ def test_bundled_data_ignores_home_and_exposes_complete_rows(tmp_path, monkeypat
 @pytest.mark.parametrize("model,effort", [("GPT-6.3 Astra", "medium"), ("GPT-6.3 Astra (Medium)", "medium"), ("Gemini 3 Neon", "medium"), ("Claude Opus 5.5", "high")])
 def test_default_effort(model, effort):
     assert default_effort(model) == effort
+
+
+def _bundled_claude_aliases():
+    snapshot = load_snapshot()
+    models = {row.model.casefold() for row in snapshot._rows.values() if row.provider == "claude"}
+    return snapshot, [(alias, target) for alias, target in pricing._ALIASES if target.casefold() in models]
+
+
+def test_bundled_snapshot_resolves_every_pricing_alias_of_its_claude_models():
+    snapshot, aliases = _bundled_claude_aliases()
+    assert aliases
+    for alias, target in aliases:
+        names = (alias,) if alias.endswith("-latest") else (alias, f"{alias}-20261214", f"{alias}-latest")
+        for name in names:
+            found = snapshot.lookup("anthropic", name, "high")
+            assert found is not None and found.model == target, name
+            assert snapshot.efforts("claude", name) == snapshot.efforts("claude", target), name
+
+
+def test_dated_reversed_claude_name_matches_snapshot(tmp_path, snapshot_data):
+    snapshot = load_snapshot(write_snapshot(tmp_path / "scores.json", snapshot_data))
+    assert snapshot.lookup("claude", "claude-5-5-opus-20261214", "high").model == "Claude Opus 5.5"
+    assert snapshot.lookup("claude", "claude-5-5-opus-20261340", "high") is None

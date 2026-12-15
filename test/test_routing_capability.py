@@ -205,3 +205,13 @@ def test_zero_weight_loss_still_limits_credit(snapshot, tmp_path):
     assert assessment["status"] == "trade_off"
     assert assessment["final_credit"] == 0.4
     assert assessment["caveats"]
+
+
+def test_reversed_claude_alias_is_assessed_against_bundled_snapshot():
+    request = CapabilityRequest(load_snapshot(), None, None, 0.6)
+    result = simulate_model_routing(
+        [session("claude-5-5-sonnet")], capability=request,
+        source_model="Claude Sonnet 5.5", destination_model="Claude Opus 5.5",
+    )
+    assert result["assessment"]["reason"] != "source_identity_unavailable"
+    assert result["assessment"]["status"] == "comparable"

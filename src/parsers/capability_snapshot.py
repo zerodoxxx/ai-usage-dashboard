@@ -21,26 +21,35 @@ _PROVIDERS = {
 _EFFORTS = ("low", "medium", "high", "xhigh", "max", "non-reasoning")
 _VERSIONS = {"intelligence": "5.0.2", "frontiercode": "2.0", "terminalbench": "4.1"}
 SNAPSHOT_PATH = Path(__file__).resolve().parents[1] / "data" / "capabilities.json"
-_MODEL_ALIASES = {"claude 5 5 opus": "claude opus 5 5"}
+# Claude names in either word order, with or without the "claude" prefix, then an optional
+# "latest" or YYYYMMDD suffix: claude-opus-5-5, claude-5.5-opus-20261214, sonnet-5-5-latest.
+_CLAUDE_VERSION = r"\d{1,2}(?: \d{1,2})?"
+_CLAUDE_NAMES = (
+    re.compile(rf"(?:claude )?(?P<family>opus|sonnet|haiku) (?P<version>{_CLAUDE_VERSION})(?: (?P<suffix>latest|\d{{8}}))?"),
+    re.compile(rf"claude (?P<version>{_CLAUDE_VERSION}) (?P<family>opus|sonnet|haiku)(?: (?P<suffix>latest|\d{{8}}))?"),
+)
 
 
 def _identity(value: str) -> str:
-    identity = " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
-    return _MODEL_ALIASES.get(identity, identity)
+    return " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
 
 
 def _model_identity(provider: str, model: str, *, strict: bool = False) -> str:
     identity = _identity(model)
     if provider == "claude":
-        match = re.fullmatch(r"(claude (?:opus|sonnet|haiku) \d+(?: \d+)?) (\d{8})", identity)
-        if match:
-            try:
-                date.fromisoformat(match.group(2))
-            except ValueError:
-                if strict:
-                    raise
-            else:
-                return match.group(1)
+        for pattern in _CLAUDE_NAMES:
+            match = pattern.fullmatch(identity)
+            if not match:
+                continue
+            suffix = match["suffix"]
+            if suffix and suffix != "latest":
+                try:
+                    date.fromisoformat(suffix)
+                except ValueError:
+                    if strict:
+                        raise
+                    return identity
+            return f"claude {match['family']} {match['version']}"
     return identity
 
 
