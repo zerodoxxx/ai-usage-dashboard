@@ -528,10 +528,11 @@
                 </div>
                 <button type="submit" id="routing-sim-calculate" class="button" disabled>Calculate</button>
               </form>
+              <div id="routing-sim-benchmark-note" class="notice notice--inline" role="status" aria-live="polite" hidden style="margin-top: 12px; margin-bottom: 0;"></div>
               <p id="routing-sim-status" class="comparison__empty" role="status" aria-live="polite" hidden></p>
               <div id="routing-sim-error" class="notice notice--inline" role="alert" aria-live="polite" hidden style="margin-top: 12px; margin-bottom: 0; color: var(--danger);"></div>
               <div id="routing-sim-results" aria-live="polite" hidden style="margin-top: 16px;"></div>
-              <p id="routing-sim-assumptions" class="footnote">Simulation only — never mutates routing or pricing configuration. Assumes the destination model processes the same input, cache read/write, and output tokens across the same call attempts; does not predict output quality or retry differences.</p>
+              <p id="routing-sim-assumptions" class="footnote">Simulation only. Routing and pricing configuration stay unchanged. Uses task-cost benchmarks when available and otherwise reprices the same tokens and call attempts, including cache reads and writes. Does not predict output quality or retry differences.</p>
             </div>
           </section>
         </div>
@@ -554,7 +555,7 @@
   <script src="/static/js/receipt.js"></script>
   <script src="/static/js/skyline.js"></script>
   <script src="/static/js/linked.js"></script>
-  <script src="/static/js/routing-simulator.js"></script>
+  <script src="/static/js/routing-simulator-loader.js"></script>
   <script src="/static/js/dashboard.js"></script>
 </body>
 </html>
