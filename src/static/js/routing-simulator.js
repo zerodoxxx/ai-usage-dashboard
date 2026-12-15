@@ -246,6 +246,8 @@
     el.destination = document.getElementById('routing-sim-destination');
     el.capability = document.getElementById('routing-sim-capability');
     el.capabilityControls = document.getElementById('routing-sim-capability-controls');
+    el.capabilityAssumptions = document.getElementById('routing-sim-capability-assumptions');
+    el.costAssumptions = document.getElementById('routing-sim-cost-assumptions');
     el.capabilityReason = document.getElementById('routing-sim-capability-reason');
     el.sourceEffort = document.getElementById('routing-sim-source-effort');
     el.destinationEffort = document.getElementById('routing-sim-destination-effort');
@@ -1109,7 +1111,7 @@
     if (el.destination) el.destination.addEventListener('change', () => { populateEfforts(el.destination); handleSelectionChange(); });
     if (el.capability) el.capability.addEventListener('change', () => {
       handleSelectionChange();
-      if (el.capabilityControls) el.capabilityControls.hidden = !el.capability.checked;
+      syncCapabilityVisibility();
       renderCapabilityReason(null);
       loadOptions().catch((err) => console.error('Error loading simulator options:', err));
     });
@@ -1149,11 +1151,18 @@
     }
   }
 
+  function syncCapabilityVisibility() {
+    const enabled = !!(el.capability && el.capability.checked);
+    if (el.capabilityControls) el.capabilityControls.hidden = !enabled;
+    if (el.capabilityAssumptions) el.capabilityAssumptions.hidden = !enabled;
+    if (el.costAssumptions) el.costAssumptions.hidden = enabled;
+  }
+
   function init() {
     if (state.initialized) return;
     state.initialized = true;
     cacheElements();
-    if (el.capabilityControls) el.capabilityControls.hidden = !el.capability || !el.capability.checked;
+    syncCapabilityVisibility();
     state.insightsOpen = el.panelInsights ? !el.panelInsights.hidden : true;
     resetSelects();
     syncControlAvailability();

@@ -176,7 +176,7 @@ function createHarness({ useLoader = false, restoredCapability = false } = {}) {
     'routing-sim-source', 'routing-sim-role', 'routing-sim-destination',
     'routing-sim-calculate', 'routing-sim-status', 'routing-sim-benchmark-note',
     'routing-sim-error', 'routing-sim-results',
-    'routing-sim-capability', 'routing-sim-capability-controls', 'routing-sim-source-effort',
+    'routing-sim-capability', 'routing-sim-capability-controls', 'routing-sim-capability-assumptions', 'routing-sim-cost-assumptions', 'routing-sim-source-effort',
     'routing-sim-capability-reason',
     'routing-sim-destination-effort', 'routing-sim-weight', 'routing-sim-weight-value',
   ];
@@ -1645,6 +1645,8 @@ async function scenarioCapabilityOptions() {
   const h = createHarness({restoredCapability: true});
   await h.start();
   assert.equal(h.elements['routing-sim-capability-controls'].hidden, false);
+  assert.equal(h.elements['routing-sim-capability-assumptions'].hidden, false);
+  assert.equal(h.elements['routing-sim-cost-assumptions'].hidden, true);
   h.usageCalls()[0].resolveJson(makeUsagePayload());
   await h.flushMicrotasks();
   h.openTab(2);
@@ -1697,10 +1699,14 @@ async function scenarioCapabilityOptions() {
   h.elements['routing-sim-capability'].fire('change');
   assert.doesNotMatch(h.simCalls()[5].url, /capability=true/);
   assert.equal(h.elements['routing-sim-capability-controls'].hidden, true);
+  assert.equal(h.elements['routing-sim-capability-assumptions'].hidden, true);
+  assert.equal(h.elements['routing-sim-cost-assumptions'].hidden, false);
   h.elements['routing-sim-capability'].checked = true;
   h.elements['routing-sim-capability'].fire('change');
   assert.match(h.simCalls()[6].url, /capability=true/);
   assert.equal(h.elements['routing-sim-capability-controls'].hidden, false);
+  assert.equal(h.elements['routing-sim-capability-assumptions'].hidden, false);
+  assert.equal(h.elements['routing-sim-cost-assumptions'].hidden, true);
 }
 
 const scenarios = {
