@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from src.parsers.contracts import _non_negative_int as _as_int, cache_hit_rate
-from src.parsers.task_costs import TaskCostEntry, TaskCostIndex
 from src.pricing import (
     PRICING_CATALOG,
     PricingCatalog,
@@ -16,6 +15,9 @@ from src.pricing import (
     normalize_provider,
 )
 from src.usage_store import _canonical_provider
+
+if TYPE_CHECKING:
+    from src.parsers.task_costs import TaskCostEntry, TaskCostIndex
 
 SimulationRole = Literal["all", "driver", "subagent"]
 SessionKey = tuple[str, str]
@@ -1221,6 +1223,8 @@ def simulate_model_routing(
     excluded_total = _BucketAccumulator()
     excluded_by_reason = {}
     excluded_models = set()
+
+    from src.parsers.task_costs import TaskCostIndex
 
     task_index = TaskCostIndex() if is_identity else TaskCostIndex(task_cost_rows or ())
     has_task_rows = task_index.row_count > 0

@@ -168,6 +168,7 @@ with TestClient(app_module.app) as client:
     assert client.get('/').status_code == 200
     assert client.get('/api/usage').status_code == 200
 assert 'src.aa_catalog' not in sys.modules
+assert 'src.parsers.task_costs' not in sys.modules
 """
     result = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True, check=False,
