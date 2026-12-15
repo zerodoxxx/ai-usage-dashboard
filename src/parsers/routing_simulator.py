@@ -17,6 +17,7 @@ from src.pricing import (
 from src.usage_store import _canonical_provider
 
 if TYPE_CHECKING:
+    from src.parsers.routing_capability import CapabilityRequest
     from src.parsers.task_costs import TaskCostIndex
 
 SimulationRole = Literal["all", "driver", "subagent"]
@@ -259,6 +260,7 @@ class _Contribution:
     pricing_status: str | None
     cost_source: str | None
     explicit_session_count: int = 0
+    assessment_raw_model: str | None = None
 
 
 def _make_contribution(
@@ -278,6 +280,7 @@ def _make_contribution(
     pricing_status: str | None,
     cost_source: str | None,
     explicit_session_count: int = 0,
+    assessment_raw_model: str | None = None,
 ) -> _Contribution:
     return _Contribution(
         session_index=session_index,
@@ -302,6 +305,7 @@ def _make_contribution(
         pricing_status=pricing_status,
         cost_source=cost_source,
         explicit_session_count=explicit_session_count,
+        assessment_raw_model=assessment_raw_model,
     )
 
 
@@ -629,6 +633,7 @@ def _extract_model_row_contributions(models: Sequence[Mapping[str, Any]]) -> lis
             pricing_status=pricing_status,
             cost_source=cost_source,
             explicit_session_count=_as_int(row.get("session_count")),
+            assessment_raw_model=_opt_str(row.get("model")),
         ))
     return contributions
 
@@ -1043,6 +1048,7 @@ def simulate_model_routing(
     destination_provider: str | None = None,
     catalog: PricingCatalog | None = None,
     task_cost_rows: Sequence[Mapping[str, Any]] = (),
+    capability: CapabilityRequest | None = None,
 ) -> dict[str, Any]:
     """Simulate counterfactual spend when routing ``source_model`` usage to ``destination_model``."""
     active_catalog = catalog or PRICING_CATALOG
@@ -1059,6 +1065,9 @@ def simulate_model_routing(
         and source_res.provider == dest_res.provider
     )
     lineage_available = parents is not None
+    assessment_raw_models: list[tuple[str | None, str]] = []
+    assessment_baseline = 0.0
+    assessment_baseline_known = True
 
     contributions, data_source, used_models_fallback = _select_contributions(
         sessions, models, parents=parents, catalog=active_catalog
@@ -1094,7 +1103,7 @@ def simulate_model_routing(
         cost_complete: bool,
         estimate: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return _build_simulation_result(
+        result = _build_simulation_result(
             ok=ok,
             status=status,
             reasons=reasons,
@@ -1112,6 +1121,33 @@ def simulate_model_routing(
             cost_complete=cost_complete,
             estimate=estimate,
         )
+        if capability is not None:
+            from src.parsers.routing_capability import assess_route
+
+            source_name, _, _ = _split_provider_model(
+                str(source_model or ""), source_provider, active_catalog
+            )
+            dest_name, _, _ = _split_provider_model(
+                str(destination_model or ""), destination_provider, active_catalog
+            )
+            result["assessment"] = assess_route(
+                capability,
+                source_provider=source_res.provider or source_provider,
+                source_model=source_name,
+                destination_provider=dest_res.provider or destination_provider,
+                destination_model=dest_name,
+                raw_models=assessment_raw_models,
+                baseline=assessment_baseline,
+                baseline_known=assessment_baseline_known,
+                status=status,
+                reasons=reasons,
+                routed=routed_bucket.has_usage,
+                excluded=bool(
+                    excluded.get("session_count") or excluded.get("total_tokens")
+                    or excluded.get("call_count")
+                ),
+            )
+        return result
 
     if early_reasons:
         excluded_total = _BucketAccumulator()
@@ -1175,6 +1211,16 @@ def simulate_model_routing(
             untouched.add_contribution(item)
             untouched.add_costs(base_cached, base_uncached, base_cache_savings)
             continue
+
+        if capability is not None:
+            raw_model = item.assessment_raw_model or item.raw_model
+            raw_name, _, _ = _split_provider_model(raw_model, item_provider, active_catalog)
+            assessment_raw_models.append((item_res.provider or item_provider, raw_name))
+            api_known, api_cached, _, _ = _price_contribution(item, item_res, active_catalog)
+            if api_known:
+                assessment_baseline += api_cached
+            else:
+                assessment_baseline_known = False
 
         if is_identity:
             sim_cached, sim_uncached, sim_cache_savings = (
