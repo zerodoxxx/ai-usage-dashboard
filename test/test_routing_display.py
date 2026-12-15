@@ -1842,7 +1842,46 @@ async function scenarioTinyAssessmentAmounts() {
   assert.doesNotMatch(html, /\$0\.0000</);
 }
 
+async function scenarioWeightDragEndingOnStartValueRecalculates() {
+  const h = createHarness({restoredCapability: true});
+  await h.start();
+  h.usageCalls()[0].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.openTab(2);
+  h.elements['routing-sim-toggle'].fire('click');
+  h.simCalls()[0].resolveJson(makeCapabilityOptions());
+  await h.flushMicrotasks();
+  h.elements['routing-sim-source'].value = 'claude|Claude Opus 4.6';
+  h.elements['routing-sim-destination'].value = 'claude|Claude Sonnet 4.6';
+  h.elements['routing-sim-form'].fire('submit');
+  h.simCalls()[1].resolveJson({ok: true, excluded: {}, simulated_cost_usd: 1, assessment: {status: 'unassessed', reason: 'x'}});
+  await h.flushMicrotasks();
+  const results = h.elements['routing-sim-results'];
+  const weight = h.elements['routing-sim-weight'];
+  assert.equal(results.hidden, false);
+  weight.value = '70';
+  weight.fire('input');
+  weight.value = '60';
+  weight.fire('input');
+  assert.equal(results.hidden, true);
+  assert.equal(h.simCalls().length, 2);
+  weight.fire('pointerup');
+  assert.equal(h.simCalls().length, 3);
+  assert.match(h.simCalls()[2].url, /frontiercode_weight=60/);
+  weight.fire('change');
+  weight.fire('blur');
+  assert.equal(h.simCalls().length, 3);
+  h.simCalls()[2].resolveJson({ok: true, excluded: {}, simulated_cost_usd: 1, assessment: {status: 'unassessed', reason: 'x'}});
+  await h.flushMicrotasks();
+  assert.equal(results.hidden, false);
+  weight.value = '80';
+  weight.fire('input');
+  weight.fire('change');
+  assert.equal(h.simCalls().length, 4);
+}
+
 const scenarios = {
+  weightDragEndingOnStartValueRecalculates: scenarioWeightDragEndingOnStartValueRecalculates,
   tinyAssessmentAmounts: scenarioTinyAssessmentAmounts,
   unassessedKeepsCostOnlyBreakdown: scenarioUnassessedKeepsCostOnlyBreakdown,
   capabilityEffortsSurviveModeToggle: scenarioCapabilityEffortsSurviveModeToggle,
@@ -2048,3 +2087,7 @@ def test_unassessed_scenario_keeps_cost_only_breakdown() -> None:
 
 def test_tiny_assessment_amounts_use_small_value_formatting() -> None:
     _run_node("tinyAssessmentAmounts")
+
+
+def test_weight_drag_ending_on_start_value_recalculates() -> None:
+    _run_node("weightDragEndingOnStartValueRecalculates")

@@ -74,6 +74,7 @@
     savedSelections: null,
     capabilityEfforts: null,
     recalculateWeight: false,
+    weightCommitted: false,
   };
 
   const el = {};
@@ -1167,18 +1168,33 @@
     if (el.sourceEffort) el.sourceEffort.addEventListener('change', assumptionChanged);
     if (el.destinationEffort) el.destinationEffort.addEventListener('change', assumptionChanged);
     if (el.weight) {
-      el.weight.addEventListener('input', () => {
-        state.recalculateWeight = state.recalculateWeight || Boolean((el.results && !el.results.hidden) || state.loadingSimulation);
-        if (el.weightValue) el.weightValue.textContent = `${el.weight.value}%`;
-        handleSelectionChange(true);
-      });
-      el.weight.addEventListener('change', () => {
+      const commitWeight = () => {
         const recalculate = state.recalculateWeight || Boolean((el.results && !el.results.hidden) || state.loadingSimulation);
         state.recalculateWeight = false;
         if (el.weightValue) el.weightValue.textContent = `${el.weight.value}%`;
         handleSelectionChange();
         if (recalculate) runSimulation().catch((err) => console.error('Error running routing simulation:', err));
+      };
+      el.weight.addEventListener('input', () => {
+        state.weightCommitted = false;
+        state.recalculateWeight = state.recalculateWeight || Boolean((el.results && !el.results.hidden) || state.loadingSimulation);
+        if (el.weightValue) el.weightValue.textContent = `${el.weight.value}%`;
+        handleSelectionChange(true);
       });
+      el.weight.addEventListener('change', () => {
+        if (state.weightCommitted) {
+          state.weightCommitted = false;
+          return;
+        }
+        commitWeight();
+      });
+      // Browsers skip `change` when a drag ends on its starting value, so finish the pending recalculation here.
+      const endWeightDrag = () => {
+        if (!state.recalculateWeight) return;
+        state.weightCommitted = true;
+        commitWeight();
+      };
+      ['pointerup', 'touchend', 'blur'].forEach((type) => el.weight.addEventListener(type, endWeightDrag));
     }
 
     if (el.error) {
