@@ -641,6 +641,7 @@ def api_usage_sessions(
 
 @app.get("/api/routing-simulation", response_model=dict[str, Any])
 def api_routing_simulation(
+    request: Request,
     tool: str = Query(
         default="all",
         description="Filter usage by tool: 'all', 'codex', 'agy', 'antigravity', or 'claude-code'.",
@@ -677,9 +678,24 @@ def api_routing_simulation(
         default=None,
         description="Optional provider constraint for disambiguating destination_model.",
     ),
+    capability: bool = Query(default=False),
+    source_effort: Literal["low", "medium", "high", "xhigh", "max", "non-reasoning"] | None = Query(default=None),
+    destination_effort: Literal["low", "medium", "high", "xhigh", "max", "non-reasoning"] | None = Query(default=None),
+    frontiercode_weight: int | None = Query(default=None, ge=0, le=100),
 ) -> Response:
     """List routing simulation options or run a counterfactual routing scenario."""
     try:
+        if capability:
+            allowed = {
+                "tool", "time_range", "start", "end", "source_model", "destination_model", "role",
+                "source_provider", "destination_provider", "capability", "source_effort",
+                "destination_effort", "frontiercode_weight",
+            }
+            unknown = set(request.query_params) - allowed
+            if unknown:
+                raise ValueError(f"Unsupported query parameters: {', '.join(sorted(unknown))}.")
+        elif any(name in request.query_params for name in ("source_effort", "destination_effort", "frontiercode_weight")):
+            raise ValueError("Effort and weight parameters require capability=true.")
         refresh_pricing()
         payload = query_routing_simulation(
             tool,
@@ -691,6 +707,8 @@ def api_routing_simulation(
             role=role,
             source_provider=source_provider,
             destination_provider=destination_provider,
+            **({"capability": True, "source_effort": source_effort, "destination_effort": destination_effort,
+                "frontiercode_weight": frontiercode_weight} if capability else {}),
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

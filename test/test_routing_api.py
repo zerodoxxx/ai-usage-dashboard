@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlencode
 
 import pytest
 
@@ -515,6 +516,85 @@ def test_routing_invalid_parameters_rejected() -> None:
         assert unknown_dest.json()["ok"] is False
         assert unknown_dest.json()["status"] == "insufficient_input"
         assert "unknown_destination_model" in unknown_dest.json()["reasons"]
+
+
+def test_capability_query_validation_and_options() -> None:
+    with TestClient(app_module.app) as client:
+        endpoint = "/api/routing-simulation"
+        options = client.get(f"{endpoint}?capability=true&time_range=all")
+        assert options.status_code == 200
+        assert options.json()["capability_reason"] == "snapshot_unavailable"
+        for params in (
+            {"source_effort": "high"},
+            {"frontiercode_weight": "60"},
+            {"capability": "true", "source_effort": "high"},
+            {"capability": "true", "frontiercode_weight": "60"},
+            {"capability": "true", "source_model": ""},
+            {"capability": "true", "unknown": "value"},
+        ):
+            assert client.get(f"{endpoint}?{urlencode(params)}").status_code == 400
+        for params in (
+            {"capability": "true", "source_effort": ""},
+            {"capability": "true", "destination_effort": "extreme"},
+            {"capability": "true", "frontiercode_weight": "101"},
+            {"capability": "true", "frontiercode_weight": "-1"},
+            {"capability": "true", "frontiercode_weight": "1.5"},
+        ):
+            assert client.get(f"{endpoint}?{urlencode(params)}").status_code == 422
+        assert client.get(f"{endpoint}?unknown=value").status_code == 200
+
+
+def test_capability_options_with_unknown_provider(monkeypatch) -> None:
+    from src.parsers import routing_query
+
+    monkeypatch.setattr(routing_query, "get_filtered_unstripped_sessions", lambda *args, **kwargs: [{
+        "model": "unrecognized-model", "uncached_input": 100, "total_tokens": 100, "call_count": 1,
+    }])
+    with TestClient(app_module.app) as client:
+        response = client.get("/api/routing-simulation?capability=true&time_range=all")
+    assert response.status_code == 200
+    source = response.json()["source_models"][0]
+    assert source["provider"] is None
+    assert source["available_efforts"] == []
+
+
+def test_capability_options_and_scenario_dispatch(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    snapshot = tmp_path / ".config/ai-usage-dashboard/capabilities.json"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text(json.dumps({
+        "date": "2026-12-01", "source": "synthetic", "units": "percentage_points",
+        "versions": {"intelligence": "5.0.2", "frontiercode": "2.0", "terminalbench": "4.1"},
+        "rows": [{"provider": "codex", "model": "gpt-6-luna", "effort": "high",
+                  "intelligence": 50, "frontiercode": 40, "terminalbench": 60, "cost_per_task": 4}],
+    }))
+    snapshot.chmod(0o600)
+    write_usage_sessions("codex", [
+        _make_session("codex", "capability-1", "Scenario", "gpt-6-luna", input_tokens=100, cached_tokens=0, output_tokens=10),
+        _make_session("codex", "capability-2", "Unknown", "unknown-model", input_tokens=100, cached_tokens=0, output_tokens=10),
+    ])
+    with TestClient(app_module.app) as client:
+        endpoint = "/api/routing-simulation"
+        options = client.get(f"{endpoint}?capability=true&time_range=all").json()
+        assert options["capability_reason"] is None
+        model = next(row for row in options["source_models"] if row["canonical_model"] == "gpt-6-luna")
+        assert model["available_efforts"] == ["high"]
+        assert model["default_effort"] == "high"
+        params = {"time_range": "all", "source_model": "gpt-6-luna", "destination_model": "gpt-6-luna"}
+        legacy = client.get(f"{endpoint}?{urlencode(params)}").json()
+        result = client.get(f"{endpoint}?{urlencode({**params, 'capability': 'true'})}").json()
+        assert {k: v for k, v in result.items() if k != "assessment"} == legacy
+        assert result["assessment"]["inputs"]["frontiercode_weight"] == 60
+        assert result["assessment"]["inputs"]["source_effort"] == "high"
+        assert result["assessment"]["coverage"]["partial"] is True
+        assert result["assessment"]["coverage"]["excluded"] is True
+        weighted = client.get(f"{endpoint}?{urlencode({**params, 'capability': 'true', 'frontiercode_weight': '0'})}").json()
+        assert weighted["assessment"]["inputs"]["frontiercode_weight"] == 0
+        snapshot.unlink()
+        missing = client.get(f"{endpoint}?{urlencode({**params, 'capability': 'true'})}").json()["assessment"]
+        assert missing["status"] == "unassessed"
+        assert missing["reason"] == "snapshot_unavailable"
+        assert missing["credited_savings_usd"] is None
 
 
 def test_routing_simulation_does_not_mutate_usage_cache_db_or_config(monkeypatch) -> None:
