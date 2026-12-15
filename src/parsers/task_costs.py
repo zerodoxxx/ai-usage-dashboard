@@ -1,4 +1,4 @@
-"""Conservative matching of High-effort benchmark costs to observed models."""
+"""Conservative matching of benchmark costs to observed models."""
 
 from __future__ import annotations
 
@@ -11,12 +11,12 @@ from typing import Any, Generic, TypeVar
 
 RowT = TypeVar("RowT", bound=Mapping[str, Any])
 
-_HIGH_SUFFIX = re.compile(r"\s*\(\s*high\s*(?:,\s*default fallback\s*)?\)\s*$", re.IGNORECASE)
 _EFFORT_SUFFIX = re.compile(
-    r"\s*\(\s*(?:low|medium|high|xhigh|max|non-reasoning)\s*"
+    r"\s*\(\s*(low|medium|high|xhigh|max|non-reasoning)\s*"
     r"(?:,\s*default fallback\s*)?\)\s*$",
     re.IGNORECASE,
 )
+_MEDIUM_MODELS = re.compile(r"(?:gemini(?: \d+)* neon|gpt(?: \d+)* astra)")
 
 
 def _model_identity(value: str) -> str:
@@ -33,7 +33,7 @@ class TaskCostEntry(Generic[RowT]):
 
 
 class TaskCostIndex(Generic[RowT]):
-    """Pre-indexed High-effort task costs for model lookups."""
+    """Pre-indexed task costs for model lookups."""
 
     def __init__(self, rows: Iterable[RowT] = ()) -> None:
         self._entries: dict[str, TaskCostEntry[RowT] | None] = {}
@@ -45,8 +45,12 @@ class TaskCostIndex(Generic[RowT]):
             name, cost = row.get("name"), row.get("cost_per_task")
             if not isinstance(name, str) or isinstance(cost, bool) or not isinstance(cost, Real):
                 continue
-            suffix = _HIGH_SUFFIX.search(name)
+            suffix = _EFFORT_SUFFIX.search(name)
             if suffix is None:
+                continue
+            identity = _model_identity(name[:suffix.start()])
+            desired_effort = "medium" if _MEDIUM_MODELS.fullmatch(identity) else "high"
+            if not identity or suffix.group(1).casefold() != desired_effort:
                 continue
             try:
                 cost_val = float(cost)
@@ -54,12 +58,9 @@ class TaskCostIndex(Generic[RowT]):
                 continue
             if not math.isfinite(cost_val) or cost_val <= 0.0:
                 continue
-            identity = _model_identity(name[:suffix.start()])
-            if not identity:
-                continue
             entry = TaskCostEntry(row=row, name=name, cost_per_task=cost_val)
             self._entries[identity] = None if identity in self._entries else entry
 
     def lookup(self, model: str) -> TaskCostEntry[RowT] | None:
-        """Return the unique High-effort entry for a model, if available."""
+        """Return the unique required-effort entry for a model, if available."""
         return self._entries.get(_model_identity(_EFFORT_SUFFIX.sub("", model)))

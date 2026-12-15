@@ -62,3 +62,45 @@ def test_other_efforts_do_not_substitute_for_high(suffix: str) -> None:
 @pytest.mark.parametrize("cost", [0, -1, float("nan"), float("inf"), None, "1", True, 10**400])
 def test_invalid_cost_is_not_a_match(cost: object) -> None:
     assert TaskCostIndex([row("Claude Opus 5.5 (High)", cost)]).lookup("Claude Opus 5.5") is None
+
+
+@pytest.mark.parametrize(("name", "model"), [
+    ("Gemini 4 Neon", "gemini-4-neon"),
+    ("GPT-6.2 Astra", "gpt-6.2-astra"),
+    ("GPT-6.3 Astra", "gpt-6.3-astra (High)"),
+])
+def test_exceptions_use_unique_medium(name: str, model: str) -> None:
+    medium = row(f"{name} (Medium, Default Fallback)", 2.0)
+    high = row(f"{name} (High)", 4.0)
+    entry = TaskCostIndex([high, medium]).lookup(model)
+    assert entry is not None and entry.row is medium
+    assert TaskCostIndex([high]).lookup(model) is None
+    assert TaskCostIndex([medium, dict(medium)]).lookup(model) is None
+
+
+def test_exceptions_do_not_absorb_other_versions_or_variants() -> None:
+    index = TaskCostIndex([
+        row("GPT-6.2 Astra (Medium)"),
+        row("GPT-6.3 Astra Mini (Medium)"),
+        row("GPT-6.3 Astra Mini (High)", 3.0),
+        row("Gemini 4 Neon Flash (High)", 4.0),
+    ])
+    assert index.lookup("GPT-6.3 Astra") is None
+    assert index.lookup("Gemini 5 Neon") is None
+    assert index.lookup("GPT-6.3 Astra Mini").cost_per_task == 3.0
+    assert index.lookup("Gemini 4 Neon Flash").cost_per_task == 4.0
+
+
+def test_rows_are_read_once_when_indexed() -> None:
+    class CountingRow(dict):
+        reads = 0
+
+        def get(self, key, default=None):
+            self.reads += 1
+            return super().get(key, default)
+
+    candidate = CountingRow(row("GPT-6.2 Astra (Medium)"))
+    index = TaskCostIndex([candidate])
+    for _ in range(10):
+        assert index.lookup("GPT-6.2 Astra") is not None
+    assert candidate.reads == 2

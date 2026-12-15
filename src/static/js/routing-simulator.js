@@ -44,7 +44,7 @@
 
   const ESTIMATE_FALLBACK_REASONS = {
     no_data: 'Task-cost benchmark data is unavailable.',
-    unmatched: 'A unique High reasoning benchmark is unavailable for one or both models.',
+    unmatched: 'A unique benchmark for the required effort is unavailable for one or both models.',
     unpriced: 'The source model has no API rate for this usage.',
   };
 
