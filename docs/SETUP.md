@@ -11,7 +11,20 @@
 
 ## Setup
 
-Run these commands from the repository root. Use Python 3.12 or newer. Hook installers pin the interpreter and database path, so keep the environment available and re-run installers after changing either path or the writer code. Set `AI_USAGE_DB_PATH` before installation to override `~/.local/share/ai-usage/usage.db`.
+From the repository root, run the interactive setup and start the dashboard. Python 3.12 or newer is required.
+
+```bash
+./setup.sh
+./launch.sh
+```
+
+Setup creates `.venv` and installs the required packages. It offers to configure the Model Simulator using a free Artificial Analysis API key, then asks separately about installing hooks and importing local history for Codex, Claude Code, and AGY. Each prompt defaults to no. AGY hook installation replaces the existing `agy-token-tracker` entry and saves a backup. After installing Codex hooks, open `/hooks` in Codex and approve the installed definitions, then start a fresh session or reopen Codex Desktop.
+
+The launchers find the environment automatically, so activation and Conda are not required. On macOS, use `./launch_background.sh` to run the dashboard in the background. Both launchers synchronize dependencies when requirements change. Pass `--setup` to force a sync. For an already-running background instance, use `--restart --setup`.
+
+For manual installation or additional options, follow the steps below. Hook installers pin the interpreter and database path, so keep the environment available and re-run installers after changing either path or the writer code. Set `AI_USAGE_DB_PATH` before installation to override `~/.local/share/ai-usage/usage.db`.
+
+### Manual setup
 
 1. Create and activate the environment. Installing `tiktoken` enables the tokenizer for AGY's fallback estimate, used only for sessions with no recorded token counts; without it the writer falls back to a regex estimate.
 
@@ -100,7 +113,7 @@ Run these commands from the repository root. Use Python 3.12 or newer. Hook inst
 
    The eligible default staged monthly bill can reuse a private derived-data cache at `${XDG_CACHE_HOME:-$HOME/.cache}/ai-usage-dashboard/priced-month.cache`. Cache writes run in a worker after bill aggregation. The file is owned by the current user, limited to 16 MiB, and checked against database identity, the complete session-marker set, pricing, timezone, and the current time window. When the database or WAL changes, per-session usage fingerprints detect in-place SQLite corrections so affected prices and monthly totals are rebuilt while unchanged sessions remain reusable. When all priced entries and the derived model and calendar aggregate fit, both are cached. The aggregate contains no session rows or display metadata. Partial hits reuse priced sessions and rebuild the aggregate. A first-ever launch still builds the bill normally. Missing or invalid cache data, write errors, or platforms without private-file support trigger a rebuild from the usage database. The cache does not change the database schema. To clear it, stop the dashboard and remove only `priced-month.cache` from that directory. The next eligible monthly bill rebuilds it.
 
-   `launch.sh` starts the server in the foreground. `bash launch_background.sh` manually starts the independent macOS background app from a runtime copy in `~/.ai-usage-dashboard/app/`, or reuses a healthy managed instance. The background app survives quitting terminal apps in the same macOS login session, with no login item or automatic restart. Use `--status`, `--stop`, or `--log` to manage it, and `--restart` to refresh the runtime copy from the current checkout, transition any prior managed instance, and run the new launcher to apply code or configuration changes. Both launchers install dependencies when the conda environment is created or `requirements.txt` changes. Use `--setup` to force a dependency sync, with `--restart --setup` for an already-running background instance.
+   `launch.sh` starts the server in the foreground. `bash launch_background.sh` manually starts the independent macOS background app from a runtime copy in `~/.ai-usage-dashboard/app/`, or reuses a healthy managed instance. The background app survives quitting terminal apps in the same macOS login session, with no login item or automatic restart. Use `--status`, `--stop`, or `--log` to manage it, and `--restart` to refresh the runtime copy from the current checkout, transition any prior managed instance, and run the new launcher to apply code or configuration changes. The launchers use an existing named Conda environment at `AI_USAGE_CONDA_BASE` when explicitly set, otherwise the checkout's `.venv`, then an existing legacy default Conda environment. If none exists, they create `.venv`.
 
    Use `launch_background.sh --no-browser` for a headless launch. It skips startup prewarming unless `AI_USAGE_PREWARM=1` is set. The visible launch checks server health before opening the browser. Logs go to `~/.ai-usage-dashboard/`. Set `DASHBOARD_NICE` to an integer from 0 to 20 to choose the background server's scheduling priority (default 10).
 
@@ -163,7 +176,8 @@ python -m pytest
 
 ```text
 run.py                         # Server entry point
-launch.sh                      # Conda setup and foreground launch
+setup.sh                       # Interactive environment and capture setup
+launch.sh                      # Foreground launch with environment setup
 launch_background.sh           # Detached launch with --status and --stop
 scripts/
 ├── codex_usage_writer.py       # Codex capture and one-time backfill

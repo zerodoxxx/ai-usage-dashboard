@@ -33,6 +33,8 @@ def launcher(tmp_path):
     project.mkdir()
     for script in ("launch.sh", "launch_background.sh"):
         shutil.copy2(ROOT / script, project)
+    (project / "scripts").mkdir()
+    shutil.copy2(ROOT / "scripts" / "dashboard_env.sh", project / "scripts")
 
     conda_base = tmp_path / "conda"
     conda_env = conda_base / "envs" / "ai-usage-dashboard"
@@ -182,6 +184,26 @@ def kill_terminal(shell_pid):
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+def test_checkout_venv_is_used_without_staging_it(launcher):
+    run, project, state = launcher
+    conda_base = Path(run.env.pop("AI_USAGE_CONDA_BASE"))
+    shutil.move(str(conda_base / "envs" / "ai-usage-dashboard"), str(project / ".venv"))
+    env_python = project / ".venv" / "bin" / "python"
+    if env_python.is_symlink():
+        env_python.unlink()
+        env_python.symlink_to(sys._base_executable)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    started = run("--port", str(port), "--no-browser")
+    assert started.returncode == 0, started.stdout + started.stderr
+    assert run("--status").returncode == 0
+    assert not (state / "app" / ".venv").exists()
+    assert run("--stop").returncode == 0
+    assert run("--status").returncode != 0
 
 
 def test_dashboard_survives_terminal_closure(launcher):

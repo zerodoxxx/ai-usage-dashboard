@@ -5,6 +5,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+export DASHBOARD_SOURCE_ROOT="$SCRIPT_DIR"
 USER_HOME="${HOME:?HOME must be set}"
 STATE_DIR="${AI_USAGE_DASHBOARD_STATE_DIR:-$USER_HOME/.ai-usage-dashboard}"
 PID_FILE="$STATE_DIR/dashboard.pid"
@@ -89,12 +90,15 @@ managed_process() {
 
   PROCESS_STARTING=false
   case "$command" in
-    *"/envs/ai-usage-dashboard/bin/python run.py --port $RUNNING_PORT --no-reload")
+    *"/envs/ai-usage-dashboard/bin/python run.py --port $RUNNING_PORT --no-reload"|\
+    *"/Resources/Python.app/Contents/MacOS/Python run.py --port $RUNNING_PORT --no-reload"|\
+    "$SCRIPT_DIR/.venv/bin/python run.py --port $RUNNING_PORT --no-reload")
       cwd_fields="$(lsof -a -p "$RUNNING_PID" -d cwd -Fn 2>/dev/null)" || return 1
       # Dashboards started by older launchers run from the checkout instead of the copy.
       for dir in "$APP_DIR" "$SCRIPT_DIR"; do
         [[ "$cwd_fields" == *$'\n'"n$dir"$'\n'* || "$cwd_fields" == *$'\n'"n$dir" ]] || continue
-        [[ "$command" == "$PYTHON run.py --port $RUNNING_PORT --no-reload" ]] && return 0
+        [[ "$command" == "$PYTHON run.py --port $RUNNING_PORT --no-reload" ||
+           "$command" == "$SCRIPT_DIR/.venv/bin/python run.py --port $RUNNING_PORT --no-reload" ]] && return 0
         [[ "$dir" == "$APP_DIR" ]] || return 1
 
         # LaunchServices keeps the runner's identity after it execs Python, even if Conda changes.
@@ -156,7 +160,7 @@ sync_app() {
   [[ "$SCRIPT_DIR" == "$APP_DIR" ]] && return 0
   mkdir -p "$APP_DIR"
   rsync -a --delete --exclude=/.git --exclude=/.worktrees --exclude=/.claude --exclude=/.omc \
-    --exclude=/.pytest_cache --exclude=/.ruff_cache --exclude=/test --exclude=/tmp --exclude=__pycache__ \
+    --exclude=/.pytest_cache --exclude=/.ruff_cache --exclude=/.venv --exclude=/test --exclude=/tmp --exclude=__pycache__ \
     --exclude=node_modules --exclude=.env --exclude='*.db' --exclude='*.db-*' "$SCRIPT_DIR/" "$APP_DIR/"
 }
 

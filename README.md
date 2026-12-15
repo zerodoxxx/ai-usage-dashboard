@@ -86,23 +86,13 @@ Antigravity records time to first token directly. Codex reports it once per turn
 Use Python 3.12 or newer and run these from the repository root.
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt tiktoken
-python scripts/install_codex_usage_hooks.py
+./setup.sh
+./launch.sh
 ```
 
-After every Codex hook install, open `/hooks` in Codex and approve the new definitions. Then start a fresh session or reopen Codex Desktop.
+Setup creates a local `.venv`, installs the required packages, and offers to configure the Model Simulator with a free Artificial Analysis API key. It also asks separately whether to install hooks and import local history for Codex, Claude Code, and AGY. Each choice defaults to no.
 
-```bash
-python scripts/install_claude_usage_hooks.py
-python scripts/install_agy_usage_hooks.py
-python scripts/codex_usage_writer.py --backfill
-python scripts/claude_usage_writer.py --backfill
-python scripts/agy_usage_writer.py --backfill
-python scripts/doctor.py
-python run.py --open
-```
+After every Codex hook install, open `/hooks` in Codex and approve the new definitions. Then start a fresh session or reopen Codex Desktop. On macOS, `./launch_background.sh` starts the dashboard in the background.
 
 The dashboard runs at http://127.0.0.1:8765.
 
