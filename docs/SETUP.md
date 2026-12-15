@@ -104,6 +104,20 @@ Run these commands from the repository root. Use Python 3.12 or newer. Hook inst
 
    Use `launch_background.sh --no-browser` for a headless launch. It skips startup prewarming unless `AI_USAGE_PREWARM=1` is set. The visible launch checks server health before opening the browser. Logs go to `~/.ai-usage-dashboard/`. Set `DASHBOARD_NICE` to an integer from 0 to 20 to choose the background server's scheduling priority (default 10).
 
+## Optional Model Simulator setup
+
+The Model Simulator can use the Artificial Analysis Intelligence Index to estimate the cost of the selected workload on another model. Create a free key in [Artificial Analysis API key management](https://artificialanalysis.ai/api-key-management-redirect). Run this command from the repository root.
+
+```bash
+python scripts/configure_artificial_analysis.py
+```
+
+The prompt hides the key and saves it in the owner-only file `~/.config/ai-usage-dashboard/artificial-analysis.key`. Setup requires private POSIX file-permission support. On unsupported platforms, the simulator uses token-pricing fallback. Run the command again to replace the key, then refresh or reopen the simulator. The key is optional and is never entered in the browser.
+
+When the simulator is first opened, the server uses the key to fetch the paginated benchmark catalog. It sends no usage data to Artificial Analysis. The private catalog cache is stored at `${XDG_CACHE_HOME:-$HOME/.cache}/ai-usage-dashboard/aa-task-costs.json` for seven days. Stale data remains available while a refresh runs in the background. The dashboard credits Artificial Analysis as the source and does not redistribute its data. See the [API documentation](https://artificialanalysis.ai/data-api/docs) and [access terms](https://artificialanalysis.ai/data-api) for details.
+
+If a key or compatible benchmark data is unavailable, the simulator falls back to estimating with the observed tokens and target model rates.
+
 ## Data sources
 
 | Tool | Database provider | Writer inputs | Capture |
