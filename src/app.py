@@ -33,7 +33,7 @@ from src.parsers.aggregator import (
 )
 from src.parsers.routing_query import query_routing_simulation
 from src.parsers.routing_simulator import SimulationRole
-from src.pricing import active_pricing_payload, pricing_metadata
+from src.pricing import active_pricing_payload, load_local_pricing, pricing_metadata
 from src.pricing import schedule_pricing_refresh as refresh_pricing  # Existing app-level test hook.
 from src.t3_agy_usage import T3AntigravityCapture
 from src.timezones import local_timezone
@@ -696,7 +696,9 @@ def api_routing_simulation(
                 raise ValueError(f"Unsupported query parameters: {', '.join(sorted(unknown))}.")
         elif any(name in request.query_params for name in ("source_effort", "destination_effort", "frontiercode_weight")):
             raise ValueError("Effort and weight parameters require capability=true.")
-        if not capability:
+        if capability:
+            load_local_pricing()
+        else:
             refresh_pricing()
         payload = query_routing_simulation(
             tool,

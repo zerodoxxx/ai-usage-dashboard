@@ -580,6 +580,47 @@ def test_capability_requests_do_not_fetch_benchmarks(monkeypatch) -> None:
         assert response.json()["assessment"]["status"] == "comparable"
 
 
+def test_capability_options_load_cached_pricing_on_cold_start(tmp_path, monkeypatch) -> None:
+    import src.pricing as pricing
+    from src import aa_catalog
+    from src.litellm_pricing import build_index
+    from test_pricing_refresh import make_feed_fixture
+
+    cache = tmp_path / "pricing.json"
+    feed = make_feed_fixture(**{
+        "gpt-6.2-sol": {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 0.000001,
+            "output_cost_per_token": 0.000002,
+        },
+    })
+    pricing._write_pricing_cache(cache, build_index(feed), datetime.now(timezone.utc).isoformat())
+    monkeypatch.setenv("AI_USAGE_PRICING_CACHE", str(cache))
+    monkeypatch.setattr(pricing, "_PRICING_STATES", {})
+    monkeypatch.setattr(pricing, "_PRICING_INDEX_BY_KEY", {})
+    monkeypatch.setattr(pricing, "_ACTIVE_PRICING_CACHE_KEY", None)
+    monkeypatch.setattr(pricing, "_USED_MODELS", set())
+    monkeypatch.setattr(pricing, "_APPLIED_PAIRS_VERSION", {})
+    monkeypatch.setattr(pricing.PRICING_CATALOG, "_entries", deepcopy(pricing.PRICING_CATALOG._entries))
+    monkeypatch.setattr(pricing, "MODEL_PRICING", deepcopy(pricing.MODEL_PRICING))
+    monkeypatch.setattr(pricing, "_PRICING_INDEX_VERSION", pricing._PRICING_INDEX_VERSION)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unexpected external refresh")
+
+    monkeypatch.setattr(app_module, "refresh_pricing", forbidden)
+    monkeypatch.setattr(aa_catalog, "get_catalog", forbidden)
+    monkeypatch.setattr(pricing, "urlopen", forbidden)
+    write_usage_sessions("codex", [_make_session(
+        "codex", "cold-sol", "Cold", "gpt-6.2-sol", input_tokens=100, cached_tokens=0, output_tokens=10,
+    )])
+    with TestClient(app_module.app) as client:
+        response = client.get("/api/routing-simulation?capability=true&time_range=all")
+    assert response.status_code == 200
+    assert any(row["canonical_model"] == "gpt-6.2-sol" for row in response.json()["destination_models"]), response.json()
+
+
 def test_capability_options_and_scenario_dispatch(tmp_path, monkeypatch) -> None:
     from src.parsers import capability_snapshot
 
