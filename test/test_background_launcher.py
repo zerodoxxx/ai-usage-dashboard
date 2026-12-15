@@ -82,6 +82,7 @@ def launcher(tmp_path):
             if out_dir := os.environ.get("AI_USAGE_TEST_OUT"):
                 with (Path(out_dir) / "servers.log").open("a") as log:
                     log.write(json.dumps([os.getpid(), os.environ.get("AI_USAGE_PREWARM")]) + "\\n")
+                (Path(out_dir) / "python-prefix").write_text(sys.prefix)
 
             server = HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler)
             if ready_port := os.environ.get("AI_USAGE_TEST_READY_PORT"):
@@ -186,7 +187,7 @@ def kill_terminal(shell_pid):
             pass
 
 
-def test_checkout_venv_is_used_without_staging_it(launcher):
+def test_checkout_venv_is_staged_for_background_runner(launcher):
     run, project, state = launcher
     conda_base = Path(run.env.pop("AI_USAGE_CONDA_BASE"))
     shutil.move(str(conda_base / "envs" / "ai-usage-dashboard"), str(project / ".venv"))
@@ -201,7 +202,9 @@ def test_checkout_venv_is_used_without_staging_it(launcher):
     started = run("--port", str(port), "--no-browser")
     assert started.returncode == 0, started.stdout + started.stderr
     assert run("--status").returncode == 0
-    assert not (state / "app" / ".venv").exists()
+    assert Path((project / "python-prefix").read_text()) == state / "app" / ".venv"
+    assert (state / "app" / ".venv" / ".ai-usage-dashboard-requirements").read_text() == "test-package==1\n"
+    assert not (project / ".venv" / ".ai-usage-dashboard-requirements").exists()
     assert run("--stop").returncode == 0
     assert run("--status").returncode != 0
 

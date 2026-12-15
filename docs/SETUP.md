@@ -115,6 +115,8 @@ For manual installation or additional options, follow the steps below. Hook inst
 
    `launch.sh` starts the server in the foreground. `bash launch_background.sh` manually starts the independent macOS background app from a runtime copy in `~/.ai-usage-dashboard/app/`, or reuses a healthy managed instance. The background app survives quitting terminal apps in the same macOS login session, with no login item or automatic restart. Use `--status`, `--stop`, or `--log` to manage it, and `--restart` to refresh the runtime copy from the current checkout, transition any prior managed instance, and run the new launcher to apply code or configuration changes. The launchers use an existing named Conda environment at `AI_USAGE_CONDA_BASE` when explicitly set, otherwise the checkout's `.venv`, then an existing legacy default Conda environment. If none exists, they create `.venv`.
 
+   When a local `.venv` exists, the macOS background launcher copies it with the app so the detached process does not need to access the checkout on the Desktop, and `--restart` refreshes the copy.
+
    Use `launch_background.sh --no-browser` for a headless launch. It skips startup prewarming unless `AI_USAGE_PREWARM=1` is set. The visible launch checks server health before opening the browser. Logs go to `~/.ai-usage-dashboard/`. Set `DASHBOARD_NICE` to an integer from 0 to 20 to choose the background server's scheduling priority (default 10).
 
 ## Optional Model Simulator setup
