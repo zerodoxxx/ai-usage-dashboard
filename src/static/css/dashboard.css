@@ -2353,3 +2353,10 @@ html.page-inactive *::after {
 html.page-inactive .odometer-ribbon {
   will-change: auto !important;
 }
+.routing-capability-controls:not([hidden]) {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}

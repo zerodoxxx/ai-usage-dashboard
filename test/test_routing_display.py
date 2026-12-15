@@ -176,6 +176,8 @@ function createHarness({ useLoader = false } = {}) {
     'routing-sim-source', 'routing-sim-role', 'routing-sim-destination',
     'routing-sim-calculate', 'routing-sim-status', 'routing-sim-benchmark-note',
     'routing-sim-error', 'routing-sim-results',
+    'routing-sim-capability', 'routing-sim-capability-controls', 'routing-sim-source-effort',
+    'routing-sim-destination-effort', 'routing-sim-weight', 'routing-sim-weight-value',
   ];
   for (const id of elementIds) {
     const tag = id.endsWith('-source') || id.endsWith('-role') || id.endsWith('-destination')
@@ -201,6 +203,8 @@ function createHarness({ useLoader = false } = {}) {
   elements['routing-sim-panel'].hidden = true;
   elements['routing-sim-toggle'].setAttribute('aria-expanded', 'false');
   elements['routing-sim-role'].value = 'all';
+  elements['routing-sim-capability'].checked = false;
+  elements['routing-sim-weight'].value = '60';
   const haikuRow = makeElement('haiku-row', 'div');
   elements['readout-haiku'].closest = (sel) => (sel === '.readout__row' ? haikuRow : null);
 
@@ -1562,7 +1566,72 @@ async function scenarioLoaderRestoresScopeAfterFailedRefresh() {
   assert.equal(h.simCalls()[0].url, '/api/routing-simulation?tool=all&time_range=month');
 }
 
+async function scenarioCapabilityAssessment() {
+  const h = createHarness();
+  await h.start();
+  h.usageCalls()[0].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.openTab(2);
+  h.elements['routing-sim-toggle'].fire('click');
+  h.simCalls()[0].resolveJson(makeOptionsPayload());
+  await h.flushMicrotasks();
+  const source = h.elements['routing-sim-source'];
+  const destination = h.elements['routing-sim-destination'];
+  source.value = 'claude|Claude Opus 4.6';
+  destination.value = 'claude|Claude Sonnet 4.6';
+  h.elements['routing-sim-capability'].checked = true;
+  h.elements['routing-sim-capability'].fire('change');
+  assert.match(h.simCalls()[1].url, /capability=true/);
+  const options = makeOptionsPayload();
+  options.benchmark = {status: 'unconfigured'};
+  options.source_models.forEach((m) => { m.default_effort = 'high'; m.available_efforts = ['high', 'max']; });
+  options.destination_models.forEach((m) => { m.default_effort = 'high'; m.available_efforts = ['max']; });
+  h.simCalls()[1].resolveJson(options);
+  await h.flushMicrotasks();
+  assert.equal(h.elements['routing-sim-benchmark-note'].hidden, true);
+  assert.equal(source.value, 'claude|Claude Opus 4.6');
+  assert.equal(h.elements['routing-sim-destination-effort'].value, 'high');
+  assert.match(h.elements['routing-sim-destination-effort'].options[0].textContent, /unavailable/);
+  assert.ok(h.elements['routing-sim-destination-effort'].options.every((option) => option.value));
+  h.elements['routing-sim-form'].fire('submit');
+  const query = new URL(h.simCalls()[2].url, 'http://localhost').searchParams;
+  assert.equal(query.get('capability'), 'true');
+  assert.equal(query.get('source_effort'), 'high');
+  assert.equal(query.get('destination_effort'), 'high');
+  assert.equal(query.get('frontiercode_weight'), '60');
+  h.simCalls()[2].resolveJson({ok: true, is_identity: true, benchmark: {status: 'invalid_key'}, assessment: {
+    status: 'trade_off', baseline_cost_usd: 100, estimated_cost_usd: 25,
+    estimated_cost_change: 0.000001, credited_savings_usd: 30, coding_gap: 0,
+    intelligence_credit: 1, coding_credit: 0.4, final_credit: 0.4,
+    limiting_factor: 'coding', caveats: ['terminalbench_warning'],
+    inputs: {source_effort: 'high', destination_effort: 'high', frontiercode_weight: 100},
+    provenance: {source: 'synthetic', date: '2026-01-01', versions: {intelligence:'5.0.2',frontiercode:'2.0',terminalbench:'4.1'}},
+    coverage: {partial: true, excluded: true},
+  }, excluded: {}});
+  await h.flushMicrotasks();
+  const html = h.elements['routing-sim-results'].innerHTML;
+  assert.match(html, /trade off/);
+  assert.match(html, /Credited routed savings/);
+  assert.match(html, /40\.0%/);
+  assert.match(html, /\+\$0\.000001/);
+  assert.equal(h.elements['routing-sim-benchmark-note'].hidden, true);
+  assert.match(html, /Partial coverage/);
+  assert.doesNotMatch(html, /Same model selected/);
+  h.elements['routing-sim-weight'].value = '100';
+  h.elements['routing-sim-weight'].fire('input');
+  assert.equal(h.elements['routing-sim-results'].hidden, true);
+  assert.match(h.simCalls()[3].url, /frontiercode_weight=100/);
+  h.elements['routing-sim-weight'].value = '50';
+  h.elements['routing-sim-weight'].fire('input');
+  assert.equal(h.simCalls()[3].aborted, true);
+  h.simCalls()[4].resolveJson({ok: true, simulated_cost_usd: 42, assessment: {status:'unassessed', reason:'snapshot_unavailable'}, excluded:{}});
+  await h.flushMicrotasks();
+  assert.match(h.elements['routing-sim-results'].innerHTML, /Legacy fallback cost/);
+  assert.doesNotMatch(h.elements['routing-sim-results'].innerHTML, /comparison-positive/);
+}
+
 const scenarios = {
+  capabilityAssessment: scenarioCapabilityAssessment,
   lazyLoadAndSavings: scenarioLazyLoadAndSavings,
   increasedCostAndIdentity: scenarioIncreasedCostAndIdentity,
   resetsStaleFilterChangesAndErrors: scenarioResetsStaleFilterChangesAndErrors,
@@ -1732,3 +1801,12 @@ def test_reopen_uses_latest_benchmark_status() -> None:
 
 def test_loader_restores_scope_after_failed_refresh() -> None:
     _run_node("loaderRestoresScopeAfterFailedRefresh")
+
+
+def test_capability_assessment_controls_rendering_and_stale_results() -> None:
+    _run_node("capabilityAssessment")
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    for control in ("source-effort", "destination-effort", "weight"):
+        assert f'for="routing-sim-{control}"' in html
+    assert 'type="range" min="0" max="100"' in html
+    assert 'id="routing-sim-capability-controls" class="routing-capability-controls" hidden' in html
