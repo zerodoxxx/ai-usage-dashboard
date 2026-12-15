@@ -59,8 +59,10 @@ def test_benchmark_task_estimate_through_http(monkeypatch):
                 },
             }
             for name, slug, cost in [
-                ("Claude Opus 4.6", "claude-opus-4-6", 2.0),
-                ("Claude Haiku 4.5", "claude-haiku-4-5", 0.5),
+                ("Claude Opus 4.6 (High, Default Fallback)", "claude-opus-4-6-high", 2.0),
+                ("Claude Opus 4.6 (Medium)", "claude-opus-4-6-medium", 3.0),
+                ("Claude Haiku 4.5 (High, Default Fallback)", "claude-haiku-4-5-high", 0.5),
+                ("Claude Haiku 4.5 (Medium)", "claude-haiku-4-5-medium", 0.9),
                 ("GPT-6 Luna (High)", "gpt-6-luna-high", 0.5),
                 ("GPT-6 Luna (Medium)", "gpt-6-luna-medium", 0.8),
             ]
@@ -108,7 +110,7 @@ def test_benchmark_task_estimate_through_http(monkeypatch):
             [("gpt-6-luna", 1_000_000, 0, 1_000_000, now)],
             reported_cost=9.50,
         ),
-        reasoning_effort="high",
+        reasoning_effort="medium",
     )
     write_usage_sessions("codex", [codex])
 
@@ -129,6 +131,8 @@ def test_benchmark_task_estimate_through_http(monkeypatch):
     payload = scenario.json()
     assert payload["benchmark"]["version"] == "5"
     assert payload["estimate"]["method"] == "task"
+    assert payload["estimate"]["source_name"] == "Claude Opus 4.6 (High, Default Fallback)"
+    assert payload["estimate"]["destination_name"] == "Claude Haiku 4.5 (High, Default Fallback)"
     assert payload["routed"]["simulated_cost_usd"] == pytest.approx(
         payload["routed"]["baseline_cost_usd"] / 4, abs=0.000001
     )
@@ -151,6 +155,7 @@ def test_benchmark_task_estimate_through_http(monkeypatch):
     codex_payload = codex_scenario.json()
     assert codex_payload["estimate"]["method"] == "task"
     assert codex_payload["estimate"]["source_name"] == "GPT-6 Luna (High)"
+    assert codex_payload["estimate"]["destination_name"] == "Claude Opus 4.6 (High, Default Fallback)"
     assert codex_payload["routed"]["baseline_cost_usd"] == pytest.approx(0.60)
     assert codex_payload["routed"]["simulated_cost_usd"] == pytest.approx(2.40)
     assert codex_payload["untouched"]["cost_usd"] == pytest.approx(

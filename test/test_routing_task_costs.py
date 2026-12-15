@@ -42,6 +42,12 @@ def catalog() -> PricingCatalog:
         aliases=("GPT-6.2 Luna",),
     )
     catalog.register(
+        "codex",
+        "gpt-5.6-terra",
+        {"uncached_input": 2.0, "cached_input": 0.20, "output": 12.0},
+        aliases=("terra", "GPT-5.6 Terra"),
+    )
+    catalog.register(
         "claude",
         "claude-unpriced-preview",
         None,
@@ -165,8 +171,8 @@ def test_task_ratio_basic_and_cache_preservation(catalog: PricingCatalog):
         output=200_000,
     )
     rows = (
-        _aa_row("Claude Opus 5.5", 0.41),
-        _aa_row("GPT-6.2 Luna", 0.082),
+        _aa_row("Claude Opus 5.5 (High)", 0.41),
+        _aa_row("GPT-6.2 Luna (High)", 0.082),
     )
 
     result = simulate_model_routing(
@@ -192,8 +198,8 @@ def test_task_ratio_basic_and_cache_preservation(catalog: PricingCatalog):
     assert result["estimate"] == {
         "method": "task",
         "reason": None,
-        "source_name": "Claude Opus 5.5",
-        "destination_name": "GPT-6.2 Luna",
+        "source_name": "Claude Opus 5.5 (High)",
+        "destination_name": "GPT-6.2 Luna (High)",
         "source_cost_per_task": pytest.approx(0.41),
         "destination_cost_per_task": pytest.approx(0.082),
         "estimated_tasks": pytest.approx(20.0),
@@ -222,8 +228,8 @@ def test_role_selected_with_untouched_preserves_untouched_and_reported_untouched
     )
     parents = {("claude", "sub-1"): ("claude", "drv-1")}
     rows = (
-        _aa_row("Claude Opus 5.5", 0.30),
-        _aa_row("Claude Sonnet 5.5", 0.15),
+        _aa_row("Claude Opus 5.5 (High)", 0.30),
+        _aa_row("Claude Sonnet 5.5 (High)", 0.15),
     )
 
     result = simulate_model_routing(
@@ -275,8 +281,8 @@ def test_api_vs_reported_and_mixed_baseline_compares_at_same_api_rates(catalog: 
 
     # Equal CPTs: routed savings must be 0.0 (same API rates), NOT inflated by reported/mixed cost!
     equal_rows = (
-        _aa_row("Claude Opus 5.5", 0.25),
-        _aa_row("Claude Sonnet 5.5", 0.25),
+        _aa_row("Claude Opus 5.5 (High)", 0.25),
+        _aa_row("Claude Sonnet 5.5 (High)", 0.25),
     )
     task_res = simulate_model_routing(
         [reported_sess, mixed_sess],
@@ -311,17 +317,14 @@ def test_api_vs_reported_and_mixed_baseline_compares_at_same_api_rates(catalog: 
     assert token_res["cache_preservation"]["simulated_cache_savings_usd"] is not None
 
 
-def test_effort_matching_and_no_cross_model_effort_leakage(catalog: PricingCatalog):
-    # Session has model=gpt-6.2-sol and reasoning_effort="high",
-    # but contains an event for Claude Opus 5.5.
-    # The "high" effort belongs ONLY to gpt-6.2-sol, NOT to the Claude Opus 5.5 event!
+def test_strict_high_only_ignores_effort_and_rejects_neutral_substitution(catalog: PricingCatalog):
     mixed_session = _session(
         "codex",
         "mix-effort-1",
         "gpt-6.2-sol",
         uncached_input=2_000_000,
         call_count=2,
-        reasoning_effort="high",
+        reasoning_effort="low",
         usage_events=[
             _event("gpt-6.2-sol", uncached_input=1_000_000),
             _event("claude-opus-5-5", uncached_input=1_000_000),
@@ -330,13 +333,10 @@ def test_effort_matching_and_no_cross_model_effort_leakage(catalog: PricingCatal
     rows = (
         _aa_row("GPT-6.2 Sol (High)", 0.30),
         _aa_row("GPT-6.2 Sol (Medium)", 0.15),
-        _aa_row("Claude Opus 5.5", 0.20),
-        _aa_row("Claude Opus 5.5 (High)", 0.99),
+        _aa_row("Claude Opus 5.5", 0.99),
+        _aa_row("Claude Opus 5.5 (High)", 0.20),
     )
 
-    # Routing Claude Opus 5.5 -> GPT-6.2 Sol:
-    # - Source (Claude Opus 5.5) did NOT inherit "high" from gpt-6.2-sol -> resolves neutral $0.20 (NOT $0.99!)
-    # - Destination (GPT-6.2 Sol) has unique observed effort "high" -> resolves GPT-6.2 Sol (High) $0.30!
     res = simulate_model_routing(
         [mixed_session],
         source_model="Claude Opus 5.5",
@@ -346,43 +346,80 @@ def test_effort_matching_and_no_cross_model_effort_leakage(catalog: PricingCatal
         task_cost_rows=rows,
     )
     assert res["ok"] is True
-    assert res["estimate"]["method"] == "task"
-    assert res["estimate"]["source_name"] == "Claude Opus 5.5"
-    assert res["estimate"]["destination_name"] == "GPT-6.2 Sol (High)"
-    assert res["estimate"]["source_cost_per_task"] == pytest.approx(0.20)
-    assert res["estimate"]["destination_cost_per_task"] == pytest.approx(0.30)
-    # Claude Opus 5.5 API cost = 1M * $4 = $4.00; simulated = 4.00 * (0.30 / 0.20) = $6.00
+    assert res["estimate"] == {
+        "method": "task",
+        "reason": None,
+        "source_name": "Claude Opus 5.5 (High)",
+        "destination_name": "GPT-6.2 Sol (High)",
+        "source_cost_per_task": pytest.approx(0.20),
+        "destination_cost_per_task": pytest.approx(0.30),
+        "estimated_tasks": pytest.approx(20.0),
+    }
     assert res["routed"]["baseline_cost_usd"] == pytest.approx(4.00)
     assert res["routed"]["simulated_cost_usd"] == pytest.approx(6.00)
 
+    # Without a High row for Claude Opus 5.5, neutral row must NOT be substituted -> unmatched.
+    no_high = simulate_model_routing(
+        [mixed_session],
+        source_model="Claude Opus 5.5",
+        role="all",
+        destination_model="gpt-6.2-sol",
+        catalog=catalog,
+        task_cost_rows=(
+            _aa_row("GPT-6.2 Sol (High)", 0.30),
+            _aa_row("Claude Opus 5.5", 0.20),
+        ),
+    )
+    assert no_high["ok"] is True
+    assert no_high["estimate"]["method"] == "tokens"
+    assert no_high["estimate"]["reason"] == "unmatched"
+    assert no_high["routed"]["simulated_cost_usd"] == pytest.approx(3.00)
 
-def test_observed_destination_effort_multiple_falls_back_when_ambiguous(catalog: PricingCatalog):
+
+def test_ambiguous_or_missing_high_falls_back_to_unmatched(catalog: PricingCatalog):
     src_sess = _session("claude-code", "s-src", "Claude Opus 5.5", uncached_input=1_000_000)
     dest_high = _session("codex", "s-dh", "gpt-6.2-sol", uncached_input=100_000, reasoning_effort="high")
     dest_med = _session("codex", "s-dm", "gpt-6.2-sol", uncached_input=100_000, reasoning_effort="medium")
-    rows = (
-        _aa_row("Claude Opus 5.5", 0.20),
-        _aa_row("GPT-6.2 Sol (High)", 0.30),
-        _aa_row("GPT-6.2 Sol (Medium)", 0.15),
-    )
 
-    res = simulate_model_routing(
+    # Conflicting destination efforts still match unique High-to-High.
+    matched = simulate_model_routing(
         [src_sess, dest_high, dest_med],
         source_model="Claude Opus 5.5",
         role="all",
         destination_model="gpt-6.2-sol",
         catalog=catalog,
-        task_cost_rows=rows,
+        task_cost_rows=(
+            _aa_row("Claude Opus 5.5 (High)", 0.20),
+            _aa_row("GPT-6.2 Sol (High)", 0.30),
+            _aa_row("GPT-6.2 Sol (Medium)", 0.15),
+        ),
     )
-    assert res["ok"] is True
-    assert res["estimate"]["method"] == "tokens"
-    assert res["estimate"]["reason"] == "mixed_effort"
-    assert res["estimate"]["estimated_tasks"] is None
-    # Falls back to token pricing: 1M * $3 = $3.00 for routed Opus -> Sol
-    assert res["routed"]["simulated_cost_usd"] == pytest.approx(3.00)
+    assert matched["ok"] is True
+    assert matched["estimate"]["method"] == "task"
+    assert matched["estimate"]["destination_name"] == "GPT-6.2 Sol (High)"
+    assert matched["routed"]["simulated_cost_usd"] == pytest.approx(6.00)
+
+    # Duplicate High benchmark rows on destination -> ambiguous -> unmatched token fallback.
+    dup_high = simulate_model_routing(
+        [src_sess, dest_high, dest_med],
+        source_model="Claude Opus 5.5",
+        role="all",
+        destination_model="gpt-6.2-sol",
+        catalog=catalog,
+        task_cost_rows=(
+            _aa_row("Claude Opus 5.5 (High)", 0.20),
+            _aa_row("GPT-6.2 Sol (High)", 0.30),
+            _aa_row("GPT-6.2 Sol (High, Default Fallback)", 0.32),
+        ),
+    )
+    assert dup_high["ok"] is True
+    assert dup_high["estimate"]["method"] == "tokens"
+    assert dup_high["estimate"]["reason"] == "unmatched"
+    assert dup_high["estimate"]["estimated_tasks"] is None
+    assert dup_high["routed"]["simulated_cost_usd"] == pytest.approx(3.00)
 
 
-def test_source_multiple_effort_variants_resolved_vs_unresolved_fallback(catalog: PricingCatalog):
+def test_single_high_ratio_applies_across_mixed_and_missing_source_efforts(catalog: PricingCatalog):
     s_high = _session(
         "codex", "s-h", "gpt-6.2-sol", uncached_input=1_000_000, reasoning_effort="high"
     )  # API = $3.00
@@ -393,45 +430,46 @@ def test_source_multiple_effort_variants_resolved_vs_unresolved_fallback(catalog
         "codex", "s-n", "gpt-6.2-sol", uncached_input=1_000_000
     )  # API = $3.00
 
-    rows_both = (
+    rows_high = (
         _aa_row("GPT-6.2 Sol (High)", 0.30),
         _aa_row("GPT-6.2 Sol (Medium)", 0.15),
-        _aa_row("Claude Sonnet 5.5", 0.10),
+        _aa_row("Claude Sonnet 5.5 (High)", 0.10),
     )
 
-    # Both efforts resolve cleanly -> grouped task calculation for whole slice:
-    # high: 3.00 / 0.30 = 10 tasks -> 10 * 0.10 = $1.00
-    # med:  3.00 / 0.15 = 20 tasks -> 20 * 0.10 = $2.00
-    resolved = simulate_model_routing(
-        [s_high, s_med],
+    # All $9.00 of source API spend uses single High-to-High ratio (0.10 / 0.30).
+    res = simulate_model_routing(
+        [s_high, s_med, s_none],
         source_model="gpt-6.2-sol",
         role="all",
         destination_model="Claude Sonnet 5.5",
         catalog=catalog,
-        task_cost_rows=rows_both,
+        task_cost_rows=rows_high,
     )
-    assert resolved["ok"] is True
-    assert resolved["estimate"]["method"] == "task"
-    assert resolved["estimate"]["reason"] is None
-    assert resolved["estimate"]["estimated_tasks"] == pytest.approx(30.0)
-    assert resolved["routed"]["simulated_cost_usd"] == pytest.approx(3.00)
+    assert res["ok"] is True
+    assert res["estimate"]["method"] == "task"
+    assert res["estimate"]["reason"] is None
+    assert res["estimate"]["source_name"] == "GPT-6.2 Sol (High)"
+    assert res["estimate"]["destination_name"] == "Claude Sonnet 5.5 (High)"
+    assert res["estimate"]["estimated_tasks"] == pytest.approx(30.0)
+    assert res["routed"]["baseline_cost_usd"] == pytest.approx(9.00)
+    assert res["routed"]["simulated_cost_usd"] == pytest.approx(3.00)
 
-    # One resolved (high) + one unresolved (none with [High, Medium] variants) ->
-    # MUST fall back to tokens for the WHOLE selected slice (no hybrid task+token!).
-    unresolved = simulate_model_routing(
-        [s_high, s_none],
+    # Only Medium source row available (even when usage is medium) -> unmatched token fallback.
+    med_only = simulate_model_routing(
+        [s_med],
         source_model="gpt-6.2-sol",
         role="all",
         destination_model="Claude Sonnet 5.5",
         catalog=catalog,
-        task_cost_rows=rows_both,
+        task_cost_rows=(
+            _aa_row("GPT-6.2 Sol (Medium)", 0.15),
+            _aa_row("Claude Sonnet 5.5 (High)", 0.10),
+        ),
     )
-    assert unresolved["ok"] is True
-    assert unresolved["estimate"]["method"] == "tokens"
-    assert unresolved["estimate"]["reason"] == "mixed_effort"
-    assert unresolved["estimate"]["estimated_tasks"] is None
-    # Whole slice uses token rates: 2M uncached * $2.00/M = $4.00
-    assert unresolved["routed"]["simulated_cost_usd"] == pytest.approx(4.00)
+    assert med_only["ok"] is True
+    assert med_only["estimate"]["method"] == "tokens"
+    assert med_only["estimate"]["reason"] == "unmatched"
+    assert med_only["routed"]["simulated_cost_usd"] == pytest.approx(2.00)
 
 
 def test_identity_routing_with_task_rows_uses_identity_method(catalog: PricingCatalog):
@@ -445,7 +483,7 @@ def test_identity_routing_with_task_rows_uses_identity_method(catalog: PricingCa
         cost_source="reported",
         pricing_status="reported",
     )
-    rows = (_aa_row("Claude Opus 5.5", 0.25),)
+    rows = (_aa_row("Claude Opus 5.5 (High)", 0.25),)
 
     res = simulate_model_routing(
         [session],
@@ -482,7 +520,7 @@ def test_unmatched_unpriced_partial_and_invalid_cpt_fallbacks(catalog: PricingCa
         role="all",
         destination_model="Claude Sonnet 5.5",
         catalog=catalog,
-        task_cost_rows=(_aa_row("Claude Opus 5.5", 0.25),),
+        task_cost_rows=(_aa_row("Claude Opus 5.5 (High)", 0.25),),
     )
     assert unmatched["ok"] is True
     assert unmatched["estimate"]["method"] == "tokens"
@@ -507,8 +545,8 @@ def test_unmatched_unpriced_partial_and_invalid_cpt_fallbacks(catalog: PricingCa
         destination_model="Claude Sonnet 5.5",
         catalog=catalog,
         task_cost_rows=(
-            _aa_row("claude-unpriced-preview", 0.50),
-            _aa_row("Claude Sonnet 5.5", 0.10),
+            _aa_row("claude-unpriced-preview (High)", 0.50),
+            _aa_row("Claude Sonnet 5.5 (High)", 0.10),
         ),
     )
     assert unpriced["ok"] is True
@@ -528,8 +566,8 @@ def test_unmatched_unpriced_partial_and_invalid_cpt_fallbacks(catalog: PricingCa
         destination_model="Claude Sonnet 5.5",
         catalog=catalog,
         task_cost_rows=(
-            _aa_row("Claude Opus 5.5", 0.20),
-            _aa_row("Claude Sonnet 5.5", 0.10),
+            _aa_row("Claude Opus 5.5 (High)", 0.20),
+            _aa_row("Claude Sonnet 5.5 (High)", 0.10),
         ),
     )
     assert partial["ok"] is True
@@ -558,8 +596,8 @@ def test_no_intermediate_rounding(catalog: PricingCatalog):
         usage_events=events,
     )
     rows = (
-        _aa_row("Claude Opus 5.5", 0.3),
-        _aa_row("Claude Sonnet 5.5", 2.1),
+        _aa_row("Claude Opus 5.5 (High)", 0.3),
+        _aa_row("Claude Sonnet 5.5 (High)", 2.1),
     )
 
     res = simulate_model_routing(
@@ -590,8 +628,8 @@ def test_invalid_cpt_no_matching_usage_and_insufficient_input(catalog: PricingCa
         destination_model="Claude Sonnet 5.5",
         catalog=catalog,
         task_cost_rows=(
-            _aa_row("Claude Opus 5.5", 0.0),
-            _aa_row("Claude Sonnet 5.5", 0.10),
+            _aa_row("Claude Opus 5.5 (High)", 0.0),
+            _aa_row("Claude Sonnet 5.5 (High)", 0.10),
         ),
     )
     assert bad_cpt["ok"] is True
@@ -608,8 +646,8 @@ def test_invalid_cpt_no_matching_usage_and_insufficient_input(catalog: PricingCa
         parents={},
         catalog=catalog,
         task_cost_rows=(
-            _aa_row("Claude Opus 5.5", 0.20),
-            _aa_row("Claude Sonnet 5.5", 0.10),
+            _aa_row("Claude Opus 5.5 (High)", 0.20),
+            _aa_row("Claude Sonnet 5.5 (High)", 0.10),
         ),
     )
     assert no_match["ok"] is True
@@ -625,14 +663,14 @@ def test_invalid_cpt_no_matching_usage_and_insufficient_input(catalog: PricingCa
         role="all",
         destination_model="nonexistent-model",
         catalog=catalog,
-        task_cost_rows=(_aa_row("Claude Opus 5.5", 0.20),),
+        task_cost_rows=(_aa_row("Claude Opus 5.5 (High)", 0.20),),
     )
     assert failed["ok"] is False
     assert failed["status"] == "insufficient_input"
     assert "estimate" not in failed
 
 
-def test_task_cost_rows_indexed_once_across_arbitrary_efforts_and_lone_variant_not_matched(
+def test_task_cost_rows_indexed_once_across_arbitrary_events_and_non_high_unmatched(
     catalog: PricingCatalog,
 ):
     events = [
@@ -650,7 +688,7 @@ def test_task_cost_rows_indexed_once_across_arbitrary_efforts_and_lone_variant_n
     rows_30 = (
         _CountingRow("GPT-6.2 Sol (High)", 0.30),
         _CountingRow("GPT-6.2 Sol (Medium)", 0.15),
-        _CountingRow("Claude Sonnet 5.5", 0.10),
+        _CountingRow("Claude Sonnet 5.5 (High)", 0.10),
     )
 
     res_30 = simulate_model_routing(
@@ -662,60 +700,97 @@ def test_task_cost_rows_indexed_once_across_arbitrary_efforts_and_lone_variant_n
         task_cost_rows=rows_30,
     )
     assert res_30["ok"] is True
-    assert res_30["estimate"]["method"] == "tokens"
-    assert res_30["estimate"]["reason"] == "mixed_effort"
+    assert res_30["estimate"]["method"] == "task"
+    assert res_30["estimate"]["source_name"] == "GPT-6.2 Sol (High)"
+    assert res_30["estimate"]["destination_name"] == "Claude Sonnet 5.5 (High)"
     for row in rows_30:
         assert dict(row.key_reads) == {"name": 1, "cost_per_task": 1}
 
-    # Unknown raw effort string must NOT match a lone specified variant.
-    session_lone = _session(
-        "codex",
-        "s-unknown-effort",
-        "gpt-6.2-sol",
-        uncached_input=1_000_000,
-        reasoning_effort="unknown-raw-effort",
-    )
-    rows_lone = (
+    # Neutral destination row without (High) must NOT match and still reads each row once.
+    rows_neutral = (
         _CountingRow("GPT-6.2 Sol (High)", 0.30),
         _CountingRow("Claude Sonnet 5.5", 0.10),
     )
-    res_lone = simulate_model_routing(
-        [session_lone],
+    res_neutral = simulate_model_routing(
+        [session_30],
         source_model="gpt-6.2-sol",
         role="all",
         destination_model="Claude Sonnet 5.5",
         catalog=catalog,
-        task_cost_rows=rows_lone,
+        task_cost_rows=rows_neutral,
     )
-    assert res_lone["ok"] is True
-    assert res_lone["estimate"]["method"] == "tokens"
-    assert res_lone["estimate"]["reason"] == "unmatched"
-    for row in rows_lone:
+    assert res_neutral["ok"] is True
+    assert res_neutral["estimate"]["method"] == "tokens"
+    assert res_neutral["estimate"]["reason"] == "unmatched"
+    for row in rows_neutral:
         assert dict(row.key_reads) == {"name": 1, "cost_per_task": 1}
 
-    # Matched task-cost scenario must also read each row once (name/cost cached in index).
-    session_matched = _session(
+
+def test_terra_low_and_unknown_to_sonnet_uses_high_to_high_despite_conflicting_destination_efforts(
+    catalog: PricingCatalog,
+):
+    terra_low = _session(
         "codex",
-        "s-matched",
-        "gpt-6.2-sol",
-        uncached_input=1_000_000,
-        reasoning_effort="high",
+        "terra-low",
+        "terra",
+        uncached_input=1_000_000,  # $2.00 API
+        reasoning_effort="low",
     )
-    rows_matched = (
-        _CountingRow("GPT-6.2 Sol (High)", 0.30),
-        _CountingRow("Claude Sonnet 5.5", 0.10),
+    terra_unknown = _session(
+        "codex",
+        "terra-unk",
+        "gpt-5.6-terra",
+        uncached_input=500_000,
+        output=250_000,  # $1.00 + $3.00 = $4.00 API
     )
-    res_matched = simulate_model_routing(
-        [session_matched],
-        source_model="gpt-6.2-sol",
+    sonnet_low = _session(
+        "claude-code",
+        "son-low",
+        "claude-sonnet-5-5",
+        uncached_input=100_000,  # $0.20 API
+        reasoning_effort="low",
+    )
+    sonnet_max = _session(
+        "claude-code",
+        "son-max",
+        "Claude Sonnet 5.5",
+        uncached_input=100_000,  # $0.20 API
+        reasoning_effort="max",
+    )
+    rows = (
+        _aa_row("GPT-5.6 Terra (Low)", 0.05),
+        _aa_row("GPT-5.6 Terra (Medium)", 0.15),
+        _aa_row("GPT-5.6 Terra (High)", 0.30),
+        _aa_row("GPT-5.6 Terra (Max)", 0.60),
+        _aa_row("Claude Sonnet 5.5 (Low)", 0.04),
+        _aa_row("Claude Sonnet 5.5 (Medium)", 0.08),
+        _aa_row("Claude Sonnet 5.5 (High, Default Fallback)", 0.15),
+        _aa_row("Claude Sonnet 5.5 (Max)", 0.35),
+    )
+
+    res = simulate_model_routing(
+        [terra_low, terra_unknown, sonnet_low, sonnet_max],
+        source_model="terra",
         role="all",
-        destination_model="Claude Sonnet 5.5",
+        destination_model="claude-sonnet-5-5",
         catalog=catalog,
-        task_cost_rows=rows_matched,
+        task_cost_rows=rows,
     )
-    assert res_matched["ok"] is True
-    assert res_matched["estimate"]["method"] == "task"
-    assert res_matched["estimate"]["source_name"] == "GPT-6.2 Sol (High)"
-    assert res_matched["estimate"]["destination_name"] == "Claude Sonnet 5.5"
-    for row in rows_matched:
-        assert dict(row.key_reads) == {"name": 1, "cost_per_task": 1}
+
+    assert res["ok"] is True
+    assert res["estimate"] == {
+        "method": "task",
+        "reason": None,
+        "source_name": "GPT-5.6 Terra (High)",
+        "destination_name": "Claude Sonnet 5.5 (High, Default Fallback)",
+        "source_cost_per_task": pytest.approx(0.30),
+        "destination_cost_per_task": pytest.approx(0.15),
+        "estimated_tasks": pytest.approx(20.0),
+    }
+    assert res["routed"]["baseline_cost_usd"] == pytest.approx(6.00)
+    assert res["routed"]["simulated_cost_usd"] == pytest.approx(3.00)
+    assert res["untouched"]["cost_usd"] == pytest.approx(0.40)
+    assert res["baseline_cost_usd"] == pytest.approx(6.40)
+    assert res["simulated_cost_usd"] == pytest.approx(3.40)
+    assert res["cache_preservation"]["simulated_cost_uncached_usd"] is None
+    assert res["cache_preservation"]["simulated_cache_savings_usd"] is None
