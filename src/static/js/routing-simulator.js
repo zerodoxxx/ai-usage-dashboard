@@ -1091,6 +1091,7 @@
     state.scope = normalized;
     state.scopeKey = nextKey;
     state.loadedScopeKey = null;
+    state.capabilityEfforts = null;
     state.benchmarkStatus = '';
     state.options = null;
     renderBenchmarkNote(null);

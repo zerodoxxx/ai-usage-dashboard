@@ -1748,6 +1748,49 @@ async function scenarioCapabilityEffortsSurviveModeToggle() {
   assert.equal(destinationEffort.value, 'max');
 }
 
+async function scenarioCapabilityEffortsDiscardedOnScopeChange() {
+  const h = createHarness({restoredCapability: true});
+  await h.start();
+  h.usageCalls()[0].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.openTab(2);
+  h.elements['routing-sim-toggle'].fire('click');
+  h.simCalls()[0].resolveJson(makeCapabilityOptions());
+  await h.flushMicrotasks();
+  const source = h.elements['routing-sim-source'];
+  const destination = h.elements['routing-sim-destination'];
+  const destinationEffort = h.elements['routing-sim-destination-effort'];
+  const capability = h.elements['routing-sim-capability'];
+  source.value = 'claude|Claude Opus 4.6';
+  source.fire('change');
+  destination.value = 'claude|Claude Sonnet 4.6';
+  destination.fire('change');
+  destinationEffort.value = 'max';
+  capability.checked = false;
+  capability.fire('change');
+  h.simCalls()[1].resolveJson(makeOptionsPayload());
+  await h.flushMicrotasks();
+  capability.checked = true;
+  capability.fire('change');
+  h.simCalls()[2].resolveJson(makeCapabilityOptions());
+  await h.flushMicrotasks();
+  assert.equal(destinationEffort.value, 'max');
+  const keptDestination = destination.value;
+
+  h.window.DashboardRoutingSimulator.setScope({tool: 'claude-code', timeRange: 'month'});
+  capability.checked = false;
+  capability.fire('change');
+  h.simCalls()[4].resolveJson(makeOptionsPayload());
+  await h.flushMicrotasks();
+  assert.equal(destination.value, keptDestination);
+  capability.checked = true;
+  capability.fire('change');
+  h.simCalls()[5].resolveJson(makeCapabilityOptions());
+  await h.flushMicrotasks();
+  assert.equal(destination.value, keptDestination);
+  assert.equal(destinationEffort.value, 'high');
+}
+
 async function scenarioCollapseDuringModeToggleReloadsOptions() {
   const h = createHarness({restoredCapability: true});
   await h.start();
@@ -1885,6 +1928,7 @@ const scenarios = {
   tinyAssessmentAmounts: scenarioTinyAssessmentAmounts,
   unassessedKeepsCostOnlyBreakdown: scenarioUnassessedKeepsCostOnlyBreakdown,
   capabilityEffortsSurviveModeToggle: scenarioCapabilityEffortsSurviveModeToggle,
+  capabilityEffortsDiscardedOnScopeChange: scenarioCapabilityEffortsDiscardedOnScopeChange,
   collapseDuringModeToggleReloadsOptions: scenarioCollapseDuringModeToggleReloadsOptions,
   capabilityOptions: scenarioCapabilityOptions,
   capabilityAssessment: scenarioCapabilityAssessment,
@@ -2075,6 +2119,10 @@ def test_capability_options_restore_and_explain_snapshot() -> None:
 
 def test_capability_efforts_survive_mode_toggle() -> None:
     _run_node("capabilityEffortsSurviveModeToggle")
+
+
+def test_capability_efforts_discarded_on_scope_change() -> None:
+    _run_node("capabilityEffortsDiscardedOnScopeChange")
 
 
 def test_collapse_during_mode_toggle_reloads_options() -> None:
