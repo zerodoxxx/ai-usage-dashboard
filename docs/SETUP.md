@@ -133,6 +133,33 @@ When the simulator is first opened, the server uses the key to fetch the paginat
 
 For each model in a pair, the simulator uses the Medium reasoning effort cost per task for Gemini Neon and GPT Astra and High for all other models, regardless of recorded session effort. If a key or usable snapshot is unavailable, or either model lacks a unique benchmark for its required effort, the simulator falls back to estimating with the observed tokens and target model rates. It does not substitute another effort benchmark.
 
+## Optional capability assessment setup
+
+The opt-in capability assessment reads `~/.config/ai-usage-dashboard/capabilities.json` on the server. It works offline and needs no API key. Supply a dated snapshot that you are authorized to use. The application reads it without writing to it and does not combine its scores or task costs with the separate Artificial Analysis catalog cache. Keep the file private and owned by the dashboard user, with no group or other permissions. It must be a regular file, not a symbolic link.
+
+The following values are synthetic and illustrate the format. Scores are in percentage points and `cost_per_task` is positive USD per Intelligence Index task.
+
+```json
+{
+  "date": "2026-12-15",
+  "source": "Synthetic example",
+  "versions": {
+    "intelligence": "5.0.2",
+    "frontiercode": "2.0",
+    "terminalbench": "4.1"
+  },
+  "units": "percentage_points",
+  "rows": [
+    {"provider": "claude", "model": "Claude Opus 5.5", "effort": "high", "intelligence": 50, "frontiercode": 40, "terminalbench": 60, "cost_per_task": 4},
+    {"provider": "claude", "model": "Claude Opus 5.6", "effort": "high", "intelligence": 50, "frontiercode": 38, "terminalbench": 54, "cost_per_task": 1}
+  ]
+}
+```
+
+Use `claude`, `antigravity`, or `codex` for the provider, the exact model generation, and one row per supported effort. To add a generation, add complete rows for its efforts and retain older generation rows needed for historical comparisons. Evidence matching requires an exact generation or an explicit generation-specific alias. A price match alone does not establish benchmark identity. Both sides of an assessment must have complete entries in the same snapshot and compatible suite versions. The available efforts come from those entries. Defaults are Medium for Gemini Neon and GPT Astra and High for other models, and an unavailable default is not silently replaced.
+
+If the assessment reports unavailable, invalid, ambiguous, or incompatible evidence, check the path, ownership and permissions, JSON syntax, source and date, units, suite versions, numeric values, and duplicate provider/model/effort rows. Correct the file and retry. The assessment stays unassessed until it has usable evidence. The ordinary simulator remains available with its existing fallback. When upgrading or rolling back the application, preserve this file and the separate catalog cache. To roll back the feature, use the ordinary simulator or restore the previous application version and restart it. No usage database migration is required.
+
 ## Data sources
 
 | Tool | Database provider | Writer inputs | Capture |

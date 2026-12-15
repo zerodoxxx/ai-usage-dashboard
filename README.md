@@ -98,3 +98,4 @@ The dashboard runs at http://127.0.0.1:8765.
 
 - The [setup guide](docs/SETUP.md) covers database migration, Codex transcript retention, the background launcher, T3 Code import, environment variables, and the API.
 - [How it works](HOW_IT_WORKS.md) explains the read path, estimates, and caches.
+- The [capability adjustments guide](docs/capability-simulator.html) explains the opt-in assessment with synthetic examples. The live simulator uses a private, user-supplied snapshot described in the [setup guide](docs/SETUP.md#optional-capability-assessment-setup).
