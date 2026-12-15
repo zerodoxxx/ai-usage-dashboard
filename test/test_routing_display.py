@@ -148,7 +148,7 @@ function makeElement(id, tag = 'div', extra = {}) {
   return el;
 }
 
-function createHarness({ useLoader = false } = {}) {
+function createHarness({ useLoader = false, restoredCapability = false } = {}) {
   const elements = {};
   const elementIds = [
     'topbar', 'tool-filter', 'range-control', 'range-popover', 'time-range-select',
@@ -177,6 +177,7 @@ function createHarness({ useLoader = false } = {}) {
     'routing-sim-calculate', 'routing-sim-status', 'routing-sim-benchmark-note',
     'routing-sim-error', 'routing-sim-results',
     'routing-sim-capability', 'routing-sim-capability-controls', 'routing-sim-source-effort',
+    'routing-sim-capability-reason',
     'routing-sim-destination-effort', 'routing-sim-weight', 'routing-sim-weight-value',
   ];
   for (const id of elementIds) {
@@ -203,7 +204,8 @@ function createHarness({ useLoader = false } = {}) {
   elements['routing-sim-panel'].hidden = true;
   elements['routing-sim-toggle'].setAttribute('aria-expanded', 'false');
   elements['routing-sim-role'].value = 'all';
-  elements['routing-sim-capability'].checked = false;
+  elements['routing-sim-capability'].checked = restoredCapability;
+  elements['routing-sim-capability-controls'].hidden = true;
   elements['routing-sim-weight'].value = '60';
   const haikuRow = makeElement('haiku-row', 'div');
   elements['readout-haiku'].closest = (sel) => (sel === '.readout__row' ? haikuRow : null);
@@ -1615,22 +1617,85 @@ async function scenarioCapabilityAssessment() {
   assert.match(html, /40\.0%/);
   assert.match(html, /\+\$0\.000001/);
   assert.equal(h.elements['routing-sim-benchmark-note'].hidden, true);
-  assert.match(html, /Partial coverage/);
+  assert.match(html, /Partial routed coverage/);
   assert.doesNotMatch(html, /Same model selected/);
   h.elements['routing-sim-weight'].value = '100';
   h.elements['routing-sim-weight'].fire('input');
   assert.equal(h.elements['routing-sim-results'].hidden, true);
+  assert.equal(h.simCalls().length, 3);
+  assert.equal(h.elements['routing-sim-weight-value'].textContent, '100%');
+  h.elements['routing-sim-weight'].value = '90';
+  h.elements['routing-sim-weight'].fire('input');
+  assert.equal(h.simCalls().length, 3);
+  h.elements['routing-sim-weight'].value = '100';
+  h.elements['routing-sim-weight'].fire('change');
   assert.match(h.simCalls()[3].url, /frontiercode_weight=100/);
   h.elements['routing-sim-weight'].value = '50';
   h.elements['routing-sim-weight'].fire('input');
   assert.equal(h.simCalls()[3].aborted, true);
+  assert.equal(h.simCalls().length, 4);
+  h.elements['routing-sim-weight'].fire('change');
   h.simCalls()[4].resolveJson({ok: true, simulated_cost_usd: 42, assessment: {status:'unassessed', reason:'snapshot_unavailable'}, excluded:{}});
   await h.flushMicrotasks();
   assert.match(h.elements['routing-sim-results'].innerHTML, /Legacy fallback cost/);
   assert.doesNotMatch(h.elements['routing-sim-results'].innerHTML, /comparison-positive/);
 }
 
+async function scenarioCapabilityOptions() {
+  const h = createHarness({restoredCapability: true});
+  await h.start();
+  assert.equal(h.elements['routing-sim-capability-controls'].hidden, false);
+  h.usageCalls()[0].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.openTab(2);
+  h.elements['routing-sim-toggle'].fire('click');
+  const options = makeOptionsPayload();
+  options.source_models.forEach((m) => { m.default_effort = 'high'; m.available_efforts = ['high', 'max']; });
+  options.destination_models.forEach((m) => { m.default_effort = 'high'; m.available_efforts = ['high', 'max']; });
+  options.capability_reason = 'snapshot_invalid';
+  h.simCalls()[0].resolveJson(options);
+  await h.flushMicrotasks();
+  const reason = h.elements['routing-sim-capability-reason'];
+  assert.match(reason.textContent, /regular.*symbolic link/i);
+  assert.match(reason.textContent, /owner.*600.*JSON/i);
+  const source = h.elements['routing-sim-source'];
+  const destination = h.elements['routing-sim-destination'];
+  source.value = 'claude|Claude Opus 4.6';
+  source.fire('change');
+  destination.value = 'claude|Claude Sonnet 4.6';
+  destination.fire('change');
+  h.elements['routing-sim-source-effort'].value = 'max';
+  h.elements['routing-sim-destination-effort'].value = 'max';
+  h.window.DashboardRoutingSimulator.setScope({tool:'claude-code',timeRange:'month'});
+  options.capability_reason = 'snapshot_ambiguous';
+  h.simCalls()[1].resolveJson(options);
+  await h.flushMicrotasks();
+  assert.match(reason.textContent, /duplicate/i);
+  assert.equal(source.value, 'claude|Claude Opus 4.6');
+  assert.equal(h.elements['routing-sim-source-effort'].value, 'max');
+  assert.equal(h.elements['routing-sim-destination-effort'].value, 'max');
+  source.value = 'claude|Claude Sonnet 4.6';
+  source.fire('change');
+  assert.equal(h.elements['routing-sim-source-effort'].value, 'high');
+  options.capability_reason = 'version_mismatch';
+  h.window.DashboardRoutingSimulator.loadOptions();
+  h.simCalls()[2].resolveJson(options);
+  await h.flushMicrotasks();
+  assert.match(reason.textContent, /version/i);
+  options.capability_reason = 'snapshot_unavailable';
+  h.window.DashboardRoutingSimulator.loadOptions();
+  h.simCalls()[3].resolveJson(options);
+  await h.flushMicrotasks();
+  assert.match(reason.textContent, /snapshot.*(?:missing|unavailable)/i);
+  options.capability_reason = null;
+  h.window.DashboardRoutingSimulator.loadOptions();
+  h.simCalls()[4].resolveJson(options);
+  await h.flushMicrotasks();
+  assert.equal(reason.hidden, true);
+}
+
 const scenarios = {
+  capabilityOptions: scenarioCapabilityOptions,
   capabilityAssessment: scenarioCapabilityAssessment,
   lazyLoadAndSavings: scenarioLazyLoadAndSavings,
   increasedCostAndIdentity: scenarioIncreasedCostAndIdentity,
@@ -1810,3 +1875,8 @@ def test_capability_assessment_controls_rendering_and_stale_results() -> None:
         assert f'for="routing-sim-{control}"' in html
     assert 'type="range" min="0" max="100"' in html
     assert 'id="routing-sim-capability-controls" class="routing-capability-controls" hidden' in html
+    assert 'id="routing-sim-capability" autocomplete="off"' in html
+
+
+def test_capability_options_restore_and_explain_snapshot() -> None:
+    _run_node("capabilityOptions")

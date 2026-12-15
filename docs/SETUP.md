@@ -156,9 +156,15 @@ The following values are synthetic and illustrate the format. Scores are in perc
 }
 ```
 
-Use `claude`, `antigravity`, or `codex` for the provider, the exact model generation, and one row per supported effort. To add a generation, add complete rows for its efforts and retain older generation rows needed for historical comparisons. Evidence matching requires an exact generation or an explicit generation-specific alias. A price match alone does not establish benchmark identity. Both sides of an assessment must have complete entries in the same snapshot and compatible suite versions. The available efforts come from those entries. Defaults are Medium for Gemini Neon and GPT Astra and High for other models, and an unavailable default is not silently replaced.
+Use `claude`, `antigravity`, or `codex` for the provider, the exact model generation, and one row per supported effort. To add a generation, add complete rows for its efforts and retain older generation rows needed for historical comparisons. Evidence matching requires an exact generation or an explicit generation-specific alias. A Claude model ID with a valid `-YYYYMMDD` suffix matches its explicit base generation. A price match alone does not establish benchmark identity. Both sides of an assessment must have complete entries in the same snapshot and compatible suite versions. The available efforts come from those entries. Defaults are Medium for Gemini Neon and GPT Astra and High for other models, and an unavailable default is not silently replaced.
 
-If the assessment reports unavailable, invalid, ambiguous, or incompatible evidence, check the path, ownership and permissions, JSON syntax, source and date, units, suite versions, numeric values, and duplicate provider/model/effort rows. Correct the file and retry. The assessment stays unassessed until it has usable evidence. The ordinary simulator remains available with its existing fallback. When upgrading or rolling back the application, preserve this file and the separate catalog cache. To roll back the feature, use the ordinary simulator or restore the previous application version and restart it. No usage database migration is required.
+If the assessment reports `snapshot_invalid`, check the file locally without displaying its contents:
+
+1. Run `test -f ~/.config/ai-usage-dashboard/capabilities.json && test ! -L ~/.config/ai-usage-dashboard/capabilities.json` to check that it is a regular file and not a symbolic link. Success produces no output.
+2. Run `ls -l ~/.config/ai-usage-dashboard/capabilities.json` and `id -un`. The file owner must be the dashboard user and permissions must grant no access to group or others, such as `-rw-------`.
+3. Run `python -m json.tool ~/.config/ai-usage-dashboard/capabilities.json > /dev/null` to check JSON syntax without printing the snapshot.
+
+Also check the path, source and date, units, suite versions, and numeric values. Repeated JSON object keys or duplicate provider/model/effort rows are ambiguous. Correct the file and retry. The assessment stays unassessed until it has usable evidence. The ordinary simulator remains available with its existing fallback. When upgrading or rolling back the application, preserve this file and the separate catalog cache. To roll back the feature, use the ordinary simulator or restore the previous application version and restart it. No usage database migration is required.
 
 ## Data sources
 

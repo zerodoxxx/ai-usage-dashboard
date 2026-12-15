@@ -528,9 +528,10 @@
                 </div>
                 <button type="submit" id="routing-sim-calculate" class="button" disabled>Calculate</button>
                 <div class="field" style="flex: 1 1 100%;">
-                  <label><input type="checkbox" id="routing-sim-capability"> Assess capability-adjusted savings</label>
+                  <label><input type="checkbox" id="routing-sim-capability" autocomplete="off"> Assess capability-adjusted savings</label>
                 </div>
                 <div id="routing-sim-capability-controls" class="routing-capability-controls" hidden>
+                  <p id="routing-sim-capability-reason" class="footnote" role="status" aria-live="polite" hidden></p>
                   <div class="field" style="flex: 1 1 160px;"><label class="field__label" for="routing-sim-source-effort">Source effort assumption</label><select id="routing-sim-source-effort" class="control control--select"></select></div>
                   <div class="field" style="flex: 1 1 160px;"><label class="field__label" for="routing-sim-destination-effort">Destination effort assumption</label><select id="routing-sim-destination-effort" class="control control--select"></select></div>
                   <div class="field" style="flex: 1 1 220px;"><label class="field__label" for="routing-sim-weight">FrontierCode mix for weighted gap <output id="routing-sim-weight-value" for="routing-sim-weight">60%</output></label><input id="routing-sim-weight" type="range" min="0" max="100" step="1" value="60" list="routing-sim-weight-presets"><datalist id="routing-sim-weight-presets"><option value="50" label="50%"></option><option value="60" label="60%"></option><option value="65" label="65%"></option><option value="70" label="70%"></option></datalist></div>

@@ -71,6 +71,8 @@
     simController: null,
     loadingOptions: false,
     loadingSimulation: false,
+    savedSelections: null,
+    recalculateWeight: false,
   };
 
   const el = {};
@@ -244,6 +246,7 @@
     el.destination = document.getElementById('routing-sim-destination');
     el.capability = document.getElementById('routing-sim-capability');
     el.capabilityControls = document.getElementById('routing-sim-capability-controls');
+    el.capabilityReason = document.getElementById('routing-sim-capability-reason');
     el.sourceEffort = document.getElementById('routing-sim-source-effort');
     el.destinationEffort = document.getElementById('routing-sim-destination-effort');
     el.weight = document.getElementById('routing-sim-weight');
@@ -412,9 +415,11 @@
   }
 
   function populateSelects(options) {
-    const oldSource = el.source && el.source.value;
-    const oldDestination = el.destination && el.destination.value;
-    const oldRole = el.role && el.role.value;
+    const saved = state.savedSelections;
+    state.savedSelections = null;
+    const oldSource = saved ? saved.source : el.source && el.source.value;
+    const oldDestination = saved ? saved.destination : el.destination && el.destination.value;
+    const oldRole = saved ? saved.role : el.role && el.role.value;
     const sources = Array.isArray(options && options.source_models) ? options.source_models : [];
     const destinations = Array.isArray(options && options.destination_models) ? options.destination_models : [];
     setSelectOptions(
@@ -433,25 +438,38 @@
     if (el.source && sources.some((item) => sourceOptionValue(item) === oldSource)) el.source.value = oldSource;
     if (el.destination && destinations.some((item) => String(item.key || item.canonical_model) === oldDestination)) el.destination.value = oldDestination;
     if (el.role) el.role.value = oldRole || 'all';
-    populateEfforts();
+    populateEfforts(null, saved);
   }
 
-  function populateEfforts(changedModel = null) {
+  function populateEfforts(changedModel = null, saved = null) {
     const lists = [
-      [el.source, el.sourceEffort, state.options && state.options.source_models, sourceOptionValue],
-      [el.destination, el.destinationEffort, state.options && state.options.destination_models, (item) => String(item.key || item.canonical_model)],
+      [el.source, el.sourceEffort, state.options && state.options.source_models, sourceOptionValue, saved && saved.sourceEffort],
+      [el.destination, el.destinationEffort, state.options && state.options.destination_models, (item) => String(item.key || item.canonical_model), saved && saved.destinationEffort],
     ];
-    lists.forEach(([model, select, items, valueFor]) => {
+    lists.forEach(([model, select, items, valueFor, savedEffort]) => {
       if (!select) return;
       if (changedModel && model !== changedModel) return;
       const item = Array.isArray(items) && items.find((entry) => valueFor(entry) === (model && model.value));
       const fallback = item && item.default_effort || 'high';
       const available = item && Array.isArray(item.available_efforts) ? item.available_efforts : [];
+      const previous = changedModel ? '' : saved ? savedEffort : select.value;
       const entries = available.map((effort) => ({ value: effort, label: effort }));
       if (!available.includes(fallback)) entries.unshift({ value: fallback, label: `${fallback} (unavailable)` });
       setSelectOptions(select, null, entries);
-      select.value = fallback;
+      select.value = item && available.includes(previous) ? previous : fallback;
     });
+  }
+
+  function renderCapabilityReason(reason) {
+    if (!el.capabilityReason) return;
+    const messages = {
+      snapshot_unavailable: 'Capability snapshot is missing or unavailable. Check the snapshot path in setup.',
+      snapshot_invalid: 'Invalid capability snapshot. Check that it is a regular file, not a symbolic link, with the dashboard user as owner, mode 600, and valid JSON.',
+      snapshot_ambiguous: 'Capability snapshot contains duplicate keys or model entries. Remove duplicates and retry.',
+      version_mismatch: 'Capability snapshot benchmark versions are incompatible. Check the versions in setup.',
+    };
+    el.capabilityReason.textContent = reason ? messages[reason] || 'Capability snapshot is unavailable. Check the setup guide.' : '';
+    el.capabilityReason.hidden = !reason || !el.capability || !el.capability.checked;
   }
 
   function abortOptions() {
@@ -513,6 +531,7 @@
     state.optionsController = controller;
     state.loadingOptions = true;
     renderBenchmarkNote(null);
+    renderCapabilityReason(null);
     clearResults();
     setError('');
     setStatus('Loading available models…');
@@ -534,6 +553,7 @@
       state.loadedScopeKey = scopeKey;
       state.benchmarkStatus = String((state.options.benchmark && state.options.benchmark.status) || '');
       populateSelects(state.options);
+      renderCapabilityReason(state.options.capability_reason);
       renderBenchmarkNote(state.options.benchmark || null);
 
       const sources = Array.isArray(state.options.source_models) ? state.options.source_models : [];
@@ -742,7 +762,7 @@
       </dl>
       <p>Source effort: ${escapeHtml(inputs.source_effort || 'unknown')}. Destination effort: ${escapeHtml(inputs.destination_effort || 'unknown')}. FrontierCode mix: ${escapeHtml(String(inputs.frontiercode_weight ?? 'unknown'))}%. ${escapeHtml(override)}</p>
       <p>Coding gap: ${escapeHtml(String(a.coding_gap))} points. Intelligence credit: ${escapeHtml(percent(a.intelligence_credit))}. Coding credit: ${escapeHtml(percent(a.coding_credit))}. Final credit: ${escapeHtml(percent(a.final_credit))}. Limiting factor: ${escapeHtml(String(a.limiting_factor || 'unknown'))}.</p>
-      <p>${escapeHtml(weightExplanation)} ${escapeHtml(caveats)} ${coverage.partial || coverage.excluded ? 'Partial coverage. Credited savings cover assessed routed usage only.' : 'Credited savings cover assessed routed usage only.'}</p>
+      <p>${escapeHtml(weightExplanation)} ${escapeHtml(caveats)} ${coverage.partial || coverage.excluded ? 'Partial routed coverage. Credited savings cover assessed routed usage only.' : 'Credited savings cover assessed routed usage only.'}</p>
       <p class="footnote">Evidence: ${escapeHtml(provenance.source || 'unknown')}, ${escapeHtml(provenance.date || 'unknown')}. Intelligence Index ${escapeHtml(versions.intelligence || 'unknown')}, FrontierCode ${escapeHtml(versions.frontiercode || 'unknown')}, Terminal-Bench ${escapeHtml(versions.terminalbench || 'unknown')}.</p>${excluded}`;
     el.results.hidden = false;
   }
@@ -1032,6 +1052,10 @@
       return;
     }
 
+    if (el.capability && el.capability.checked && el.source && el.destination && (el.source.value || el.destination.value)) {
+      state.savedSelections = {source: el.source.value, destination: el.destination.value, role: el.role && el.role.value,
+        sourceEffort: el.sourceEffort && el.sourceEffort.value, destinationEffort: el.destinationEffort && el.destinationEffort.value};
+    }
     abortPending();
     state.scope = normalized;
     state.scopeKey = nextKey;
@@ -1039,6 +1063,7 @@
     state.benchmarkStatus = '';
     state.options = null;
     renderBenchmarkNote(null);
+    renderCapabilityReason(null);
     resetSelects();
     clearResults();
     setError('');
@@ -1050,7 +1075,8 @@
     }
   }
 
-  function handleSelectionChange() {
+  function handleSelectionChange(preserveWeight = false) {
+    if (preserveWeight !== true) state.recalculateWeight = false;
     abortSimulation();
     clearResults();
     setError('');
@@ -1084,6 +1110,7 @@
     if (el.capability) el.capability.addEventListener('change', () => {
       handleSelectionChange();
       if (el.capabilityControls) el.capabilityControls.hidden = !el.capability.checked;
+      renderCapabilityReason(null);
       loadOptions().catch((err) => console.error('Error loading simulator options:', err));
     });
     const assumptionChanged = () => {
@@ -1094,7 +1121,20 @@
     };
     if (el.sourceEffort) el.sourceEffort.addEventListener('change', assumptionChanged);
     if (el.destinationEffort) el.destinationEffort.addEventListener('change', assumptionChanged);
-    if (el.weight) el.weight.addEventListener('input', assumptionChanged);
+    if (el.weight) {
+      el.weight.addEventListener('input', () => {
+        state.recalculateWeight = state.recalculateWeight || Boolean((el.results && !el.results.hidden) || state.loadingSimulation);
+        if (el.weightValue) el.weightValue.textContent = `${el.weight.value}%`;
+        handleSelectionChange(true);
+      });
+      el.weight.addEventListener('change', () => {
+        const recalculate = state.recalculateWeight || Boolean((el.results && !el.results.hidden) || state.loadingSimulation);
+        state.recalculateWeight = false;
+        if (el.weightValue) el.weightValue.textContent = `${el.weight.value}%`;
+        handleSelectionChange();
+        if (recalculate) runSimulation().catch((err) => console.error('Error running routing simulation:', err));
+      });
+    }
 
     if (el.error) {
       el.error.addEventListener('click', (event) => {
@@ -1113,6 +1153,7 @@
     if (state.initialized) return;
     state.initialized = true;
     cacheElements();
+    if (el.capabilityControls) el.capabilityControls.hidden = !el.capability || !el.capability.checked;
     state.insightsOpen = el.panelInsights ? !el.panelInsights.hidden : true;
     resetSelects();
     syncControlAvailability();
