@@ -141,7 +141,34 @@ The assessment reads only [the bundled chart data](../src/data/capabilities.json
 
 Use `claude`, `antigravity`, or `codex` for the provider, the exact model generation, and one complete row per supported effort. Scores use percentage points and `cost_per_task` is positive USD per Intelligence Index task. Evidence matching requires an exact generation or an explicit generation-specific alias. A Claude model ID with a valid `-YYYYMMDD` suffix matches its explicit base generation. A price match alone does not establish benchmark identity. Both sides must have complete entries and compatible suite versions. Defaults are Medium for Gemini Neon and GPT Astra and High for other models, and an unavailable default is not silently replaced.
 
-To update the chart data, edit the bundled file with the new source, date, versions, and complete model and effort rows, retaining older generations needed for historical comparisons. Repeated JSON object keys or duplicate provider/model/effort rows are ambiguous. If the assessment reports invalid data, check the file's JSON syntax, date, source, units, versions, and numeric values. The assessment stays unassessed until it has usable evidence. To roll back, disable capability adjustments or restore the previous application version and restart it. No usage database migration is required. The cost-only simulator's separate API cache remains private.
+### Add or update model capability scores
+
+1. Collect matching Intelligence Index, FrontierCode-AA, Terminal-Bench, and cost-per-Index-task charts for the same date and benchmark suite versions. Check the model generation shown in the simulator. Use that exact generation and the effort shown in the charts.
+2. Open [capabilities.json](../src/data/capabilities.json). To correct a score, edit the existing row in `rows`. To add a model or effort, append one complete row. Use `claude`, `antigravity`, or `codex` for the provider and `low`, `medium`, `high`, `xhigh`, `max`, or `non-reasoning` for effort. Each normalized provider, generation, and effort combination must be unique.
+3. Enter the Index score as shown, FrontierCode and Terminal-Bench scores in percentage points, and a positive USD `cost_per_task`. For example, a score of 45% is `45`, not `0.45`. Scores must be finite and between 0 and 100. This existing complete row illustrates the format.
+
+   ```json
+   {"provider":"codex","model":"GPT-6.3 Astra","effort":"high","intelligence":61,"frontiercode":45,"terminalbench":64.1,"cost_per_task":1.95}
+   ```
+
+4. Record the chart source and ISO date in the file metadata. Keep older generations needed for comparisons, but only when their data belongs to the same dated snapshot and suite versions. Do not mix dates or suites or relabel older scores as newly measured. The reader accepts the versions in `_VERSIONS` in `src/parsers/capability_snapshot.py`. A new suite version requires a coordinated reader and test update after checking compatibility.
+5. Move an entry from `incomplete_rows` to `rows` only when all four exact values are available and its effort is supported. Do not estimate missing values. Duplicate JSON keys or duplicate normalized entries make the snapshot ambiguous. Defaults are Medium for Gemini Neon and GPT Astra and High for other models. A destination must also be observed and priced before the simulator offers it.
+6. From the repository root, validate the snapshot and a lookup. Replace the provider, generation, and effort below with the entry you changed. The current example must print the entry and `None` for the reason.
+
+   ```bash
+   python - <<'PY'
+   from src.parsers.capability_snapshot import load_snapshot
+
+   snapshot = load_snapshot()
+   entry = snapshot.lookup("codex", "GPT-6.3 Astra", "high")
+   print(snapshot.reason, entry)
+   assert snapshot.reason is None and entry is not None
+   PY
+   python -m pytest test/test_capability_snapshot.py test/test_routing_api.py
+   ```
+
+   Tests pin the snapshot date, row count, coverage, and selected values. For a legitimate update, check those expectations against the source charts and update them as needed. Keep unrelated regression expectations intact.
+7. Refresh the installed dashboard with `bash launch_background.sh --restart --no-browser`, reopen the simulator, select the model and effort, and check the assessment and its provenance. If evidence is unavailable or invalid, check the JSON syntax, metadata, versions, duplicate entries, and numeric values, then validate again. Disable capability adjustments or restore the previous application version and restart to roll back. No usage database migration is required.
 
 ## Data sources
 
