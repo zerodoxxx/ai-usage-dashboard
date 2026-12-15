@@ -584,10 +584,12 @@ def test_capability_options_and_scenario_dispatch(tmp_path, monkeypatch) -> None
         legacy = client.get(f"{endpoint}?{urlencode(params)}").json()
         result = client.get(f"{endpoint}?{urlencode({**params, 'capability': 'true'})}").json()
         assert {k: v for k, v in result.items() if k != "assessment"} == legacy
+        assert result["status"] == "partial"
+        assert result["excluded"]["by_reason"]["unknown_price"]["total_tokens"] == 110
         assert result["assessment"]["inputs"]["frontiercode_weight"] == 60
         assert result["assessment"]["inputs"]["source_effort"] == "high"
-        assert result["assessment"]["coverage"]["partial"] is True
-        assert result["assessment"]["coverage"]["excluded"] is True
+        assert result["assessment"]["coverage"]["partial"] is False
+        assert result["assessment"]["coverage"]["excluded"] is False
         weighted = client.get(f"{endpoint}?{urlencode({**params, 'capability': 'true', 'frontiercode_weight': '0'})}").json()
         assert weighted["assessment"]["inputs"]["frontiercode_weight"] == 0
         snapshot.unlink()

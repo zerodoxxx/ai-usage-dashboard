@@ -27,7 +27,6 @@ def assess_route(
     raw_models: list[tuple[str | None, str]],
     baseline: float,
     baseline_known: bool,
-    status: str,
     reasons: list[str],
     routed: bool,
     excluded: bool,
@@ -54,7 +53,7 @@ def assess_route(
             "identity": identity,
         },
         "provenance": snapshot.provenance,
-        "coverage": {"partial": status == "partial", "excluded": excluded, "routed": routed},
+        "coverage": {"partial": excluded, "excluded": excluded, "routed": routed},
     }
     if snapshot.reason:
         assessment["reason"] = snapshot.reason

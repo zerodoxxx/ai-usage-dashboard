@@ -1068,6 +1068,7 @@ def simulate_model_routing(
     assessment_raw_models: list[tuple[str | None, str]] = []
     assessment_baseline = 0.0
     assessment_baseline_known = True
+    assessment_excluded = _BucketAccumulator()
 
     contributions, data_source, used_models_fallback = _select_contributions(
         sessions, models, parents=parents, catalog=active_catalog
@@ -1139,13 +1140,9 @@ def simulate_model_routing(
                 raw_models=assessment_raw_models,
                 baseline=assessment_baseline,
                 baseline_known=assessment_baseline_known,
-                status=status,
                 reasons=reasons,
                 routed=routed_bucket.has_usage,
-                excluded=bool(
-                    excluded.get("session_count") or excluded.get("total_tokens")
-                    or excluded.get("call_count")
-                ),
+                excluded=assessment_excluded.has_usage,
             )
         return result
 
@@ -1154,7 +1151,19 @@ def simulate_model_routing(
         excluded_by_reason: dict[str, _BucketAccumulator] = {}
         excluded_models: set[str] = set()
         reason_label = early_reasons[0]
+        if capability is not None and "missing_lineage" in early_reasons:
+            source_raw, _, _ = _split_provider_model(
+                str(source_model or ""), source_provider, active_catalog
+            )
         for item in contributions:
+            if capability is not None and "missing_lineage" in early_reasons:
+                item_provider, item_res = _resolve_item_model(
+                    item, active_catalog, allow_unscoped_fallback=True
+                )
+                if _item_matches_target(
+                    item, item_provider, item_res, source_raw, source_res, source_constrained
+                ):
+                    assessment_excluded.add_contribution(item)
             _record_excluded(excluded_by_reason, excluded_total, excluded_models, reason_label, item)
         return _result(
             ok=False,
@@ -1190,6 +1199,10 @@ def simulate_model_routing(
         )
 
         if role != "all" and item.session_role == "unknown":
+            if capability is not None and _item_matches_target(
+                item, item_provider, item_res, source_raw, source_res, source_constrained
+            ):
+                assessment_excluded.add_contribution(item)
             _record_excluded(excluded_by_reason, excluded_total, excluded_models, "unknown_lineage", item)
             continue
 
@@ -1204,6 +1217,8 @@ def simulate_model_routing(
         )
         if not baseline_known:
             reason = "unknown_source_price" if is_target else "unknown_price"
+            if capability is not None and is_target:
+                assessment_excluded.add_contribution(item)
             _record_excluded(excluded_by_reason, excluded_total, excluded_models, reason, item)
             continue
 

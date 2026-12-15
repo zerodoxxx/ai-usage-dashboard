@@ -75,9 +75,10 @@ def test_unavailable_and_no_matching_usage(snapshot, tmp_path):
 
 
 def test_partial_exclusion_and_unknown_effort(snapshot):
-    _, assessment = simulate(snapshot, [session(), session("unknown-model")])
-    assert assessment["coverage"]["partial"] is True
-    assert assessment["coverage"]["excluded"] is True
+    result, assessment = simulate(snapshot, [session(), session("unknown-model")])
+    assert result["status"] == "partial"
+    assert assessment["coverage"]["partial"] is False
+    assert assessment["coverage"]["excluded"] is False
     assert assessment["coverage"]["routed"] is True
     _, missing = simulate(snapshot, [session()], source_effort="low")
     assert missing["status"] == "unassessed"
@@ -120,6 +121,19 @@ def test_unknown_raw_generation_is_not_assessed(snapshot):
     assert assessment["reason"] == "source_identity_unavailable"
 
 
+def test_dated_source_generation_is_assessed(snapshot, tmp_path):
+    path = tmp_path / "capabilities.json"
+    data = json.loads(path.read_text())
+    data["rows"][0]["model"] = "Claude Haiku 4.5"
+    path.write_text(json.dumps(data))
+    request = CapabilityRequest(load_snapshot(path), None, None, 0.6)
+    args = dict(source_model="Claude Haiku 4.5", destination_model="Claude Sonnet 4.6")
+    dated = simulate_model_routing([session("claude-haiku-4-5-20251001")], capability=request, **args)
+    unknown = simulate_model_routing([session("claude-haiku-4-5-future")], capability=request, **args)
+    assert dated["assessment"]["status"] == "comparable"
+    assert unknown["assessment"]["reason"] == "source_identity_unavailable"
+
+
 def test_model_fallback_checks_original_model(snapshot):
     row = dict(model="claude-opus-4-6-future", canonical_model="Claude Opus 4.6",
                provider="claude", uncached_input=20_000_000, total_tokens=20_000_000)
@@ -139,6 +153,25 @@ def test_unknown_lineage_does_not_erase_assessed_route(snapshot):
     assert result["status"] == "partial"
     assert assessment["baseline_cost_usd"] == pytest.approx(100)
     assert assessment["coverage"] == {"partial": True, "excluded": True, "routed": True}
+
+
+def test_unknown_lineage_for_other_model_does_not_reduce_routed_coverage(snapshot):
+    unknown = session("claude-sonnet-4-6")
+    unknown["id"] = ""
+    result, assessment = simulate(snapshot, [session(), unknown], role="driver", parents={})
+    assert result["status"] == "partial"
+    assert assessment["coverage"] == {"partial": False, "excluded": False, "routed": True}
+
+
+def test_unpriced_source_reduces_routed_coverage(snapshot):
+    result, assessment = simulate(snapshot, [session(), session(cost_available=False)])
+    assert result["status"] == "partial"
+    assert assessment["coverage"] == {"partial": True, "excluded": True, "routed": True}
+
+
+def test_missing_lineage_excludes_selected_source(snapshot):
+    _, assessment = simulate(snapshot, [session()], role="driver")
+    assert assessment["coverage"] == {"partial": True, "excluded": True, "routed": False}
 
 
 def test_same_model_same_effort_identity(snapshot):
