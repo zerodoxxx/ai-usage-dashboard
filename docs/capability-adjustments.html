@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Capability adjustments for model routing</title>
+  <style>
+    :root { color-scheme: light; --ink: #102b46; --muted: #4c6175; --paper: #f5f8fc; --line: #d3dfec; --blue: #215ccc; --teal: #087064; --orange: #a24c09; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.55 "Avenir Next", Avenir, system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+    main { max-width: 1120px; margin: auto; padding: 42px 32px 80px; }
+    h1, h2, h3, p { margin-top: 0; }
+    h1 { font-size: clamp(2.1rem, 5vw, 3.7rem); line-height: 1.08; letter-spacing: -.04em; max-width: 18ch; margin-bottom: 18px; }
+    h2 { font-size: 1.65rem; letter-spacing: -.025em; margin-bottom: 12px; }
+    h3 { font-size: 1.08rem; margin-bottom: 8px; }
+    p, li { max-width: 76ch; }
+    a { color: #194ba3; text-underline-offset: 3px; }
+    a:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px solid #e5a63d; outline-offset: 3px; }
+    .intro { max-width: 68ch; color: var(--muted); font-size: 1.08rem; }
+    .status { display: inline-block; color: #71420d; background: #fff0d5; padding: 4px 10px; border-radius: 4px; font-size: .85rem; font-weight: 700; margin-bottom: 18px; }
+    nav { display: flex; flex-wrap: wrap; gap: 8px 22px; margin: 20px 0 38px; font-size: .92rem; }
+    .workbench { background: white; border: 1px solid var(--line); border-radius: 12px; padding: 26px; display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: 34px; }
+    .controls { border-right: 1px solid var(--line); padding-right: 32px; }
+    label { display: block; font-weight: 700; font-size: .9rem; margin: 14px 0 5px; }
+    select { width: 100%; padding: 10px 34px 10px 10px; color: var(--ink); background: white; border: 1px solid #9db2c7; border-radius: 5px; font: inherit; }
+    button { font: inherit; cursor: pointer; border: 1px solid #9db2c7; color: var(--ink); background: white; border-radius: 5px; padding: 7px 11px; }
+    button:hover { border-color: var(--blue); color: var(--blue); }
+    button[aria-pressed="true"] { border-color: var(--blue); color: white; background: var(--blue); }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .actions button { font-size: .85rem; }
+    .weight-title { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-top: 25px; }
+    .weight-title label { margin: 0; }
+    .weight-title output { color: var(--blue); font-weight: 700; }
+    input[type=range] { width: 100%; accent-color: var(--blue); margin: 15px 0 4px; }
+    .ends { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: .8rem; }
+    .hint, .note { color: var(--muted); font-size: .88rem; }
+    .hint { margin: 12px 0 0; }
+    .result-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+    .result-head h3 { margin: 0; }
+    .verdict { color: var(--teal); font-weight: 700; }
+    .verdict.tradeoff { color: var(--orange); }
+    .verdict.downgrade { color: #9b2f31; }
+    .score { margin: 20px 0 5px; font-size: 2.5rem; font-weight: 700; line-height: 1; letter-spacing: -.04em; }
+    .score-label { color: var(--muted); margin-bottom: 16px; }
+    .track { background: #e1eaf4; height: 14px; border-radius: 3px; overflow: hidden; }
+    .fill { background: var(--blue); height: 100%; transition: width .2s; }
+    .bar-caption { display: flex; justify-content: space-between; font-size: .8rem; color: var(--muted); margin-top: 4px; }
+    dl { margin: 22px 0 0; }
+    .metric { display: flex; justify-content: space-between; gap: 12px; border-top: 1px solid #e4ebf3; padding: 7px 0; }
+    dt { color: var(--muted); }
+    dd { margin: 0; text-align: right; font-weight: 650; }
+    .warning { color: #80400b; background: #fff4e4; border-left: 3px solid #d98b32; padding: 10px 12px; margin: 14px 0 0; font-size: .87rem; }
+    .warning:empty { display: none; }
+    .reading { max-width: 820px; }
+    section.reading { margin-top: 60px; }
+    .step { border-top: 1px solid var(--line); padding: 20px 0 4px; }
+    .formula { background: #e9f0f8; border-left: 3px solid var(--blue); padding: 14px 16px; font-size: .92rem; }
+    .formula code { white-space: normal; overflow-wrap: anywhere; }
+    .table-wrap { overflow-x: auto; border-top: 1px solid var(--line); }
+    table { width: 100%; border-collapse: collapse; font-size: .87rem; text-align: right; }
+    th, td { padding: 9px 11px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+    th:first-child, td:first-child { text-align: left; padding-left: 0; }
+    th { color: var(--muted); font-weight: 650; }
+    .footnote { color: var(--muted); font-size: .86rem; }
+    @media (max-width: 740px) { main { padding: 28px 20px 60px; } .workbench { grid-template-columns: 1fr; gap: 24px; padding: 20px; } .controls { border-right: 0; border-bottom: 1px solid var(--line); padding: 0 0 24px; } section.reading { margin-top: 44px; } }
+    @media (max-width: 420px) { .presets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); } .ends { font-size: .72rem; } }
+    @media (prefers-reduced-motion: reduce) { .fill { transition: none; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <span class="status">Design proposal</span>
+    <h1>Capability adjustments for model routing</h1>
+    <p class="intro">Sonnet 5.5 Max and GPT-6.2 Sol High both score 55 on the Intelligence Index, but their Terminal-Bench scores differ. The benchmark costs suggest Sol High could cost $94.41 less for every $100 of Sonnet usage. Credited savings apply a capability adjustment to that estimated reduction.</p>
+    <p class="note">The live simulator does not yet use these adjustments. The calculator below is a proposal and runs entirely in this page.</p>
+    <nav aria-label="On this page"><a href="#calculator">Try a route</a><a href="#method">Calculation</a><a href="#evidence">Evidence and limits</a><a href="#updates">Future updates</a><a href="#data">Benchmark data</a></nav>
+  </header>
+
+  <section id="calculator" aria-labelledby="calculator-heading">
+    <h2 id="calculator-heading">Try a route</h2>
+    <p>Compare a source model and a destination at their listed effort levels. The example starts with $100 of source usage. Coding score differences use percentage points, abbreviated as pp.</p>
+    <div class="workbench">
+      <div class="controls">
+        <label for="source">Source model and effort</label><select id="source"></select>
+        <label for="target">Destination model and effort</label><select id="target"></select>
+        <div class="actions"><button id="swap" type="button">Swap models</button><button id="reset" type="button">Reset example</button></div>
+        <div class="weight-title"><label for="weight">FrontierCode weight</label><output id="weight-value" for="weight"></output></div>
+        <input id="weight" type="range" min="0" max="100" step="1" aria-describedby="weight-help">
+        <div class="ends"><span>100% Terminal-Bench</span><span>100% FrontierCode</span></div>
+        <div class="actions presets" aria-label="Weight presets"><button type="button" data-weight="50">50 / 50</button><button type="button" data-weight="60">60 / 40</button><button type="button" data-weight="65">65 / 35</button><button type="button" data-weight="70">70 / 30</button></div>
+        <p id="weight-help" class="hint">The second weight always fills the remainder. The default follows the two benchmarks' relative weights in the Intelligence Index.</p>
+      </div>
+      <div aria-live="polite" aria-atomic="true">
+        <div class="result-head"><h3>Capability assessment</h3><span id="verdict" class="verdict"></span></div>
+        <p id="savings" class="score"></p><p id="savings-label" class="score-label"></p>
+        <div class="track" aria-hidden="true"><div id="bar" class="fill"></div></div><div class="bar-caption"><span>$0 credited</span><span>$100 source cost</span></div>
+        <dl>
+          <div class="metric"><dt>Estimated destination cost</dt><dd id="destination-cost"></dd></div>
+          <div class="metric"><dt>Raw cost change</dt><dd id="raw-change"></dd></div>
+          <div class="metric"><dt>Intelligence Index</dt><dd id="index-delta"></dd></div>
+          <div class="metric"><dt>FrontierCode</dt><dd id="frontier-delta"></dd></div>
+          <div class="metric"><dt>Terminal-Bench</dt><dd id="terminal-delta"></dd></div>
+          <div class="metric"><dt>Weighted coding gap</dt><dd id="gap"></dd></div>
+          <div class="metric"><dt>Intelligence credit</dt><dd id="index-credit"></dd></div>
+          <div class="metric"><dt>Coding credit</dt><dd id="coding-credit"></dd></div>
+          <div class="metric"><dt>Credit used</dt><dd id="credit-used"></dd></div>
+        </dl>
+        <p id="warning" class="warning"></p>
+      </div>
+    </div>
+    <noscript><p>The interactive example and data table require JavaScript. The calculation and sources are described below.</p></noscript>
+  </section>
+
+  <section class="reading" id="method">
+    <h2>How the proposal works</h2>
+    <p>The source model's benchmark capability acts as a provisional requirement for its workload. A cheaper destination earns less savings credit as capability falls. A comparable verdict means the selected scores meet these policy thresholds. It does not prove that the models will solve the same tasks.</p>
+    <div class="step"><h3>1. Estimate the cost change</h3><p>Multiply the source cost by the destination's cost per Index task divided by the source's cost per Index task. These costs describe the benchmark workload. The result is an estimate for that task mix, not a prediction of your bill.</p><div class="formula"><code>destination cost = source cost × destination task cost / source task cost</code></div><p>Only a cost reduction receives savings credit. A more expensive destination keeps its full estimated extra cost.</p></div>
+    <div class="step"><h3>2. Calculate intelligence credit</h3><p>Loss is the source score minus the destination score, with gains set to zero. The lenient curve gives a one-point loss 97.22% credit and a five-point loss 30.56%. A loss of six or more points gets no credit.</p><div class="formula"><code>intelligence credit = max(0, 1 − (intelligence loss / 6)²)</code></div></div>
+    <div class="step"><h3>3. Calculate coding credit</h3><p>Measure each coding loss in percentage points and set gains to zero. Average the two losses using the selected weights. The default assigns 60% to FrontierCode and 40% to Terminal-Bench.</p><div class="formula"><code>coding gap = FrontierCode weight × FrontierCode loss + Terminal weight × Terminal loss</code><br><code>coding credit = clamp((10 − coding gap) / 7, 0, 1)</code></div><p>A gap up to 3 points gets full credit. A gap of 10 or more gets none. If either benchmark loses at least 10 points, coding credit is capped at 40%. If either loses at least 15 points, credit is zero. Gains on one benchmark do not cancel losses on the other.</p></div>
+    <div class="step"><h3>4. Apply the smaller credit</h3><p>Use the lower of the intelligence and coding credits. This limits the adjustment without multiplying overlapping measurements. The Intelligence Index already includes both coding benchmarks.</p><div class="formula"><code>credited savings = max(0, source cost − destination cost) × min(intelligence credit, coding credit)</code></div><p>Capability is a downgrade when the Index loss reaches 6 points, the coding gap reaches 10 points, or either coding loss reaches 15 points. It is comparable when the Index has no loss, the coding gap is at most 5 points, and neither coding loss reaches 10 points. Other cases are trade-offs. A loss of at least 5 points on a coding benchmark gets a visible caveat.</p></div>
+    <p>These thresholds and credits are policy choices. They need calibration against representative work and the cost of retries or human review.</p>
+  </section>
+
+  <section class="reading" id="evidence">
+    <h2>Why these weights</h2>
+    <p>Artificial Analysis gives FrontierCode-AA 2.0 a 15% weight and Terminal-Bench 4.1 a 10% weight in Intelligence Index v5.0.2. Their relative weights make 60 / 40 a useful starting point. A different split can represent a different workload.</p>
+    <p>FrontierCode evaluates 132 repository tasks with tests and a grading rubric. Terminal-Bench evaluates 66 terminal tasks with pass or fail tests. Artificial Analysis uses three attempts per task for each benchmark. The different grading methods mean lower scores alone do not establish which benchmark is harder. See the <a href="https://artificialanalysis.ai/methodology/intelligence-benchmarking">Artificial Analysis methodology</a>.</p>
+    <p>In the supplied charts, 15 model and effort entries scored between 50 and 60 on the Index. Among the 39 unordered pairs within two Index points, 33 differed by more than two percentage points on at least one coding benchmark. These selected and overlapping pairs do not establish uncertainty or equivalence.</p>
+    <h3>Why the earlier rule changed</h3>
+    <p>The earlier proposal used the lowest credit from each separate benchmark, with full credit through a two-point loss and zero at ten. Sonnet 5.5 Max to GPT-6.2 Sol High received 36.25% credit because its Terminal-Bench score fell 7.1 points. The Index was tied and FrontierCode fell 1.7 points. The combined coding gap gives this route 80% credit at 50 / 50 and 87.71% at 60 / 40. The Terminal-Bench difference remains visible.</p>
+    <h3>What the estimate cannot tell us</h3>
+    <p>Benchmark averages do not identify the difficulty, success, retry count, context length, or human review cost of the original work. The models may be suited to different tasks even when their scores are close. A source model is a practical proxy for the capability required, not a measurement of task difficulty.</p>
+    <p>The current dashboard simulator estimates cost using Artificial Analysis cost per task. It assumes Medium effort for Gemini Neon and GPT Astra and High for other models. When a required benchmark is missing or ambiguous, it falls back to repricing observed tokens at destination rates. It does not apply the capability adjustment shown here.</p>
+  </section>
+
+  <section class="reading" id="updates">
+    <h2>Adding a new generation</h2>
+    <p>Add raw scores and cost per task for each model generation and effort, with the source date and the version of each benchmark. For a future Opus 5.6, add new rows and preserve the Opus 5.5 rows. Calculate ratios from the matched rows so new scores do not silently rewrite old model capabilities.</p>
+    <p>Compare matching benchmark versions and keep effort explicit on each side. Do not infer an unreported effort score. If a required score is missing or the versions differ, withhold a comparable verdict and identify the missing evidence. Revisit thresholds with representative completed coding tasks, failures, retries, and review effort.</p>
+    <p>To maintain this example, edit <code>DEFAULT_WEIGHT</code> for the default split and add rows to <code>models</code>. This page covers one compatible snapshot and does not validate new records or benchmark versions automatically.</p>
+  </section>
+
+  <section id="data" class="reading">
+    <h2>Example benchmark data</h2>
+    <p>This selected subset comes from the four user-supplied Artificial Analysis charts dated 14 December 2026. Cost is US dollars per Intelligence Index task. Scores are for the stated effort, and coding scores are percentages. All rows use Index v5.0.2, FrontierCode-AA 2.0 and Terminal-Bench 4.1.</p>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Model and effort</th><th scope="col">Index</th><th scope="col">Cost / task</th><th scope="col">FrontierCode</th><th scope="col">Terminal-Bench</th></tr></thead><tbody id="data-rows"></tbody></table></div>
+    <p class="footnote">The table and calculator use the same rows. They are an illustrative snapshot, not a complete catalogue.</p>
+  </section>
+</main>
+<script>
+  'use strict';
+  const DEFAULT_WEIGHT = 60;
+  const BASELINE = 100;
+  const models = [
+    { name: 'Claude Sonnet 5.5 Max', index: 55, cost: 10.02, frontier: 41.9, terminal: 65.2 },
+    { name: 'GPT-6.2 Sol High', index: 55, cost: .56, frontier: 40.2, terminal: 58.1 },
+    { name: 'GPT-6.2 Sol Medium', index: 52, cost: .41, frontier: 41.4, terminal: 53.5 },
+    { name: 'Claude Opus 5.5 Max', index: 59, cost: 10.04, frontier: 46.9, terminal: 59.1 },
+    { name: 'Claude Opus 5.5 XHigh', index: 58, cost: 6.05, frontier: 44.2, terminal: 59.6 },
+    { name: 'Claude Opus 5.5 High', index: 52, cost: 3.46, frontier: 35.9, terminal: 56.1 },
+    { name: 'Claude Haiku 5.5 High', index: 30, cost: .66, frontier: 23.2, terminal: 22.7 },
+    { name: 'Gemini 4 Neon Medium', index: 55, cost: 1.90, frontier: 36.9, terminal: 55.1 },
+    { name: 'Gemini 4 Neon High', index: 60, cost: 3.74, frontier: 43.3, terminal: 63.6 },
+    { name: 'Gemini 4 Neon XHigh', index: 62, cost: 6.44, frontier: 44.4, terminal: 65.2 },
+    { name: 'GPT-6.2 Sol Max', index: 57, cost: 1.01, frontier: 44.4, terminal: 60.1 },
+    { name: 'GPT-6.2 Sol XHigh', index: 56, cost: .65, frontier: 42.8, terminal: 55.1 },
+    { name: 'GPT-6.3 Astra High', index: 61, cost: 1.95, frontier: 45.0, terminal: 64.1 },
+    { name: 'GPT-6.3 Astra Medium', index: 57, cost: 1.01, frontier: 44.8, terminal: 60.6 },
+    { name: 'Claude Sonnet 5.5 XHigh', index: 50, cost: 4.09, frontier: 35.6, terminal: 56.6 },
+    { name: 'Gemini 4 Hydrogen XHigh', index: 54, cost: 3.16, frontier: 39.0, terminal: 55.1 },
+    { name: 'Gemini 4 Hydrogen High', index: 51, cost: 1.87, frontier: 36.3, terminal: 56.1 },
+    { name: 'GPT-6.1 Terra Max', index: 51, cost: .96, frontier: 42.1, terminal: 56.6 }
+  ];
+  const source = document.getElementById('source');
+  const target = document.getElementById('target');
+  const weight = document.getElementById('weight');
+  const set = (id, value) => { document.getElementById(id).textContent = value; };
+  const money = value => '$' + value.toFixed(2);
+  const percent = value => (100 * value).toFixed(2) + '%';
+  const round = value => Math.round(value * 1e9) / 1e9;
+  const delta = (a, b, unit) => `${a.toFixed(unit ? 1 : 0)} → ${b.toFixed(unit ? 1 : 0)} (${b - a > 0 ? '+' : ''}${(b - a).toFixed(unit ? 1 : 0)}${unit})`;
+
+  models.forEach((model, index) => {
+    for (const select of [source, target]) {
+      const option = document.createElement('option');
+      option.value = String(index);
+      option.textContent = model.name;
+      select.append(option);
+    }
+    const row = document.createElement('tr');
+    [model.name, model.index, money(model.cost), model.frontier.toFixed(1) + '%', model.terminal.toFixed(1) + '%'].forEach(value => {
+      const cell = document.createElement('td');
+      cell.textContent = value;
+      row.append(cell);
+    });
+    document.getElementById('data-rows').append(row);
+  });
+
+  function render() {
+    const a = models[Number(source.value)];
+    const b = models[Number(target.value)];
+    const frontierWeight = Number(weight.value) / 100;
+    const indexLoss = Math.max(0, round(a.index - b.index));
+    const frontierLoss = Math.max(0, round(a.frontier - b.frontier));
+    const terminalLoss = Math.max(0, round(a.terminal - b.terminal));
+    const biggestLoss = Math.max(frontierLoss, terminalLoss);
+    const gap = round(frontierWeight * frontierLoss + (1 - frontierWeight) * terminalLoss);
+    const indexCredit = Math.max(0, 1 - (indexLoss / 6) ** 2);
+    let codingCredit = Math.max(0, Math.min(1, (10 - gap) / 7));
+    if (biggestLoss >= 15) codingCredit = 0;
+    else if (biggestLoss >= 10) codingCredit = Math.min(codingCredit, .4);
+    const credit = Math.min(indexCredit, codingCredit);
+    const destination = BASELINE * b.cost / a.cost;
+    const rawSaving = BASELINE - destination;
+    const credited = Math.max(0, rawSaving) * credit;
+    const verdict = indexLoss >= 6 || gap >= 10 || biggestLoss >= 15 ? 'Downgrade' : indexLoss === 0 && gap <= 5 && biggestLoss < 10 ? 'Comparable' : 'Trade-off';
+    const limiting = Math.abs(indexCredit - codingCredit) < 1e-9 ? 'Both equally' : indexCredit < codingCredit ? 'Intelligence' : 'Coding';
+    set('weight-value', `${weight.value}% / ${100 - Number(weight.value)}%`);
+    document.querySelectorAll('[data-weight]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.weight === weight.value)));
+    set('verdict', verdict);
+    document.getElementById('verdict').className = 'verdict ' + (verdict === 'Trade-off' ? 'tradeoff' : verdict.toLowerCase());
+    set('savings', money(credited));
+    set('savings-label', rawSaving > 1e-9 ? 'credited savings from $100 of source usage' : rawSaving < -1e-9 ? 'credited savings. The destination costs more.' : 'credited savings. The estimated cost is unchanged.');
+    document.getElementById('bar').style.width = Math.min(100, credited) + '%';
+    set('destination-cost', money(destination));
+    set('raw-change', Math.abs(rawSaving) < 1e-9 ? 'No change' : rawSaving > 0 ? money(rawSaving) + ' less' : money(-rawSaving) + ' more');
+    set('index-delta', delta(a.index, b.index, ''));
+    set('frontier-delta', delta(a.frontier, b.frontier, '\u00a0pp'));
+    set('terminal-delta', delta(a.terminal, b.terminal, '\u00a0pp'));
+    set('gap', gap.toFixed(2) + '\u00a0pp');
+    set('index-credit', percent(indexCredit));
+    set('coding-credit', percent(codingCredit));
+    set('credit-used', percent(credit) + ' · ' + limiting);
+    const cautions = [];
+    if (frontierLoss >= 5) cautions.push(`FrontierCode falls ${frontierLoss.toFixed(1)} percentage points`);
+    if (terminalLoss >= 5) cautions.push(`Terminal-Bench falls ${terminalLoss.toFixed(1)} percentage points`);
+    set('warning', cautions.length ? cautions.join('. ') + '. Review the benchmark difference for your work.' : '');
+  }
+  function reset() { source.value = '0'; target.value = '1'; weight.value = String(DEFAULT_WEIGHT); render(); }
+  source.addEventListener('change', render);
+  target.addEventListener('change', render);
+  weight.addEventListener('input', render);
+  document.getElementById('swap').addEventListener('click', () => { const prior = source.value; source.value = target.value; target.value = prior; render(); });
+  document.getElementById('reset').addEventListener('click', reset);
+  document.querySelectorAll('[data-weight]').forEach(button => button.addEventListener('click', () => { weight.value = button.dataset.weight; render(); }));
+  reset();
+</script>
+</body>
+</html>
