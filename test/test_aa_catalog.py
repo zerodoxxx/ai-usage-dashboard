@@ -589,6 +589,36 @@ def test_invalid_key_status_backoff_key_change_and_no_secret_logging(
     assert get_catalog().status == "fresh" and calls == 2
 
 
+def test_rotated_key_ignores_in_flight_old_key_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_key("old-test-key")
+    monkeypatch.setattr(aa_catalog, "AA_FETCH_BUDGET_SECONDS", 0.05)
+    started, release = Event(), Event()
+    calls: list[str | None] = []
+
+    def rate_limited_old_key(request: Request, timeout: float = 0) -> _FakeResponse:
+        key = request.get_header("X-api-key")
+        calls.append(key)
+        if key == "old-test-key":
+            started.set()
+            assert release.wait(timeout=5)
+            raise _http_error(request.full_url, 429, {"Retry-After": "86400"})
+        return _FakeResponse(_make_page(version=5), url=request.full_url)
+
+    monkeypatch.setattr(aa_catalog, "urlopen", rate_limited_old_key)
+    try:
+        assert get_catalog().status == "unavailable"
+        assert started.wait(timeout=5)
+        _write_key("new-test-key")
+        assert get_catalog().status == "unavailable"
+    finally:
+        release.set()
+        _wait_for_background_refresh()
+
+    monkeypatch.setattr(aa_catalog, "AA_FETCH_BUDGET_SECONDS", AA_FETCH_BUDGET_SECONDS)
+    assert get_catalog().status == "fresh"
+    assert calls == ["old-test-key", "new-test-key"]
+
+
 def test_rate_limited_429_honors_retry_after_seconds_and_http_date(
     isolate_aa_catalog: _ClockController,
     monkeypatch: pytest.MonkeyPatch,

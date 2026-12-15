@@ -1482,6 +1482,86 @@ async function scenarioLoaderDeferredHandoffAndRetry() {
   assert.equal(h3.simCalls()[0].url, '/api/routing-simulation?tool=codex&time_range=month');
 }
 
+async function scenarioSameScopePreservesSimulation() {
+  const h = createHarness();
+  const scope = { tool: 'all', timeRange: 'month', start: '', end: '' };
+  await h.start();
+  h.usageCalls()[0].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.openTab(2);
+  h.elements['routing-sim-toggle'].fire('click');
+  h.simCalls()[0].resolveJson(makeOptionsPayload({ benchmark: { status: 'unconfigured', version: null, fetched_at: null } }));
+  await h.flushMicrotasks();
+  h.elements['routing-sim-source'].value = 'claude|Claude Opus 4.6';
+  h.elements['routing-sim-role'].value = 'driver';
+  h.elements['routing-sim-destination'].value = 'claude|Claude Sonnet 4.6';
+  h.elements['routing-sim-form'].fire('submit');
+  h.window.DashboardRoutingSimulator.setScope(scope);
+  assert.equal(h.simCalls().length, 2);
+  h.simCalls()[1].resolveJson({
+    ok: true, status: 'ok', role: 'driver', reasons: [],
+    source: { canonical_model: 'Claude Opus 4.6' },
+    destination: { canonical_model: 'Claude Sonnet 4.6' },
+    estimate: { method: 'tokens', reason: 'no_data' },
+    benchmark: { status: 'unconfigured', version: null, fetched_at: null },
+    routed: {}, untouched: {}, excluded: {},
+  });
+  await h.flushMicrotasks();
+  assert.equal(h.elements['routing-sim-results'].hidden, false);
+  const resultHtml = h.elements['routing-sim-results'].innerHTML;
+  h.window.DashboardRoutingSimulator.setScope(scope);
+  await h.flushMicrotasks();
+  assert.equal(h.simCalls().length, 2);
+  assert.equal(h.elements['routing-sim-results'].hidden, false);
+  assert.equal(h.elements['routing-sim-results'].innerHTML, resultHtml);
+  assert.equal(h.elements['routing-sim-source'].value, 'claude|Claude Opus 4.6');
+  assert.equal(h.elements['routing-sim-role'].value, 'driver');
+  assert.equal(h.elements['routing-sim-destination'].value, 'claude|Claude Sonnet 4.6');
+}
+
+async function scenarioReopenUsesLatestBenchmarkStatus() {
+  const h = createHarness();
+  await h.start();
+  h.usageCalls()[0].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.openTab(2);
+  h.elements['routing-sim-toggle'].fire('click');
+  h.simCalls()[0].resolveJson(makeOptionsPayload({ benchmark: { status: 'unavailable', version: null, fetched_at: null } }));
+  await h.flushMicrotasks();
+  h.elements['routing-sim-source'].value = 'claude|Claude Opus 4.6';
+  h.elements['routing-sim-destination'].value = 'claude|Claude Sonnet 4.6';
+  h.elements['routing-sim-form'].fire('submit');
+  h.simCalls()[1].resolveJson({
+    ok: true, status: 'ok', role: 'all', reasons: [],
+    source: { canonical_model: 'Claude Opus 4.6' },
+    destination: { canonical_model: 'Claude Sonnet 4.6' },
+    estimate: { method: 'tokens', reason: 'no_data' },
+    benchmark: { status: 'invalid_key', version: null, fetched_at: null },
+    routed: {}, untouched: {}, excluded: {},
+  });
+  await h.flushMicrotasks();
+  assert.match(h.elements['routing-sim-benchmark-note'].innerHTML, /Key invalid/);
+  h.elements['routing-sim-toggle'].fire('click');
+  h.elements['routing-sim-toggle'].fire('click');
+  assert.equal(h.simCalls().length, 3);
+}
+
+async function scenarioLoaderRestoresScopeAfterFailedRefresh() {
+  const h = createHarness({ useLoader: true });
+  await h.start();
+  h.usageCalls()[0].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.elements['refresh-btn'].fire('click');
+  h.usageCalls()[1].resolveHttpError(500);
+  await h.flushMicrotasks();
+  h.openTab(2);
+  h.elements['routing-sim-toggle'].fire('click');
+  h.loadInjectedScript(h.injectedScripts[0]);
+  await h.flushMicrotasks();
+  assert.equal(h.simCalls().length, 1);
+  assert.equal(h.simCalls()[0].url, '/api/routing-simulation?tool=all&time_range=month');
+}
+
 const scenarios = {
   lazyLoadAndSavings: scenarioLazyLoadAndSavings,
   increasedCostAndIdentity: scenarioIncreasedCostAndIdentity,
@@ -1490,6 +1570,9 @@ const scenarios = {
   unpricedSourceAndObservedOnlyOptions: scenarioUnpricedSourceAndObservedOnlyOptions,
   taskCostAndBenchmarkStates: scenarioTaskCostAndBenchmarkStates,
   loaderDeferredHandoffAndRetry: scenarioLoaderDeferredHandoffAndRetry,
+  sameScopePreservesSimulation: scenarioSameScopePreservesSimulation,
+  reopenUsesLatestBenchmarkStatus: scenarioReopenUsesLatestBenchmarkStatus,
+  loaderRestoresScopeAfterFailedRefresh: scenarioLoaderRestoresScopeAfterFailedRefresh,
 };
 
 Promise.resolve(scenarios[scenario]()).catch((err) => {
@@ -1637,3 +1720,15 @@ def test_task_cost_fallback_attribution_and_key_instructions() -> None:
 
 def test_routing_simulator_loader_defers_and_hands_off() -> None:
     _run_node("loaderDeferredHandoffAndRetry")
+
+
+def test_same_scope_preserves_simulation() -> None:
+    _run_node("sameScopePreservesSimulation")
+
+
+def test_reopen_uses_latest_benchmark_status() -> None:
+    _run_node("reopenUsesLatestBenchmarkStatus")
+
+
+def test_loader_restores_scope_after_failed_refresh() -> None:
+    _run_node("loaderRestoresScopeAfterFailedRefresh")

@@ -438,17 +438,18 @@ def _fetch_and_publish(state: _ClientState, cache_path: Path, api_key: str) -> C
         error_status, retry_after = _classify_error(exc, now)
         _LOGGER.debug("Artificial Analysis fetch failed with status=%s", error_status)
         with _STATE_LOCK:
-            state.failure_count += 1
-            state.last_error_status = error_status
-            delay = (
-                retry_after
-                if retry_after is not None
-                else min(
-                    float(AA_MAX_BACKOFF_SECONDS),
-                    float(AA_BASE_BACKOFF_SECONDS) * (2 ** min(state.failure_count - 1, 6)),
+            if state.key_fingerprint == hashlib.sha256(api_key.encode("utf-8")).hexdigest():
+                state.failure_count += 1
+                state.last_error_status = error_status
+                delay = (
+                    retry_after
+                    if retry_after is not None
+                    else min(
+                        float(AA_MAX_BACKOFF_SECONDS),
+                        float(AA_BASE_BACKOFF_SECONDS) * (2 ** min(state.failure_count - 1, 6)),
+                    )
                 )
-            )
-            state.next_retry_at = now + delay
+                state.next_retry_at = now + delay
             state.refreshing = False
             existing = state.catalog_data
         return _to_catalog("stale", existing) if existing is not None else Catalog(status=error_status)

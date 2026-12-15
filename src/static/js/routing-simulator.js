@@ -260,11 +260,7 @@
   }
 
   function needsBenchmarkRefresh() {
-    const status = String(
-      (state.options && state.options.benchmark && state.options.benchmark.status)
-      || state.benchmarkStatus
-      || '',
-    );
+    const status = state.benchmarkStatus;
     return status === 'unconfigured' || status === 'invalid_key';
   }
 
@@ -939,7 +935,7 @@
     const normalized = normalizeScope(request);
     const nextKey = scopeKeyFor(normalized);
     if (nextKey === state.scopeKey) {
-      if (canLoadOptions() && (state.loadedScopeKey !== state.scopeKey || needsBenchmarkRefresh()) && !state.loadingOptions) {
+      if (canLoadOptions() && state.loadedScopeKey !== state.scopeKey && !state.loadingOptions) {
         loadOptions().catch((err) => console.error('Error loading simulator options:', err));
       }
       return;
