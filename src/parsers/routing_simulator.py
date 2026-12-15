@@ -1069,6 +1069,7 @@ def simulate_model_routing(
     assessment_baseline = 0.0
     assessment_baseline_known = True
     assessment_excluded = _BucketAccumulator()
+    assessment_excluded_reasons: set[str] = set()
 
     contributions, data_source, used_models_fallback = _select_contributions(
         sessions, models, parents=parents, catalog=active_catalog
@@ -1140,7 +1141,7 @@ def simulate_model_routing(
                 raw_models=assessment_raw_models,
                 baseline=assessment_baseline,
                 baseline_known=assessment_baseline_known,
-                reasons=reasons,
+                reasons=[r for r in reasons if r in assessment_excluded_reasons] or reasons,
                 routed=routed_bucket.has_usage,
                 excluded=assessment_excluded.has_usage,
             )
@@ -1203,6 +1204,7 @@ def simulate_model_routing(
                 item, item_provider, item_res, source_raw, source_res, source_constrained
             ):
                 assessment_excluded.add_contribution(item)
+                assessment_excluded_reasons.add("unknown_lineage")
             _record_excluded(excluded_by_reason, excluded_total, excluded_models, "unknown_lineage", item)
             continue
 
@@ -1219,6 +1221,7 @@ def simulate_model_routing(
             reason = "unknown_source_price" if is_target else "unknown_price"
             if capability is not None and is_target:
                 assessment_excluded.add_contribution(item)
+                assessment_excluded_reasons.add(reason)
             _record_excluded(excluded_by_reason, excluded_total, excluded_models, reason, item)
             continue
 

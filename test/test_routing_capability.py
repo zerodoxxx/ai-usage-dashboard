@@ -223,3 +223,12 @@ def test_empty_route_is_not_blamed_on_unrelated_unpriced_usage(snapshot):
     result, assessment = simulate(snapshot, [driver, unrelated], role="subagent", parents={})
     assert assessment["coverage"] == {"partial": False, "excluded": False, "routed": False}
     assert assessment["reason"] == "no_matching_usage"
+
+
+def test_empty_route_reports_the_sources_own_exclusion_reason(snapshot):
+    source = dict(session(), id="")
+    unrelated = dict(session("mystery-model"), id="other")
+    result, assessment = simulate(snapshot, [source, unrelated], role="driver", parents={})
+    assert result["status"] == "partial"
+    assert assessment["coverage"] == {"partial": True, "excluded": True, "routed": False}
+    assert assessment["reason"] == "unknown_lineage"
