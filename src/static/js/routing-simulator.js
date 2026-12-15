@@ -71,6 +71,10 @@
     simController: null,
     loadingOptions: false,
     loadingSimulation: false,
+    savedSelections: null,
+    capabilityEfforts: null,
+    recalculateWeight: false,
+    weightCommitted: false,
   };
 
   const el = {};
@@ -115,6 +119,28 @@
     const precision = (n === 0 || Math.abs(n) >= 0.01) ? 2 : 4;
     const sign = n < 0 ? '−' : n > 0 ? '+' : '';
     return `${sign}${formatUsd(Math.abs(n), precision)}`;
+  }
+
+  function formatTinyUsd(n) {
+    const magnitude = Math.abs(n);
+    return `$${magnitude < 1e-20 ? magnitude.toExponential() : magnitude.toLocaleString('en-US', { maximumFractionDigits: 20 })}`;
+  }
+
+  function isTinyUsd(amount) {
+    const n = Number(amount);
+    return amount != null && Number.isFinite(n) && n !== 0 && Math.abs(n) < 0.00005;
+  }
+
+  function formatCapabilitySignedUsd(amount) {
+    if (!isTinyUsd(amount)) return formatSignedUsd(amount);
+    const n = Number(amount);
+    return `${n < 0 ? '−' : '+'}${formatTinyUsd(n)}`;
+  }
+
+  function formatCapabilityUsd(amount) {
+    if (!isTinyUsd(amount)) return formatUsdSmart(amount);
+    const n = Number(amount);
+    return `${n < 0 ? '−' : ''}${formatTinyUsd(n)}`;
   }
 
   function formatSignedPct(pct) {
@@ -202,6 +228,10 @@
     return JSON.stringify([scope.tool, scope.timeRange, scope.start, scope.end]);
   }
 
+  function optionsKey(capability = Boolean(el.capability && el.capability.checked)) {
+    return state.scopeKey ? `${state.scopeKey}|${capability ? 'capability' : 'cost'}` : null;
+  }
+
   function buildSimulationUrl(scope, scenario = null) {
     const query = new URLSearchParams({
       tool: scope.tool || 'all',
@@ -216,6 +246,14 @@
       query.set('destination_model', scenario.destinationModel);
       query.set('role', scenario.role || 'all');
     }
+    if (el.capability && el.capability.checked) {
+      query.set('capability', 'true');
+      if (scenario) {
+        query.set('source_effort', el.sourceEffort.value);
+        query.set('destination_effort', el.destinationEffort.value);
+        query.set('frontiercode_weight', el.weight.value);
+      }
+    }
     return `/api/routing-simulation?${query.toString()}`;
   }
 
@@ -226,6 +264,15 @@
     el.source = document.getElementById('routing-sim-source');
     el.role = document.getElementById('routing-sim-role');
     el.destination = document.getElementById('routing-sim-destination');
+    el.capability = document.getElementById('routing-sim-capability');
+    el.capabilityControls = document.getElementById('routing-sim-capability-controls');
+    el.capabilityAssumptions = document.getElementById('routing-sim-capability-assumptions');
+    el.costAssumptions = document.getElementById('routing-sim-cost-assumptions');
+    el.capabilityReason = document.getElementById('routing-sim-capability-reason');
+    el.sourceEffort = document.getElementById('routing-sim-source-effort');
+    el.destinationEffort = document.getElementById('routing-sim-destination-effort');
+    el.weight = document.getElementById('routing-sim-weight');
+    el.weightValue = document.getElementById('routing-sim-weight-value');
     el.calculate = document.getElementById('routing-sim-calculate');
     el.status = document.getElementById('routing-sim-status');
     el.benchmarkNote = document.getElementById('routing-sim-benchmark-note');
@@ -266,7 +313,7 @@
 
   function renderBenchmarkNote(benchmark, { hideStale = false } = {}) {
     if (!el.benchmarkNote) return;
-    if (!benchmark || typeof benchmark !== 'object') {
+    if ((el.capability && el.capability.checked) || !benchmark || typeof benchmark !== 'object') {
       el.benchmarkNote.innerHTML = '';
       el.benchmarkNote.hidden = true;
       return;
@@ -324,13 +371,16 @@
     const destinations = Array.isArray(state.options && state.options.destination_models)
       ? state.options.destination_models
       : [];
-    const hasOptions = state.loadedScopeKey === state.scopeKey
+    const hasOptions = state.loadedScopeKey === optionsKey()
       && sources.length > 0
       && destinations.length > 0;
     const disableInputs = state.loadingOptions || !hasOptions;
     if (el.source) el.source.disabled = disableInputs;
     if (el.role) el.role.disabled = disableInputs;
     if (el.destination) el.destination.disabled = disableInputs;
+    if (el.sourceEffort) el.sourceEffort.disabled = disableInputs;
+    if (el.destinationEffort) el.destinationEffort.disabled = disableInputs;
+    if (el.weight) el.weight.disabled = disableInputs;
     if (el.calculate) el.calculate.disabled = busy || !hasOptions;
   }
 
@@ -342,7 +392,7 @@
       opt.textContent = label;
       return opt;
     };
-    const nodes = [createOption('', placeholderText)];
+    const nodes = placeholderText === null ? [] : [createOption('', placeholderText)];
     items.forEach(({ value, label }) => nodes.push(createOption(value, label)));
     if (typeof selectEl.replaceChildren === 'function') {
       selectEl.replaceChildren(...nodes);
@@ -387,6 +437,11 @@
   }
 
   function populateSelects(options) {
+    const saved = state.savedSelections;
+    state.savedSelections = null;
+    const oldSource = saved ? saved.source : el.source && el.source.value;
+    const oldDestination = saved ? saved.destination : el.destination && el.destination.value;
+    const oldRole = saved ? saved.role : el.role && el.role.value;
     const sources = Array.isArray(options && options.source_models) ? options.source_models : [];
     const destinations = Array.isArray(options && options.destination_models) ? options.destination_models : [];
     setSelectOptions(
@@ -402,7 +457,41 @@
         label: destinationOptionLabel(item),
       })),
     );
-    if (el.role) el.role.value = 'all';
+    if (el.source && sources.some((item) => sourceOptionValue(item) === oldSource)) el.source.value = oldSource;
+    if (el.destination && destinations.some((item) => String(item.key || item.canonical_model) === oldDestination)) el.destination.value = oldDestination;
+    if (el.role) el.role.value = oldRole || 'all';
+    populateEfforts(null, saved);
+  }
+
+  function populateEfforts(changedModel = null, saved = null) {
+    const lists = [
+      [el.source, el.sourceEffort, state.options && state.options.source_models, sourceOptionValue, saved && saved.sourceEffort],
+      [el.destination, el.destinationEffort, state.options && state.options.destination_models, (item) => String(item.key || item.canonical_model), saved && saved.destinationEffort],
+    ];
+    lists.forEach(([model, select, items, valueFor, savedEffort]) => {
+      if (!select) return;
+      if (changedModel && model !== changedModel) return;
+      const item = Array.isArray(items) && items.find((entry) => valueFor(entry) === (model && model.value));
+      const fallback = item && item.default_effort || 'high';
+      const available = item && Array.isArray(item.available_efforts) ? item.available_efforts : [];
+      const previous = changedModel ? '' : saved ? savedEffort : select.value;
+      const entries = available.map((effort) => ({ value: effort, label: effort }));
+      if (!available.includes(fallback)) entries.unshift({ value: fallback, label: `${fallback} (unavailable)` });
+      setSelectOptions(select, null, entries);
+      select.value = item && available.includes(previous) ? previous : fallback;
+    });
+  }
+
+  function renderCapabilityReason(reason) {
+    if (!el.capabilityReason) return;
+    const messages = {
+      snapshot_unavailable: 'Bundled capability chart data is missing or unavailable.',
+      snapshot_invalid: 'Bundled capability chart data is invalid.',
+      snapshot_ambiguous: 'Bundled capability chart data contains duplicate keys or model entries.',
+      version_mismatch: 'Bundled capability chart data has incompatible benchmark versions.',
+    };
+    el.capabilityReason.textContent = reason ? messages[reason] || 'Bundled capability chart data is unavailable.' : '';
+    el.capabilityReason.hidden = !reason || !el.capability || !el.capability.checked;
   }
 
   function abortOptions() {
@@ -460,10 +549,12 @@
     const gen = state.optionsGeneration;
     const scope = state.scope;
     const scopeKey = state.scopeKey;
+    const loadedKey = optionsKey();
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     state.optionsController = controller;
     state.loadingOptions = true;
     renderBenchmarkNote(null);
+    renderCapabilityReason(null);
     clearResults();
     setError('');
     setStatus('Loading available models…');
@@ -482,9 +573,10 @@
       if (gen !== state.optionsGeneration || scopeKey !== state.scopeKey || !canLoadOptions()) return;
 
       state.options = data && typeof data === 'object' ? data : {};
-      state.loadedScopeKey = scopeKey;
+      state.loadedScopeKey = loadedKey;
       state.benchmarkStatus = String((state.options.benchmark && state.options.benchmark.status) || '');
       populateSelects(state.options);
+      renderCapabilityReason(state.options.capability_reason);
       renderBenchmarkNote(state.options.benchmark || null);
 
       const sources = Array.isArray(state.options.source_models) ? state.options.source_models : [];
@@ -660,6 +752,43 @@
     return '';
   }
 
+  function capabilityUnavailableHtml(result) {
+    const assessment = result.assessment;
+    const reason = assessment && assessment.reason || 'Assessment unavailable';
+    const fallback = result.simulated_cost_usd == null ? '' : `<p>Legacy fallback cost: ${escapeHtml(formatUsdSmart(result.simulated_cost_usd))} (includes untouched usage where available).</p>`;
+    return `<p class="notice notice--inline">Capability assessment unavailable: ${escapeHtml(String(reason).replace(/_/g, ' '))}.</p>
+      ${fallback}`;
+  }
+
+  function renderCapability(result) {
+    const a = result.assessment;
+    const excluded = buildExcludedHtml(result);
+    const inputs = a.inputs || {};
+    const provenance = a.provenance || {};
+    const versions = provenance.versions || {};
+    const coverage = a.coverage || {};
+    const percent = (value) => Number.isFinite(Number(value)) ? `${(Number(value) * 100).toFixed(1)}%` : 'n/a';
+    const status = String(a.status || '').replace(/_/g, ' ');
+    const weightExplanation = a.limiting_factor === 'intelligence'
+      ? 'The intelligence credit limits the result, so weight changes may leave the amount unchanged.'
+      : Number(a.coding_gap) <= 3 && Number(a.coding_credit) === 1 ? 'The coding gap is within full-credit tolerance, so weight changes may leave the amount unchanged.' : '';
+    const override = inputs.source_override || inputs.destination_override ? 'An effort assumption differs from the legacy default.' : '';
+    const caveats = Array.isArray(a.caveats) ? a.caveats.map((item) => escapeHtml(String(item).replace(/_/g, ' '))).join(', ') : '';
+    el.results.innerHTML = `
+      <p><strong>Capability assessment: ${escapeHtml(status)}</strong>. Benchmark scores do not demonstrate interchangeability.</p>
+      <dl class="stat-grid">
+        <div class="stat"><dt class="stat__label">Routed API-equivalent baseline</dt><dd class="stat__value">${escapeHtml(formatCapabilityUsd(a.baseline_cost_usd))}</dd></div>
+        <div class="stat"><dt class="stat__label">Estimated routed cost</dt><dd class="stat__value">${escapeHtml(formatCapabilityUsd(a.estimated_cost_usd))}</dd></div>
+        <div class="stat"><dt class="stat__label">Estimated cost change</dt><dd class="stat__value">${escapeHtml(formatCapabilitySignedUsd(a.estimated_cost_change))}</dd></div>
+        <div class="stat"><dt class="stat__label">Credited routed savings</dt><dd class="stat__value">${escapeHtml(formatCapabilityUsd(a.credited_savings_usd))}</dd></div>
+      </dl>
+      <p>Source effort: ${escapeHtml(inputs.source_effort || 'unknown')}. Destination effort: ${escapeHtml(inputs.destination_effort || 'unknown')}. FrontierCode mix: ${escapeHtml(String(inputs.frontiercode_weight ?? 'unknown'))}%. ${escapeHtml(override)}</p>
+      <p>Coding gap: ${escapeHtml(String(a.coding_gap))} points. Intelligence credit: ${escapeHtml(percent(a.intelligence_credit))}. Coding credit: ${escapeHtml(percent(a.coding_credit))}. Final credit: ${escapeHtml(percent(a.final_credit))}. Limiting factor: ${escapeHtml(String(a.limiting_factor || 'unknown'))}.</p>
+      <p>${escapeHtml(weightExplanation)} ${escapeHtml(caveats)} ${coverage.partial || coverage.excluded ? 'Partial routed coverage. Credited savings cover assessed routed usage only.' : 'Credited savings cover assessed routed usage only.'}</p>
+      <p class="footnote">Evidence: ${escapeHtml(provenance.source || 'unknown')}, ${escapeHtml(provenance.date || 'unknown')}. Intelligence Index ${escapeHtml(versions.intelligence || 'unknown')}, FrontierCode ${escapeHtml(versions.frontiercode || 'unknown')}, Terminal-Bench ${escapeHtml(versions.terminalbench || 'unknown')}.</p>${excluded}`;
+    el.results.hidden = false;
+  }
+
   function renderSimulationResult(result) {
     if (!el.results) return;
     if (!result || typeof result !== 'object') {
@@ -690,6 +819,17 @@
     }
 
     setError('');
+    let noticeHtml = '';
+    let methodBenchmark = benchmark;
+    if (el.capability && el.capability.checked) {
+      const assessment = result.assessment;
+      if (assessment && assessment.status !== 'unassessed') {
+        renderCapability(result);
+        return;
+      }
+      noticeHtml = capabilityUnavailableHtml(result);
+      if (result.legacy_benchmark && typeof result.legacy_benchmark === 'object') methodBenchmark = result.legacy_benchmark;
+    }
     const sourceLabel = modelDisplayLabel(result.source, el.source && el.source.value);
     const destLabel = modelDisplayLabel(result.destination, el.destination && el.destination.value);
     const roleKey = String(result.role || 'all');
@@ -713,6 +853,7 @@
         message = `No matching usage for ${sourceLabel} (${roleLabel}) in the current filter.${untouchedText}`;
       }
       el.results.innerHTML = `
+        ${noticeHtml}
         <p class="comparison__empty" style="padding: 8px 0;">${escapeHtml(message)}</p>
         ${excludedHtml}
       `;
@@ -768,9 +909,10 @@
       ? `Routed ${escapeHtml(formatUsdSmart(routed.simulated_cost_usd || 0))} at ${escapeHtml(destBenchName)} cost per task`
       : `Routed ${escapeHtml(formatUsdSmart(routed.simulated_cost_usd || 0))} at ${escapeHtml(destLabel)} rates`;
     const baselineDetail = `Routed ${escapeHtml(formatUsdSmart(routed.baseline_cost_usd || 0))}${isTaskMethod ? ' (at source API rates)' : ''} · Untouched ${escapeHtml(formatUsdSmart(untouched.cost_usd || 0))}`;
-    const methodBannerHtml = buildEstimateMethodHtml(estimate, benchmark, sourceLabel, destLabel, routed);
+    const methodBannerHtml = buildEstimateMethodHtml(estimate, methodBenchmark, sourceLabel, destLabel, routed);
 
     el.results.innerHTML = `
+      ${noticeHtml}
       ${methodBannerHtml}
       <dl class="stat-grid" style="margin-bottom: 16px;">
         <div class="stat">
@@ -911,7 +1053,7 @@
       syncControlAvailability();
       return;
     }
-    if ((state.loadedScopeKey !== state.scopeKey || needsBenchmarkRefresh()) && state.insightsOpen) {
+    if ((state.loadedScopeKey !== optionsKey() || needsBenchmarkRefresh()) && state.insightsOpen) {
       loadOptions().catch((err) => console.error('Error loading simulator options:', err));
     } else {
       syncControlAvailability();
@@ -926,7 +1068,7 @@
       abortPending();
       return;
     }
-    if (state.expanded && state.scope && (state.loadedScopeKey !== state.scopeKey || needsBenchmarkRefresh())) {
+    if (state.expanded && state.scope && (state.loadedScopeKey !== optionsKey() || needsBenchmarkRefresh())) {
       loadOptions().catch((err) => console.error('Error loading simulator options:', err));
     }
   }
@@ -935,19 +1077,25 @@
     const normalized = normalizeScope(request);
     const nextKey = scopeKeyFor(normalized);
     if (nextKey === state.scopeKey) {
-      if (canLoadOptions() && state.loadedScopeKey !== state.scopeKey && !state.loadingOptions) {
+      if (canLoadOptions() && state.loadedScopeKey !== optionsKey() && !state.loadingOptions) {
         loadOptions().catch((err) => console.error('Error loading simulator options:', err));
       }
       return;
     }
 
+    if (el.capability && el.capability.checked && el.source && el.destination && (el.source.value || el.destination.value)) {
+      state.savedSelections = {source: el.source.value, destination: el.destination.value, role: el.role && el.role.value,
+        sourceEffort: el.sourceEffort && el.sourceEffort.value, destinationEffort: el.destinationEffort && el.destinationEffort.value};
+    }
     abortPending();
     state.scope = normalized;
     state.scopeKey = nextKey;
     state.loadedScopeKey = null;
+    state.capabilityEfforts = null;
     state.benchmarkStatus = '';
     state.options = null;
     renderBenchmarkNote(null);
+    renderCapabilityReason(null);
     resetSelects();
     clearResults();
     setError('');
@@ -959,7 +1107,8 @@
     }
   }
 
-  function handleSelectionChange() {
+  function handleSelectionChange(preserveWeight = false) {
+    if (preserveWeight !== true) state.recalculateWeight = false;
     abortSimulation();
     clearResults();
     setError('');
@@ -987,9 +1136,67 @@
       });
     }
 
-    if (el.source) el.source.addEventListener('change', handleSelectionChange);
+    if (el.source) el.source.addEventListener('change', () => { populateEfforts(el.source); handleSelectionChange(); });
     if (el.role) el.role.addEventListener('change', handleSelectionChange);
-    if (el.destination) el.destination.addEventListener('change', handleSelectionChange);
+    if (el.destination) el.destination.addEventListener('change', () => { populateEfforts(el.destination); handleSelectionChange(); });
+    if (el.capability) el.capability.addEventListener('change', () => {
+      if (!el.capability.checked) {
+        if (state.loadedScopeKey === optionsKey(true)) {
+          state.capabilityEfforts = {
+            source: el.source.value, destination: el.destination.value,
+            sourceEffort: el.sourceEffort.value, destinationEffort: el.destinationEffort.value,
+          };
+        }
+      } else {
+        const kept = state.capabilityEfforts;
+        state.savedSelections = {
+          source: el.source.value, destination: el.destination.value, role: el.role.value,
+          sourceEffort: kept && kept.source === el.source.value ? kept.sourceEffort : undefined,
+          destinationEffort: kept && kept.destination === el.destination.value ? kept.destinationEffort : undefined,
+        };
+      }
+      handleSelectionChange();
+      syncCapabilityVisibility();
+      renderCapabilityReason(null);
+      loadOptions().catch((err) => console.error('Error loading simulator options:', err));
+    });
+    const assumptionChanged = () => {
+      const recalculate = (el.results && !el.results.hidden) || state.loadingSimulation;
+      if (el.weightValue && el.weight) el.weightValue.textContent = `${el.weight.value}%`;
+      handleSelectionChange();
+      if (recalculate) runSimulation().catch((err) => console.error('Error running routing simulation:', err));
+    };
+    if (el.sourceEffort) el.sourceEffort.addEventListener('change', assumptionChanged);
+    if (el.destinationEffort) el.destinationEffort.addEventListener('change', assumptionChanged);
+    if (el.weight) {
+      const commitWeight = () => {
+        const recalculate = state.recalculateWeight || Boolean((el.results && !el.results.hidden) || state.loadingSimulation);
+        state.recalculateWeight = false;
+        if (el.weightValue) el.weightValue.textContent = `${el.weight.value}%`;
+        handleSelectionChange();
+        if (recalculate) runSimulation().catch((err) => console.error('Error running routing simulation:', err));
+      };
+      el.weight.addEventListener('input', () => {
+        state.weightCommitted = false;
+        state.recalculateWeight = state.recalculateWeight || Boolean((el.results && !el.results.hidden) || state.loadingSimulation);
+        if (el.weightValue) el.weightValue.textContent = `${el.weight.value}%`;
+        handleSelectionChange(true);
+      });
+      el.weight.addEventListener('change', () => {
+        if (state.weightCommitted) {
+          state.weightCommitted = false;
+          return;
+        }
+        commitWeight();
+      });
+      // Browsers skip `change` when a drag ends on its starting value, so finish the pending recalculation here.
+      const endWeightDrag = () => {
+        if (!state.recalculateWeight) return;
+        state.weightCommitted = true;
+        commitWeight();
+      };
+      ['pointerup', 'touchend', 'blur'].forEach((type) => el.weight.addEventListener(type, endWeightDrag));
+    }
 
     if (el.error) {
       el.error.addEventListener('click', (event) => {
@@ -1004,10 +1211,18 @@
     }
   }
 
+  function syncCapabilityVisibility() {
+    const enabled = !!(el.capability && el.capability.checked);
+    if (el.capabilityControls) el.capabilityControls.hidden = !enabled;
+    if (el.capabilityAssumptions) el.capabilityAssumptions.hidden = !enabled;
+    if (el.costAssumptions) el.costAssumptions.hidden = enabled;
+  }
+
   function init() {
     if (state.initialized) return;
     state.initialized = true;
     cacheElements();
+    syncCapabilityVisibility();
     state.insightsOpen = el.panelInsights ? !el.panelInsights.hidden : true;
     resetSelects();
     syncControlAvailability();

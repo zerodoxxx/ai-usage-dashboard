@@ -29,6 +29,7 @@ from src.aa_catalog import (
     Catalog,
     aa_cache_path,
     aa_key_path,
+    get_cached_catalog,
     get_catalog,
 )
 
@@ -735,3 +736,51 @@ def test_concurrent_missing_cache_calls_use_single_flight_fetch(monkeypatch: pyt
     assert calls == 1
     assert all(r.status == "fresh" and r.version == "5" for r in results)
     assert all(r.rows == ({"name": "Concurrent", "slug": "concurrent", "cost_per_task": 1.25},) for r in results)
+
+
+@pytest.fixture
+def offline_spies(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
+    """Record any fetch or background-refresh attempt (a worker thread would swallow a raised error)."""
+    calls: dict[str, list[Any]] = {"urlopen": [], "refresh": []}
+    monkeypatch.setattr(aa_catalog, "urlopen", lambda *a, **kw: calls["urlopen"].append(a))
+    monkeypatch.setattr(aa_catalog, "_maybe_start_background_refresh", lambda *a, **kw: calls["refresh"].append(a))
+    return calls
+
+
+def _assert_offline(calls: dict[str, list[Any]]) -> None:
+    assert calls == {"urlopen": [], "refresh": []}
+    assert all(state.refresh_thread is None for state in aa_catalog._STATES.values())
+
+
+def test_cached_catalog_without_key_is_unconfigured_even_with_cache(
+    isolate_aa_catalog: _ClockController, offline_spies: dict[str, list[Any]]
+) -> None:
+    _write_cache(_cache_payload(fetched_at=isolate_aa_catalog.epoch))
+    assert get_cached_catalog() == Catalog(status="unconfigured")
+    _assert_offline(offline_spies)
+
+
+@pytest.mark.parametrize("bad_contents", [None, "{not json"])
+def test_cached_catalog_without_usable_cache_is_unavailable_and_never_fetches(
+    bad_contents: str | None, offline_spies: dict[str, list[Any]]
+) -> None:
+    _write_key()
+    if bad_contents is not None:
+        _write_cache(bad_contents)
+    assert get_cached_catalog() == Catalog(status="unavailable")
+    _assert_offline(offline_spies)
+
+
+@pytest.mark.parametrize(("age", "status"), [(60, "fresh"), (AA_CACHE_TTL_SECONDS + 10, "stale")])
+def test_cached_catalog_serves_disk_rows_without_fetching_or_refreshing(
+    age: float, status: str, isolate_aa_catalog: _ClockController, offline_spies: dict[str, list[Any]]
+) -> None:
+    _write_key()
+    fetched_at = isolate_aa_catalog.epoch - age
+    _write_cache(_cache_payload(version="4", fetched_at=fetched_at))
+
+    catalog = get_cached_catalog()
+
+    assert (catalog.status, catalog.version, catalog.fetched_at) == (status, "4", fetched_at)
+    assert catalog.rows == ({"name": "Cached Model", "slug": "cached-model", "cost_per_task": 4.2},)
+    _assert_offline(offline_spies)

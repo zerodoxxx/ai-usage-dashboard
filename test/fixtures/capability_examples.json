@@ -1,0 +1,33 @@
+[
+  {
+    "name": "Synthetic A to B",
+    "source": {"intelligence": 50, "frontiercode": 40, "terminalbench": 60, "cost_per_task": 4},
+    "destination": {"intelligence": 50, "frontiercode": 38, "terminalbench": 54, "cost_per_task": 1},
+    "baseline": 100,
+    "weight": 0.6,
+    "expected_gap": 3.6,
+    "expected_savings": 68.57142857142857,
+    "expected_status": "comparable"
+  },
+  {
+    "name": "Zero-weight benchmark cap",
+    "source": {"intelligence": 50, "frontiercode": 40, "terminalbench": 60, "cost_per_task": 4},
+    "destination": {"intelligence": 50, "frontiercode": 40, "terminalbench": 48, "cost_per_task": 1},
+    "baseline": 100,
+    "weight": 1,
+    "expected_gap": 0,
+    "expected_savings": 30,
+    "expected_status": "trade_off"
+  },
+  {
+    "name": "Half rounding at nine decimals",
+    "source": {"intelligence": 50, "frontiercode": 1.2345678905, "terminalbench": 60, "cost_per_task": 4},
+    "destination": {"intelligence": 50, "frontiercode": 0, "terminalbench": 60, "cost_per_task": 1},
+    "baseline": 100,
+    "weight": 0.6,
+    "expected_gap": 0.740740735,
+    "expected_savings": 75,
+    "expected_status": "comparable",
+    "expected_frontiercode_loss": 1.234567891
+  }
+]

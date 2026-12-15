@@ -527,12 +527,23 @@
                   </select>
                 </div>
                 <button type="submit" id="routing-sim-calculate" class="button" disabled>Calculate</button>
+                <div class="field" style="flex: 1 1 100%;">
+                  <label><input type="checkbox" id="routing-sim-capability" autocomplete="off" checked> Adjust savings for model capabilities</label>
+                  <span class="footnote">Uncheck for cost-only estimates.</span>
+                </div>
+                <div id="routing-sim-capability-controls" class="routing-capability-controls" hidden>
+                  <p id="routing-sim-capability-reason" class="footnote" role="status" aria-live="polite" hidden></p>
+                  <div class="field" style="flex: 1 1 160px;"><label class="field__label" for="routing-sim-source-effort">Source effort assumption</label><select id="routing-sim-source-effort" class="control control--select"></select></div>
+                  <div class="field" style="flex: 1 1 160px;"><label class="field__label" for="routing-sim-destination-effort">Destination effort assumption</label><select id="routing-sim-destination-effort" class="control control--select"></select></div>
+                  <div class="field" style="flex: 1 1 220px;"><label class="field__label" for="routing-sim-weight">FrontierCode mix for weighted gap <output id="routing-sim-weight-value" for="routing-sim-weight">60%</output></label><input id="routing-sim-weight" type="range" min="0" max="100" step="1" value="60" list="routing-sim-weight-presets"><datalist id="routing-sim-weight-presets"><option value="50" label="50%"></option><option value="60" label="60%"></option><option value="65" label="65%"></option><option value="70" label="70%"></option></datalist></div>
+                  <p class="footnote" style="flex: 1 1 100%;">Efforts are assumptions for the entire source cohort, including mixed or recorded effort. Changing source effort changes the benchmark cost ratio against a fixed routed baseline. A benchmark with zero weight can still trigger a warning or cap.</p>
+                </div>
               </form>
               <div id="routing-sim-benchmark-note" class="notice notice--inline" role="status" aria-live="polite" hidden style="margin-top: 12px; margin-bottom: 0;"></div>
               <p id="routing-sim-status" class="comparison__empty" role="status" aria-live="polite" hidden></p>
               <div id="routing-sim-error" class="notice notice--inline" role="alert" aria-live="polite" hidden style="margin-top: 12px; margin-bottom: 0; color: var(--danger);"></div>
               <div id="routing-sim-results" aria-live="polite" hidden style="margin-top: 16px;"></div>
-              <p id="routing-sim-assumptions" class="footnote">Simulation only. Routing and pricing configuration stay unchanged. Uses Medium for Gemini Neon and GPT Astra and High for all other models, regardless of recorded effort. When unavailable, it reprices the same tokens and call attempts, including cache reads and writes. Does not predict output quality or retry differences.</p>
+              <p id="routing-sim-assumptions" class="footnote">Simulation only. Routing and pricing configuration stay unchanged. <span id="routing-sim-capability-assumptions">Estimated cost uses the selected reasoning efforts and cost per task. Intelligence Index, FrontierCode and Terminal-Bench scores determine how much of any savings is credited.</span> <span id="routing-sim-cost-assumptions" hidden>Uses Medium for Gemini Neon and GPT Astra and High for all other models, regardless of recorded effort. When unavailable, it reprices the same tokens and call attempts, including cache reads and writes.</span> Does not predict output quality or retry differences.</p>
             </div>
           </section>
         </div>
