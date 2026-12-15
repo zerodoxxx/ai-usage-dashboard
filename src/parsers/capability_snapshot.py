@@ -20,6 +20,7 @@ _PROVIDERS = {
 }
 _EFFORTS = ("low", "medium", "high", "xhigh", "max", "non-reasoning")
 _VERSIONS = {"intelligence": "5.0.2", "frontiercode": "2.0", "terminalbench": "4.1"}
+SNAPSHOT_PATH = Path(__file__).resolve().parents[1] / "data" / "capabilities.json"
 _MODEL_ALIASES = {"claude 5 5 opus": "claude opus 5 5"}
 
 
@@ -90,6 +91,12 @@ class Snapshot:
     provenance: dict[str, Any] = field(default_factory=dict)
     _rows: dict[tuple[str, str, str], Evidence] = field(default_factory=dict)
 
+    def task_cost_rows(self) -> list[dict[str, Any]]:
+        return [
+            {"name": f"{entry.model} ({entry.effort})", "cost_per_task": entry.cost_per_task}
+            for entry in self._rows.values()
+        ]
+
     def lookup(self, provider: str, model: str, effort: str) -> Evidence | None:
         normalized_provider = _PROVIDERS.get(provider.casefold(), "")
         return self._rows.get((normalized_provider, _model_identity(normalized_provider, model), effort.casefold()))
@@ -151,16 +158,16 @@ def _parse(data: Any) -> Snapshot:
 
 
 def load_snapshot(path: Path | None = None) -> Snapshot:
-    """Read one private snapshot, returning a reason when it cannot be assessed."""
-    path = path if path is not None else Path.home() / ".config/ai-usage-dashboard/capabilities.json"
+    """Read a snapshot, returning a reason when it cannot be assessed."""
+    path = path if path is not None else SNAPSHOT_PATH
     try:
         info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        if not stat.S_ISREG(info.st_mode):
             return Snapshot(reason="snapshot_invalid")
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(descriptor, encoding="utf-8") as handle:
             info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            if not stat.S_ISREG(info.st_mode):
                 return Snapshot(reason="snapshot_invalid")
             return _parse(json.load(handle, object_pairs_hook=_unique_object))
     except OSError:

@@ -129,11 +129,28 @@ def test_missing_and_unsafe_file(tmp_path, snapshot_data):
     path = tmp_path / "scores.json"
     assert load_snapshot(path).reason == "snapshot_unavailable"
     write_snapshot(path, snapshot_data).chmod(0o644)
-    assert load_snapshot(path).reason == "snapshot_invalid"
+    assert load_snapshot(path).reason is None
     path.chmod(0o600)
     link = tmp_path / "link.json"
     link.symlink_to(path)
     assert load_snapshot(link).reason == "snapshot_invalid"
+
+
+def test_bundled_data_ignores_home_and_exposes_complete_rows(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    snapshot = load_snapshot()
+    assert snapshot.reason is None
+    assert snapshot.provenance["date"] == "2026-12-14"
+    assert snapshot.provenance["versions"] == {"intelligence": "5.0.2", "frontiercode": "2.0", "terminalbench": "4.1"}
+    for provider, model in [("codex", "GPT-6.3 Astra"), ("codex", "GPT-6.2 Sol"), ("codex", "GPT-6.1 Terra"), ("codex", "GPT-6 Luna"), ("claude", "Claude Opus 5.5"), ("claude", "Claude Sonnet 5.5"), ("claude", "Claude Haiku 5.5"), ("antigravity", "Gemini 4 Neon"), ("antigravity", "Gemini 4 Hydrogen")]:
+        assert snapshot.lookup(provider, model, "high") is not None
+    assert snapshot.lookup("codex", "gpt-6-luna", "high").cost_per_task == 0.08
+    assert snapshot.lookup("codex", "GPT-6 Luna", "low") is None
+    assert snapshot.lookup("codex", "GPT-6.3 Astra", "persistent") is None
+    assert snapshot.lookup("codex", "GPT-6.1 Sol", "high") is None
+    rows = snapshot.task_cost_rows()
+    assert len(rows) == 44
+    assert {"name": "GPT-6 Luna (high)", "cost_per_task": 0.08} in rows
 
 
 @pytest.mark.parametrize("model,effort", [("GPT-6.3 Astra", "medium"), ("GPT-6.3 Astra (Medium)", "medium"), ("Gemini 3 Neon", "medium"), ("Claude Opus 5.5", "high")])
