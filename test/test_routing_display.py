@@ -1650,14 +1650,15 @@ async function scenarioCapabilityOptions() {
   h.openTab(2);
   h.elements['routing-sim-toggle'].fire('click');
   const options = makeOptionsPayload();
+  assert.match(h.simCalls()[0].url, /capability=true/);
   options.source_models.forEach((m) => { m.default_effort = 'high'; m.available_efforts = ['high', 'max']; });
   options.destination_models.forEach((m) => { m.default_effort = 'high'; m.available_efforts = ['high', 'max']; });
   options.capability_reason = 'snapshot_invalid';
   h.simCalls()[0].resolveJson(options);
   await h.flushMicrotasks();
   const reason = h.elements['routing-sim-capability-reason'];
-  assert.match(reason.textContent, /regular.*symbolic link/i);
-  assert.match(reason.textContent, /owner.*600.*JSON/i);
+  assert.match(reason.textContent, /bundled.*invalid/i);
+
   const source = h.elements['routing-sim-source'];
   const destination = h.elements['routing-sim-destination'];
   source.value = 'claude|Claude Opus 4.6';
@@ -1686,12 +1687,20 @@ async function scenarioCapabilityOptions() {
   h.window.DashboardRoutingSimulator.loadOptions();
   h.simCalls()[3].resolveJson(options);
   await h.flushMicrotasks();
-  assert.match(reason.textContent, /snapshot.*(?:missing|unavailable)/i);
+  assert.match(reason.textContent, /bundled.*(?:missing|unavailable)/i);
   options.capability_reason = null;
   h.window.DashboardRoutingSimulator.loadOptions();
   h.simCalls()[4].resolveJson(options);
   await h.flushMicrotasks();
   assert.equal(reason.hidden, true);
+  h.elements['routing-sim-capability'].checked = false;
+  h.elements['routing-sim-capability'].fire('change');
+  assert.doesNotMatch(h.simCalls()[5].url, /capability=true/);
+  assert.equal(h.elements['routing-sim-capability-controls'].hidden, true);
+  h.elements['routing-sim-capability'].checked = true;
+  h.elements['routing-sim-capability'].fire('change');
+  assert.match(h.simCalls()[6].url, /capability=true/);
+  assert.equal(h.elements['routing-sim-capability-controls'].hidden, false);
 }
 
 const scenarios = {
@@ -1875,7 +1884,7 @@ def test_capability_assessment_controls_rendering_and_stale_results() -> None:
         assert f'for="routing-sim-{control}"' in html
     assert 'type="range" min="0" max="100"' in html
     assert 'id="routing-sim-capability-controls" class="routing-capability-controls" hidden' in html
-    assert 'id="routing-sim-capability" autocomplete="off"' in html
+    assert 'id="routing-sim-capability" autocomplete="off" checked' in html
 
 
 def test_capability_options_restore_and_explain_snapshot() -> None:

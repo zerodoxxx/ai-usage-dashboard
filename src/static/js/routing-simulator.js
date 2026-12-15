@@ -463,12 +463,12 @@
   function renderCapabilityReason(reason) {
     if (!el.capabilityReason) return;
     const messages = {
-      snapshot_unavailable: 'Capability snapshot is missing or unavailable. Check the snapshot path in setup.',
-      snapshot_invalid: 'Invalid capability snapshot. Check that it is a regular file, not a symbolic link, with the dashboard user as owner, mode 600, and valid JSON.',
-      snapshot_ambiguous: 'Capability snapshot contains duplicate keys or model entries. Remove duplicates and retry.',
-      version_mismatch: 'Capability snapshot benchmark versions are incompatible. Check the versions in setup.',
+      snapshot_unavailable: 'Bundled capability chart data is missing or unavailable.',
+      snapshot_invalid: 'Bundled capability chart data is invalid.',
+      snapshot_ambiguous: 'Bundled capability chart data contains duplicate keys or model entries.',
+      version_mismatch: 'Bundled capability chart data has incompatible benchmark versions.',
     };
-    el.capabilityReason.textContent = reason ? messages[reason] || 'Capability snapshot is unavailable. Check the setup guide.' : '';
+    el.capabilityReason.textContent = reason ? messages[reason] || 'Bundled capability chart data is unavailable.' : '';
     el.capabilityReason.hidden = !reason || !el.capability || !el.capability.checked;
   }
 
