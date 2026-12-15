@@ -649,7 +649,7 @@ def test_capability_options_and_scenario_dispatch(tmp_path, monkeypatch) -> None
         params = {"time_range": "all", "source_model": "gpt-6-luna", "destination_model": "gpt-6-luna"}
         legacy = client.get(f"{endpoint}?{urlencode(params)}").json()
         result = client.get(f"{endpoint}?{urlencode({**params, 'capability': 'true'})}").json()
-        assert {k: v for k, v in result.items() if k not in ("assessment", "benchmark")} == {
+        assert {k: v for k, v in result.items() if k not in ("assessment", "benchmark", "legacy_benchmark")} == {
             k: v for k, v in legacy.items() if k != "benchmark"
         }
         assert result["status"] == "partial"
@@ -665,6 +665,34 @@ def test_capability_options_and_scenario_dispatch(tmp_path, monkeypatch) -> None
         assert missing["status"] == "unassessed"
         assert missing["reason"] == "snapshot_unavailable"
         assert missing["credited_savings_usd"] is None
+
+
+def test_capability_legacy_fallback_matches_cost_only_task_costs(monkeypatch) -> None:
+    from src import aa_catalog
+
+    key = aa_catalog.aa_key_path()
+    key.parent.mkdir(parents=True)
+    key.write_text("test-key", encoding="utf-8")
+    rows = ({"name": "Claude Opus 4.6 (high)", "slug": "opus", "cost_per_task": 4.0},
+            {"name": "Claude Sonnet 4.6 (high)", "slug": "sonnet", "cost_per_task": 1.0})
+    aa_catalog._write_cache(aa_catalog.aa_cache_path(), aa_catalog._CatalogData(
+        rows=rows, version="4.1", fetched_at=aa_catalog._now_epoch(),
+    ))
+    monkeypatch.setattr(aa_catalog, "_STATES", {})
+    monkeypatch.setattr(aa_catalog, "urlopen", lambda *args, **kwargs: pytest.fail("unexpected AA fetch"))
+    write_usage_sessions("claude-code", [_make_session(
+        "claude-code", "fallback-1", "Fallback", "Claude Opus 4.6",
+        input_tokens=1_000_000, cached_tokens=0, output_tokens=100_000,
+    )])
+    params = urlencode({"time_range": "all", "source_model": "Claude Opus 4.6", "destination_model": "Claude Sonnet 4.6"})
+    with TestClient(app_module.app) as client:
+        legacy = client.get(f"/api/routing-simulation?{params}").json()
+        result = client.get(f"/api/routing-simulation?{params}&capability=true").json()
+    assert legacy["estimate"]["method"] == "task", (legacy["estimate"], legacy["benchmark"])
+    for field in ("estimate", "baseline_cost_usd", "simulated_cost_usd", "savings_usd", "savings_pct", "routed", "untouched"):
+        assert result[field] == legacy[field], field
+    assert result["benchmark"]["version"] != "4.1"
+    assert result["legacy_benchmark"] == legacy["benchmark"]
 
 
 def test_routing_simulation_does_not_mutate_usage_cache_db_or_config(monkeypatch) -> None:

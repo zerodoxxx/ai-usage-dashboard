@@ -1772,7 +1772,51 @@ async function scenarioCollapseDuringModeToggleReloadsOptions() {
   assert.doesNotMatch(h.elements['routing-sim-status'].textContent, /Loading/);
 }
 
+async function scenarioUnassessedKeepsCostOnlyBreakdown() {
+  const h = createHarness({restoredCapability: true});
+  await h.start();
+  h.usageCalls()[0].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.openTab(2);
+  h.elements['routing-sim-toggle'].fire('click');
+  h.simCalls()[0].resolveJson(makeCapabilityOptions());
+  await h.flushMicrotasks();
+  h.elements['routing-sim-source'].value = 'claude|Claude Opus 4.6';
+  h.elements['routing-sim-destination'].value = 'claude|Claude Sonnet 4.6';
+  h.elements['routing-sim-form'].fire('submit');
+  h.simCalls()[1].resolveJson({
+    ok: true, status: 'ok', reasons: [], role: 'all',
+    source: { canonical_model: 'Claude Opus 4.6' },
+    destination: { canonical_model: 'Claude Sonnet 4.6' },
+    is_identity: false,
+    baseline_cost_usd: 12.0, simulated_cost_usd: 4.0, cost_delta_usd: -8.0, savings_usd: 8.0, savings_pct: 66.67,
+    routed: { session_count: 2, call_count: 10, total_tokens: 500000, baseline_cost_usd: 12.0, simulated_cost_usd: 4.0, savings_usd: 8.0, savings_pct: 66.67 },
+    untouched: { session_count: 0, call_count: 0, total_tokens: 0, cost_usd: 0.0 },
+    excluded: { session_count: 0, call_count: 0, total_tokens: 0, by_reason: {}, models: [] },
+    cost_complete: true,
+    benchmark: { status: 'local', version: '5.0.2', fetched_at: null },
+    legacy_benchmark: { status: 'fresh', version: '4.1', fetched_at: 1765000000 },
+    estimate: {
+      method: 'task', reason: null, source_name: 'Opus 4.6 (High)', destination_name: 'Sonnet 4.6 (High)',
+      source_cost_per_task: 0.06, destination_cost_per_task: 0.02, estimated_tasks: 200,
+    },
+    assessment: { status: 'unassessed', reason: 'model_not_in_snapshot' },
+  });
+  await h.flushMicrotasks();
+  const html = h.elements['routing-sim-results'].innerHTML;
+  assert.equal(h.elements['routing-sim-results'].hidden, false);
+  assert.ok(html.indexOf('Capability assessment unavailable') >= 0);
+  assert.match(html, /Legacy fallback cost: \$4\.00/);
+  assert.ok(html.indexOf('Capability assessment unavailable') < html.indexOf('Current cost'));
+  assert.match(html, /Task cost/);
+  assert.match(html, /Benchmarks by .*\(4\.1\)/);
+  assert.match(html, /\+\$8\.00/);
+  assert.match(html, /\+66\.7%|\+66\.67%/);
+  assert.match(html, /Untouched/);
+}
+
 const scenarios = {
+  unassessedKeepsCostOnlyBreakdown: scenarioUnassessedKeepsCostOnlyBreakdown,
   capabilityEffortsSurviveModeToggle: scenarioCapabilityEffortsSurviveModeToggle,
   collapseDuringModeToggleReloadsOptions: scenarioCollapseDuringModeToggleReloadsOptions,
   capabilityOptions: scenarioCapabilityOptions,
@@ -1968,3 +2012,7 @@ def test_capability_efforts_survive_mode_toggle() -> None:
 
 def test_collapse_during_mode_toggle_reloads_options() -> None:
     _run_node("collapseDuringModeToggleReloadsOptions")
+
+
+def test_unassessed_scenario_keeps_cost_only_breakdown() -> None:
+    _run_node("unassessedKeepsCostOnlyBreakdown")

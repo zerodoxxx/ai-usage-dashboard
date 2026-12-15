@@ -116,6 +116,7 @@ def query_routing_simulation(
     )
     parents = _read_parents_optional()
     snapshot = None
+    legacy_metadata = None
     if capability:
         from src.parsers.capability_snapshot import load_snapshot
 
@@ -125,7 +126,18 @@ def query_routing_simulation(
             "version": snapshot.provenance.get("versions", {}).get("intelligence"),
             "fetched_at": None,
         }
-        task_cost_rows = snapshot.task_cost_rows()
+        task_cost_rows = ()
+        if has_scenario_params:
+            # The legacy fallback must match cost-only mode, but capability requests stay offline.
+            from src.aa_catalog import get_cached_catalog
+
+            legacy_benchmark = get_cached_catalog()
+            task_cost_rows = legacy_benchmark.rows
+            legacy_metadata = {
+                "status": legacy_benchmark.status,
+                "version": legacy_benchmark.version,
+                "fetched_at": legacy_benchmark.fetched_at,
+            }
     else:
         from src.aa_catalog import get_catalog
 
@@ -175,4 +187,6 @@ def query_routing_simulation(
     )
     if result.get("ok", True):
         result["benchmark"] = metadata
+        if legacy_metadata is not None:
+            result["legacy_benchmark"] = legacy_metadata
     return result

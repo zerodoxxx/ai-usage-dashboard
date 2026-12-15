@@ -737,18 +737,17 @@
     return '';
   }
 
-  function renderCapability(result) {
+  function capabilityUnavailableHtml(result) {
     const assessment = result.assessment;
+    const reason = assessment && assessment.reason || 'Assessment unavailable';
+    const fallback = result.simulated_cost_usd == null ? '' : `<p>Legacy fallback cost: ${escapeHtml(formatUsdSmart(result.simulated_cost_usd))} (includes untouched usage where available).</p>`;
+    return `<p class="notice notice--inline">Capability assessment unavailable: ${escapeHtml(String(reason).replace(/_/g, ' '))}.</p>
+      ${fallback}`;
+  }
+
+  function renderCapability(result) {
+    const a = result.assessment;
     const excluded = buildExcludedHtml(result);
-    if (!assessment || assessment.status === 'unassessed') {
-      const reason = assessment && assessment.reason || 'Assessment unavailable';
-      const fallback = result.simulated_cost_usd == null ? '' : `<p>Legacy fallback cost: ${escapeHtml(formatUsdSmart(result.simulated_cost_usd))} (includes untouched usage where available).</p>`;
-      el.results.innerHTML = `<p class="notice notice--inline">Capability assessment unavailable: ${escapeHtml(String(reason).replace(/_/g, ' '))}.</p>
-        ${fallback}${excluded}`;
-      el.results.hidden = false;
-      return;
-    }
-    const a = assessment;
     const inputs = a.inputs || {};
     const provenance = a.provenance || {};
     const versions = provenance.versions || {};
@@ -805,9 +804,16 @@
     }
 
     setError('');
+    let noticeHtml = '';
+    let methodBenchmark = benchmark;
     if (el.capability && el.capability.checked) {
-      renderCapability(result);
-      return;
+      const assessment = result.assessment;
+      if (assessment && assessment.status !== 'unassessed') {
+        renderCapability(result);
+        return;
+      }
+      noticeHtml = capabilityUnavailableHtml(result);
+      if (result.legacy_benchmark && typeof result.legacy_benchmark === 'object') methodBenchmark = result.legacy_benchmark;
     }
     const sourceLabel = modelDisplayLabel(result.source, el.source && el.source.value);
     const destLabel = modelDisplayLabel(result.destination, el.destination && el.destination.value);
@@ -832,6 +838,7 @@
         message = `No matching usage for ${sourceLabel} (${roleLabel}) in the current filter.${untouchedText}`;
       }
       el.results.innerHTML = `
+        ${noticeHtml}
         <p class="comparison__empty" style="padding: 8px 0;">${escapeHtml(message)}</p>
         ${excludedHtml}
       `;
@@ -887,9 +894,10 @@
       ? `Routed ${escapeHtml(formatUsdSmart(routed.simulated_cost_usd || 0))} at ${escapeHtml(destBenchName)} cost per task`
       : `Routed ${escapeHtml(formatUsdSmart(routed.simulated_cost_usd || 0))} at ${escapeHtml(destLabel)} rates`;
     const baselineDetail = `Routed ${escapeHtml(formatUsdSmart(routed.baseline_cost_usd || 0))}${isTaskMethod ? ' (at source API rates)' : ''} · Untouched ${escapeHtml(formatUsdSmart(untouched.cost_usd || 0))}`;
-    const methodBannerHtml = buildEstimateMethodHtml(estimate, benchmark, sourceLabel, destLabel, routed);
+    const methodBannerHtml = buildEstimateMethodHtml(estimate, methodBenchmark, sourceLabel, destLabel, routed);
 
     el.results.innerHTML = `
+      ${noticeHtml}
       ${methodBannerHtml}
       <dl class="stat-grid" style="margin-bottom: 16px;">
         <div class="stat">

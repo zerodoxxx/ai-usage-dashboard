@@ -538,6 +538,18 @@ def get_catalog() -> Catalog:
         return ready if ready is not None else Catalog(status="unavailable")
 
 
+def get_cached_catalog() -> Catalog:
+    """Return the memory or disk cached catalog the same way get_catalog does, without any network access."""
+    if _read_api_key() is None:
+        return Catalog(status="unconfigured")
+    cache_path = aa_cache_path()
+    with _STATE_LOCK:
+        state = _STATES.setdefault(str(cache_path.resolve()), _ClientState())
+        if (ready := _cached_or_backoff_locked(state, cache_path, "", spawn_refresh=False)) is not None:
+            return ready
+    return Catalog(status="unavailable")
+
+
 __all__ = [
     "AA_ALLOWED_HOST",
     "AA_API_URL",
@@ -552,5 +564,6 @@ __all__ = [
     "Catalog",
     "aa_cache_path",
     "aa_key_path",
+    "get_cached_catalog",
     "get_catalog",
 ]
