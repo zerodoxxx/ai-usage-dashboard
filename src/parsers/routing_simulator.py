@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from src.parsers.contracts import _non_negative_int as _as_int, cache_hit_rate
+from src.parsers.task_costs import TaskCostEntry, TaskCostIndex
 from src.pricing import (
     PRICING_CATALOG,
     PricingCatalog,
@@ -52,6 +53,34 @@ def _opt_str(value: Any) -> str | None:
 
 def _opt_bool(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
+
+
+def _clean_effort(value: Any) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    return text if text else None
+
+
+def _make_estimate(
+    *,
+    method: Literal["task", "tokens", "identity"],
+    reason: Literal["no_data", "unmatched", "unpriced", "mixed_effort"] | None = None,
+    source_name: str | None = None,
+    destination_name: str | None = None,
+    source_cost_per_task: float | None = None,
+    destination_cost_per_task: float | None = None,
+    estimated_tasks: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "method": method,
+        "reason": reason,
+        "source_name": source_name,
+        "destination_name": destination_name,
+        "source_cost_per_task": source_cost_per_task,
+        "destination_cost_per_task": destination_cost_per_task,
+        "estimated_tasks": estimated_tasks,
+    }
 
 
 def _first_int(row: Mapping[str, Any], *keys: str) -> int:
@@ -235,6 +264,8 @@ class _Contribution:
     pricing_status: str | None
     cost_source: str | None
     explicit_session_count: int = 0
+    reasoning_effort: str | None = None
+    effort_source_model: str | None = None
 
 
 def _make_contribution(
@@ -254,6 +285,8 @@ def _make_contribution(
     pricing_status: str | None,
     cost_source: str | None,
     explicit_session_count: int = 0,
+    reasoning_effort: str | None = None,
+    effort_source_model: str | None = None,
 ) -> _Contribution:
     return _Contribution(
         session_index=session_index,
@@ -278,6 +311,8 @@ def _make_contribution(
         pricing_status=pricing_status,
         cost_source=cost_source,
         explicit_session_count=explicit_session_count,
+        reasoning_effort=reasoning_effort,
+        effort_source_model=effort_source_model,
     )
 
 
@@ -419,7 +454,10 @@ def _extract_session_contributions(
     for index, session in enumerate(sessions):
         role = roles[index]
         provider_hint = str(session.get("provider") or session.get("tool") or "").strip() or None
-        session_model = str(session.get("model") or "unknown")
+        raw_session_model = _opt_str(session.get("model"))
+        session_has_model = bool(raw_session_model and raw_session_model.strip())
+        session_model = raw_session_model.strip() if session_has_model else "unknown"
+        session_effort = _clean_effort(session.get("reasoning_effort"))
         session_ts = (
             session.get("created_at")
             or session.get("start_time")
@@ -457,6 +495,7 @@ def _extract_session_contributions(
                 cost_available=session_cost_available,
                 pricing_status=session_pricing_status,
                 cost_source=session_cost_source,
+                reasoning_effort=session_effort,
             ))
             continue
 
@@ -507,10 +546,31 @@ def _extract_session_contributions(
             if ev_savings is not None:
                 cost_sums[2] += ev_savings
 
+            ev_raw_model = _opt_str(event.get("model"))
+            ev_has_model = bool(ev_raw_model and ev_raw_model.strip())
+            ev_meta = event.get("metadata")
+            ev_explicit_effort = _clean_effort(event.get("reasoning_effort")) or (
+                _clean_effort(ev_meta.get("reasoning_effort"))
+                if isinstance(ev_meta, Mapping)
+                else None
+            )
+            if ev_explicit_effort is not None:
+                ev_effort = ev_explicit_effort
+                ev_effort_source_model = None
+            elif not ev_has_model:
+                ev_effort = session_effort
+                ev_effort_source_model = None
+            elif session_has_model:
+                ev_effort = session_effort
+                ev_effort_source_model = session_model
+            else:
+                ev_effort = None
+                ev_effort_source_model = None
+
             contributions.append(_make_contribution(
                 index,
                 role,
-                str(event.get("model") or session_model),
+                ev_raw_model.strip() if ev_has_model else session_model,
                 provider_hint,
                 (
                     event.get("timestamp")
@@ -527,6 +587,8 @@ def _extract_session_contributions(
                 cost_available=_opt_bool(event.get("cost_available")),
                 pricing_status=ev_pricing_status,
                 cost_source=ev_cost_source,
+                reasoning_effort=ev_effort,
+                effort_source_model=ev_effort_source_model,
             ))
 
         residual_tokens: TokenTuple = tuple(  # type: ignore[assignment]
@@ -559,6 +621,7 @@ def _extract_session_contributions(
                 cost_available=session_cost_available,
                 pricing_status=session_pricing_status,
                 cost_source=session_cost_source,
+                reasoning_effort=session_effort,
             ))
 
     return contributions, any_events
@@ -600,6 +663,7 @@ def _extract_model_row_contributions(models: Sequence[Mapping[str, Any]]) -> lis
             pricing_status=pricing_status,
             cost_source=cost_source,
             explicit_session_count=_as_int(row.get("session_count")),
+            reasoning_effort=_clean_effort(row.get("reasoning_effort")),
         ))
     return contributions
 
@@ -670,6 +734,29 @@ def _select_contributions(
     return [], "none", False
 
 
+def _item_matches_target(
+    item: _Contribution,
+    item_provider: str | None,
+    item_res: PricingResolution,
+    target_raw: str,
+    target_res: PricingResolution,
+    target_constrained: bool,
+) -> bool:
+    if target_res.canonical_model is not None:
+        if item_res.canonical_model != target_res.canonical_model:
+            return False
+        if target_constrained and target_res.provider is not None:
+            return item_res.provider == target_res.provider
+        if target_res.provider is not None and item_res.provider is not None:
+            return item_res.provider == target_res.provider
+        return True
+
+    raw_match = item.raw_model.strip().casefold() == target_raw.strip().casefold()
+    if raw_match and target_constrained and target_res.provider is not None:
+        return normalize_provider(item_provider) == target_res.provider
+    return raw_match
+
+
 def _matches_source_model(
     item: _Contribution,
     source_raw: str,
@@ -680,20 +767,10 @@ def _matches_source_model(
     item_provider, item_res = _resolve_item_model(
         item, active_catalog, allow_unscoped_fallback=True
     )
-
-    if source_res.canonical_model is not None:
-        if item_res.canonical_model != source_res.canonical_model:
-            return False, item_res
-        if source_constrained and source_res.provider is not None:
-            return item_res.provider == source_res.provider, item_res
-        if source_res.provider is not None and item_res.provider is not None:
-            return item_res.provider == source_res.provider, item_res
-        return True, item_res
-
-    raw_match = item.raw_model.strip().casefold() == source_raw.strip().casefold()
-    if raw_match and source_constrained and source_res.provider is not None:
-        return normalize_provider(item_provider) == source_res.provider, item_res
-    return raw_match, item_res
+    matched = _item_matches_target(
+        item, item_provider, item_res, source_raw, source_res, source_constrained
+    )
+    return matched, item_res
 
 
 def _cost_tuple_from_item(
@@ -820,11 +897,13 @@ def _build_simulation_result(
     untouched: _BucketAccumulator,
     excluded: dict[str, Any],
     cost_complete: bool,
+    estimate: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     baseline_raw = routed.baseline_cost_usd + untouched.baseline_cost_usd
     simulated_raw = routed.simulated_cost_usd + untouched.simulated_cost_usd
     routed_delta = routed.baseline_cost_usd - routed.simulated_cost_usd
-    return {
+    is_task_estimate = estimate is not None and estimate.get("method") == "task"
+    result: dict[str, Any] = {
         "ok": ok,
         "status": status,
         "reasons": reasons,
@@ -844,13 +923,13 @@ def _build_simulation_result(
             "baseline_cost_uncached_usd": _round_usd(
                 routed.baseline_uncached_usd + untouched.baseline_uncached_usd
             ),
-            "simulated_cost_uncached_usd": _round_usd(
+            "simulated_cost_uncached_usd": None if is_task_estimate else _round_usd(
                 routed.simulated_uncached_usd + untouched.simulated_uncached_usd
             ),
             "baseline_cache_savings_usd": _round_usd(
                 routed.baseline_cache_savings_usd + untouched.baseline_cache_savings_usd
             ),
-            "simulated_cache_savings_usd": _round_usd(
+            "simulated_cache_savings_usd": None if is_task_estimate else _round_usd(
                 routed.simulated_cache_savings_usd + untouched.simulated_cache_savings_usd
             ),
         },
@@ -871,6 +950,9 @@ def _build_simulation_result(
         "excluded": excluded,
         "cost_complete": cost_complete,
     }
+    if estimate is not None:
+        result["estimate"] = estimate
+    return result
 
 
 def list_simulation_models(
@@ -938,6 +1020,103 @@ def list_simulation_models(
     }
 
 
+@dataclass
+class _TaskSourceGroup:
+    canonical_model: str
+    effort: str | None
+    api_cached_usd: float = 0.0
+    api_uncached_usd: float = 0.0
+    api_cache_savings_usd: float = 0.0
+
+
+def _resolve_task_cost_estimate(
+    *,
+    task_index: TaskCostIndex[Mapping[str, Any]],
+    is_identity: bool,
+    matched_comparable: bool,
+    all_routed_api_known: bool,
+    source_groups: Mapping[tuple[str, str | None], _TaskSourceGroup],
+    dest_canonical: str,
+    dest_efforts: Mapping[str, str],
+    routed: _BucketAccumulator,
+) -> dict[str, Any]:
+    if is_identity:
+        return _make_estimate(method="identity")
+    if task_index.row_count == 0:
+        return _make_estimate(method="tokens", reason="no_data")
+    if not matched_comparable:
+        return _make_estimate(method="tokens")
+    if not all_routed_api_known:
+        return _make_estimate(method="tokens", reason="unpriced")
+
+    dest_effort = next(iter(dest_efforts.values())) if len(dest_efforts) == 1 else None
+    dest_match = task_index.lookup(dest_canonical, dest_effort)
+
+    resolved_groups: list[tuple[_TaskSourceGroup, TaskCostEntry[Mapping[str, Any]]]] = []
+    any_src_failed = False
+    for grp in source_groups.values():
+        match = task_index.lookup(grp.canonical_model, grp.effort)
+        if match is None:
+            any_src_failed = True
+        else:
+            resolved_groups.append((grp, match))
+
+    if dest_match is None or any_src_failed:
+        if dest_match is None and not (
+            dest_effort is None and task_index.has_effort_variants(dest_canonical)
+        ):
+            return _make_estimate(method="tokens", reason="unmatched")
+
+        if any_src_failed:
+            any_src_variants = bool(resolved_groups) or any(
+                task_index.has_effort_variants(grp.canonical_model)
+                for grp in source_groups.values()
+            )
+            src_mixed = any_src_variants and (
+                len(source_groups) > 1
+                or (len(source_groups) == 1 and next(iter(source_groups.values())).effort is None)
+            )
+            if not src_mixed:
+                return _make_estimate(method="tokens", reason="unmatched")
+
+        return _make_estimate(method="tokens", reason="mixed_effort")
+
+    routed_api_cached = 0.0
+    routed_api_uncached = 0.0
+    routed_api_savings = 0.0
+    routed_task_sim = 0.0
+    estimated_tasks = 0.0
+    distinct_src_keys: set[tuple[str, float]] = set()
+
+    for grp, src_match in resolved_groups:
+        routed_api_cached += grp.api_cached_usd
+        routed_api_uncached += grp.api_uncached_usd
+        routed_api_savings += grp.api_cache_savings_usd
+        routed_task_sim += grp.api_cached_usd * dest_match.cost_per_task / src_match.cost_per_task
+        estimated_tasks += grp.api_cached_usd / src_match.cost_per_task
+        distinct_src_keys.add((src_match.name, src_match.cost_per_task))
+
+    routed.baseline_cost_usd = routed_api_cached
+    routed.simulated_cost_usd = routed_task_sim
+    routed.baseline_uncached_usd = routed_api_uncached
+    routed.baseline_cache_savings_usd = routed_api_savings
+
+    if len(distinct_src_keys) == 1:
+        src_name, src_cpt_val = next(iter(distinct_src_keys))
+    else:
+        src_name, src_cpt_val = None, None
+
+    return _make_estimate(
+        method="task",
+        reason=None,
+        source_name=src_name,
+        destination_name=dest_match.name,
+        source_cost_per_task=src_cpt_val,
+        destination_cost_per_task=dest_match.cost_per_task,
+        estimated_tasks=0.0 if estimated_tasks == 0.0 else estimated_tasks,
+    )
+
+
 def simulate_model_routing(
     sessions: Sequence[Mapping[str, Any]] | None,
     models: Sequence[Mapping[str, Any]] | None = None,
@@ -949,13 +1128,14 @@ def simulate_model_routing(
     source_provider: str | None = None,
     destination_provider: str | None = None,
     catalog: PricingCatalog | None = None,
+    task_cost_rows: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Simulate counterfactual spend when routing ``source_model`` usage to ``destination_model``."""
     active_catalog = catalog or PRICING_CATALOG
     source_res, source_constrained = resolve_model_target(
         source_model, source_provider, catalog=active_catalog
     )
-    dest_res, _dest_constrained = resolve_model_target(
+    dest_res, dest_constrained = resolve_model_target(
         destination_model, destination_provider, catalog=active_catalog
     )
     is_identity = (
@@ -998,6 +1178,7 @@ def simulate_model_routing(
         untouched_bucket: _BucketAccumulator,
         excluded: dict[str, Any],
         cost_complete: bool,
+        estimate: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return _build_simulation_result(
             ok=ok,
@@ -1015,6 +1196,7 @@ def simulate_model_routing(
             untouched=untouched_bucket,
             excluded=excluded,
             cost_complete=cost_complete,
+            estimate=estimate,
         )
 
     if early_reasons:
@@ -1040,15 +1222,58 @@ def simulate_model_routing(
     excluded_by_reason = {}
     excluded_models = set()
 
+    task_index = TaskCostIndex() if is_identity else TaskCostIndex(task_cost_rows or ())
+    has_task_rows = task_index.row_count > 0
+    dest_raw, _, _ = _split_provider_model(str(destination_model), destination_provider, active_catalog)
+    dest_efforts: dict[str, str] = {}
+    source_groups: dict[tuple[str, str | None], _TaskSourceGroup] = {}
+    all_routed_api_known = True
+    effort_model_cache: dict[tuple[str, str | None], PricingResolution] = {}
+
+    def _effective_effort(item: _Contribution, item_res: PricingResolution) -> str | None:
+        if item.reasoning_effort is None:
+            return None
+        if item.effort_source_model is None:
+            return item.reasoning_effort
+        if item.effort_source_model.strip().casefold() == item.raw_model.strip().casefold():
+            return item.reasoning_effort
+        cache_key = (item.effort_source_model, item.provider_hint)
+        sess_res = effort_model_cache.get(cache_key)
+        if sess_res is None:
+            inferred_provider = _infer_model_provider(item.effort_source_model, item.provider_hint)
+            sess_res = active_catalog.resolve(item.effort_source_model, inferred_provider)
+            if sess_res.status == "unknown" and inferred_provider is not None:
+                fallback_res = active_catalog.resolve(item.effort_source_model, None)
+                if fallback_res.status != "unknown":
+                    sess_res = fallback_res
+            effort_model_cache[cache_key] = sess_res
+        if sess_res.canonical_model is not None and item_res.canonical_model is not None:
+            if sess_res.canonical_model != item_res.canonical_model:
+                return None
+            if sess_res.provider is not None and item_res.provider is not None:
+                return item.reasoning_effort if sess_res.provider == item_res.provider else None
+            return item.reasoning_effort
+        return None
+
     # Match raw (uncataloged) models on the bare name; the provider prefix is enforced separately.
     source_raw, _, _ = _split_provider_model(str(source_model), source_provider, active_catalog)
     for item in contributions:
+        item_provider, item_res = _resolve_item_model(
+            item, active_catalog, allow_unscoped_fallback=True
+        )
+        if has_task_rows and not is_identity and _item_matches_target(
+            item, item_provider, item_res, dest_raw, dest_res, dest_constrained
+        ):
+            dest_eff = _effective_effort(item, item_res)
+            if dest_eff is not None:
+                dest_efforts.setdefault(dest_eff.casefold(), dest_eff)
+
         if role != "all" and item.session_role == "unknown":
             _record_excluded(excluded_by_reason, excluded_total, excluded_models, "unknown_lineage", item)
             continue
 
-        matches_model, item_res = _matches_source_model(
-            item, source_raw, source_res, source_constrained, active_catalog
+        matches_model = _item_matches_target(
+            item, item_provider, item_res, source_raw, source_res, source_constrained
         )
         matches_role = role == "all" or item.session_role == role
         is_target = matches_model and matches_role
@@ -1074,6 +1299,37 @@ def simulate_model_routing(
             _, sim_cached, sim_uncached, sim_cache_savings = _price_contribution(
                 item, dest_res, active_catalog
             )
+            if has_task_rows and all_routed_api_known:
+                used_reported_or_mixed = (
+                    item.reported_cost_usd is not None
+                    or item.cost_source in ("reported", "mixed")
+                    or item.pricing_status == "reported"
+                )
+                if not used_reported_or_mixed:
+                    api_known, api_cached, api_uncached, api_savings = (
+                        baseline_known, base_cached, base_uncached, base_cache_savings
+                    )
+                elif item_res.status == "known" and item_res.rates is not None:
+                    api_known, api_cached, api_uncached, api_savings = _price_contribution(
+                        item, item_res, active_catalog
+                    )
+                else:
+                    api_known = False
+                    api_cached = api_uncached = api_savings = 0.0
+
+                if not api_known:
+                    all_routed_api_known = False
+                else:
+                    src_canon = item_res.canonical_model or source_res.canonical_model or item.raw_model
+                    src_eff = _effective_effort(item, item_res)
+                    eff_key = src_eff.casefold() if src_eff is not None else None
+                    grp = source_groups.get((src_canon, eff_key))
+                    if grp is None:
+                        grp = _TaskSourceGroup(canonical_model=src_canon, effort=src_eff)
+                        source_groups[(src_canon, eff_key)] = grp
+                    grp.api_cached_usd += api_cached
+                    grp.api_uncached_usd += api_uncached
+                    grp.api_cache_savings_usd += api_savings
 
         routed.add_contribution(item)
         routed.add_costs(
@@ -1115,6 +1371,17 @@ def simulate_model_routing(
     else:
         status = "ok"
 
+    estimate = _resolve_task_cost_estimate(
+        task_index=task_index,
+        is_identity=is_identity,
+        matched_comparable=matched_comparable,
+        all_routed_api_known=all_routed_api_known,
+        source_groups=source_groups,
+        dest_canonical=dest_res.canonical_model or str(destination_model),
+        dest_efforts=dest_efforts,
+        routed=routed,
+    )
+
     return _result(
         ok=True,
         status=status,
@@ -1123,6 +1390,7 @@ def simulate_model_routing(
         untouched_bucket=untouched,
         excluded=excluded_payload,
         cost_complete=not has_excluded,
+        estimate=estimate,
     )
 
 
