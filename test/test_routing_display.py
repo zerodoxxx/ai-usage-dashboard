@@ -1815,7 +1815,35 @@ async function scenarioUnassessedKeepsCostOnlyBreakdown() {
   assert.match(html, /Untouched/);
 }
 
+async function scenarioTinyAssessmentAmounts() {
+  const h = createHarness({restoredCapability: true});
+  await h.start();
+  h.usageCalls()[0].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.openTab(2);
+  h.elements['routing-sim-toggle'].fire('click');
+  h.simCalls()[0].resolveJson(makeCapabilityOptions());
+  await h.flushMicrotasks();
+  h.elements['routing-sim-source'].value = 'claude|Claude Opus 4.6';
+  h.elements['routing-sim-destination'].value = 'claude|Claude Sonnet 4.6';
+  h.elements['routing-sim-form'].fire('submit');
+  h.simCalls()[1].resolveJson({ok: true, excluded: {}, assessment: {
+    status: 'comparable', baseline_cost_usd: 0.00001, estimated_cost_usd: 0.000004,
+    estimated_cost_change: -0.000006, credited_savings_usd: 0.00000362, coding_gap: 0,
+    intelligence_credit: 1, coding_credit: 1, final_credit: 1, limiting_factor: 'none', caveats: [],
+    inputs: {source_effort: 'high', destination_effort: 'high', frontiercode_weight: 60},
+    provenance: {source: 'synthetic', date: '2026-01-01', versions: {}}, coverage: {},
+  }});
+  await h.flushMicrotasks();
+  const html = h.elements['routing-sim-results'].innerHTML;
+  assert.match(html, /Credited routed savings<\/dt><dd class="stat__value">\$0\.00000362</);
+  assert.match(html, /baseline<\/dt><dd class="stat__value">\$0\.00001</);
+  assert.match(html, /Estimated routed cost<\/dt><dd class="stat__value">\$0\.000004</);
+  assert.doesNotMatch(html, /\$0\.0000</);
+}
+
 const scenarios = {
+  tinyAssessmentAmounts: scenarioTinyAssessmentAmounts,
   unassessedKeepsCostOnlyBreakdown: scenarioUnassessedKeepsCostOnlyBreakdown,
   capabilityEffortsSurviveModeToggle: scenarioCapabilityEffortsSurviveModeToggle,
   collapseDuringModeToggleReloadsOptions: scenarioCollapseDuringModeToggleReloadsOptions,
@@ -2016,3 +2044,7 @@ def test_collapse_during_mode_toggle_reloads_options() -> None:
 
 def test_unassessed_scenario_keeps_cost_only_breakdown() -> None:
     _run_node("unassessedKeepsCostOnlyBreakdown")
+
+
+def test_tiny_assessment_amounts_use_small_value_formatting() -> None:
+    _run_node("tinyAssessmentAmounts")

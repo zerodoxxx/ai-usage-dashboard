@@ -120,12 +120,26 @@
     return `${sign}${formatUsd(Math.abs(n), precision)}`;
   }
 
-  function formatCapabilitySignedUsd(amount) {
-    const n = Number(amount);
-    if (amount == null || !Number.isFinite(n) || n === 0 || Math.abs(n) >= 0.00005) return formatSignedUsd(amount);
+  function formatTinyUsd(n) {
     const magnitude = Math.abs(n);
-    const value = magnitude < 1e-20 ? magnitude.toExponential() : magnitude.toLocaleString('en-US', { maximumFractionDigits: 20 });
-    return `${n < 0 ? '−' : '+'}$${value}`;
+    return `$${magnitude < 1e-20 ? magnitude.toExponential() : magnitude.toLocaleString('en-US', { maximumFractionDigits: 20 })}`;
+  }
+
+  function isTinyUsd(amount) {
+    const n = Number(amount);
+    return amount != null && Number.isFinite(n) && n !== 0 && Math.abs(n) < 0.00005;
+  }
+
+  function formatCapabilitySignedUsd(amount) {
+    if (!isTinyUsd(amount)) return formatSignedUsd(amount);
+    const n = Number(amount);
+    return `${n < 0 ? '−' : '+'}${formatTinyUsd(n)}`;
+  }
+
+  function formatCapabilityUsd(amount) {
+    if (!isTinyUsd(amount)) return formatUsdSmart(amount);
+    const n = Number(amount);
+    return `${n < 0 ? '−' : ''}${formatTinyUsd(n)}`;
   }
 
   function formatSignedPct(pct) {
@@ -762,10 +776,10 @@
     el.results.innerHTML = `
       <p><strong>Capability assessment: ${escapeHtml(status)}</strong>. Benchmark scores do not demonstrate interchangeability.</p>
       <dl class="stat-grid">
-        <div class="stat"><dt class="stat__label">Routed API-equivalent baseline</dt><dd class="stat__value">${escapeHtml(formatUsdSmart(a.baseline_cost_usd))}</dd></div>
-        <div class="stat"><dt class="stat__label">Estimated routed cost</dt><dd class="stat__value">${escapeHtml(formatUsdSmart(a.estimated_cost_usd))}</dd></div>
+        <div class="stat"><dt class="stat__label">Routed API-equivalent baseline</dt><dd class="stat__value">${escapeHtml(formatCapabilityUsd(a.baseline_cost_usd))}</dd></div>
+        <div class="stat"><dt class="stat__label">Estimated routed cost</dt><dd class="stat__value">${escapeHtml(formatCapabilityUsd(a.estimated_cost_usd))}</dd></div>
         <div class="stat"><dt class="stat__label">Estimated cost change</dt><dd class="stat__value">${escapeHtml(formatCapabilitySignedUsd(a.estimated_cost_change))}</dd></div>
-        <div class="stat"><dt class="stat__label">Credited routed savings</dt><dd class="stat__value">${escapeHtml(formatUsdSmart(a.credited_savings_usd))}</dd></div>
+        <div class="stat"><dt class="stat__label">Credited routed savings</dt><dd class="stat__value">${escapeHtml(formatCapabilityUsd(a.credited_savings_usd))}</dd></div>
       </dl>
       <p>Source effort: ${escapeHtml(inputs.source_effort || 'unknown')}. Destination effort: ${escapeHtml(inputs.destination_effort || 'unknown')}. FrontierCode mix: ${escapeHtml(String(inputs.frontiercode_weight ?? 'unknown'))}%. ${escapeHtml(override)}</p>
       <p>Coding gap: ${escapeHtml(String(a.coding_gap))} points. Intelligence credit: ${escapeHtml(percent(a.intelligence_credit))}. Coding credit: ${escapeHtml(percent(a.coding_credit))}. Final credit: ${escapeHtml(percent(a.final_credit))}. Limiting factor: ${escapeHtml(String(a.limiting_factor || 'unknown'))}.</p>
