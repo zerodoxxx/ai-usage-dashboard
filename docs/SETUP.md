@@ -121,7 +121,7 @@ For manual installation or additional options, follow the steps below. Hook inst
 
 ## Optional Model Simulator setup
 
-The Model Simulator can use the Artificial Analysis Intelligence Index to estimate the cost of the selected workload on another model. Create a free key in [Artificial Analysis API key management](https://artificialanalysis.ai/api-key-management-redirect). Run this command from the repository root.
+When capability adjustments are turned off, the cost-only simulator can use the Artificial Analysis Intelligence Index to estimate the cost of the selected workload on another model. The default capability assessment instead uses bundled chart data and selectable efforts without a key. To configure cost-only estimates, create a free key in [Artificial Analysis API key management](https://artificialanalysis.ai/api-key-management-redirect). Run this command from the repository root.
 
 ```bash
 python scripts/configure_artificial_analysis.py
@@ -129,42 +129,19 @@ python scripts/configure_artificial_analysis.py
 
 The prompt hides the key and saves it in the owner-only file `~/.config/ai-usage-dashboard/artificial-analysis.key`. Setup requires private POSIX file-permission support. On unsupported platforms, the simulator uses token-pricing fallback. Run the command again to replace the key, then refresh or reopen the simulator. The key is optional and is never entered in the browser.
 
-When the simulator is first opened, the server uses the key to fetch the paginated benchmark catalog. It sends no usage data to Artificial Analysis. The private catalog cache is stored at `${XDG_CACHE_HOME:-$HOME/.cache}/ai-usage-dashboard/aa-task-costs.json` for seven days. Stale data remains available while a refresh runs in the background. The dashboard credits Artificial Analysis as the source and does not redistribute its data. See the [API documentation](https://artificialanalysis.ai/data-api/docs) and [access terms](https://artificialanalysis.ai/data-api) for details.
+When the cost-only simulator is used, the server uses the key to fetch the paginated benchmark catalog. It sends no usage data to Artificial Analysis. The private API catalog cache is stored at `${XDG_CACHE_HOME:-$HOME/.cache}/ai-usage-dashboard/aa-task-costs.json` for seven days. Stale data remains available while a refresh runs in the background. The repository separately includes values from user-supplied charts for the capability assessment. See the [API documentation](https://artificialanalysis.ai/data-api/docs) and [access terms](https://artificialanalysis.ai/data-api) for details.
 
-For each model in a pair, the simulator uses the Medium reasoning effort cost per task for Gemini Neon and GPT Astra and High for all other models, regardless of recorded session effort. If a key or usable snapshot is unavailable, or either model lacks a unique benchmark for its required effort, the simulator falls back to estimating with the observed tokens and target model rates. It does not substitute another effort benchmark.
+For each model in a pair, the cost-only simulator uses the Medium reasoning effort cost per task for Gemini Neon and GPT Astra and High for all other models, regardless of recorded session effort. If a key or usable snapshot is unavailable, or either model lacks a unique benchmark for its required effort, it falls back to estimating with the observed tokens and target model rates. It does not substitute another effort benchmark.
 
-## Optional capability assessment setup
+## Capability assessment data
 
-The opt-in capability assessment reads `~/.config/ai-usage-dashboard/capabilities.json` on the server. It works offline and needs no API key. Supply a dated snapshot that you are authorized to use. The application reads it without writing to it and does not combine its scores or task costs with the separate Artificial Analysis catalog cache. Keep the file private and owned by the dashboard user, with no group or other permissions. It must be a regular file, not a symbolic link.
+The dashboard enables capability adjustments by default. Clear **Adjust savings for model capabilities** to use the cost-only simulator. Direct API callers opt in with `capability=true` to preserve existing API behavior.
 
-The following values are synthetic and illustrate the format. Scores are in percentage points and `cost_per_task` is positive USD per Intelligence Index task.
+The assessment reads only [the bundled chart data](../src/data/capabilities.json) for scores and fixed-effort task costs. It needs no key or user configuration and makes no Artificial Analysis API call or API response parsing. The data comes from user-supplied Artificial Analysis charts dated 14 December 2026 and uses Intelligence Index 5.0.2, FrontierCode-AA 2.0, and Terminal-Bench 4.1. It contains 44 complete model and effort entries across nine generations. Two incomplete entries are recorded but not scored. GPT-6 Luna Low has a task cost shown as less than $0.01, and GPT-6.3 Astra Persistent has no Terminal-Bench score. GPT-6.1 Sol is absent and is not substituted with another generation.
 
-```json
-{
-  "date": "2026-12-15",
-  "source": "Synthetic example",
-  "versions": {
-    "intelligence": "5.0.2",
-    "frontiercode": "2.0",
-    "terminalbench": "4.1"
-  },
-  "units": "percentage_points",
-  "rows": [
-    {"provider": "claude", "model": "Claude Opus 5.5", "effort": "high", "intelligence": 50, "frontiercode": 40, "terminalbench": 60, "cost_per_task": 4},
-    {"provider": "claude", "model": "Claude Opus 5.6", "effort": "high", "intelligence": 50, "frontiercode": 38, "terminalbench": 54, "cost_per_task": 1}
-  ]
-}
-```
+Use `claude`, `antigravity`, or `codex` for the provider, the exact model generation, and one complete row per supported effort. Scores use percentage points and `cost_per_task` is positive USD per Intelligence Index task. Evidence matching requires an exact generation or an explicit generation-specific alias. A Claude model ID with a valid `-YYYYMMDD` suffix matches its explicit base generation. A price match alone does not establish benchmark identity. Both sides must have complete entries and compatible suite versions. Defaults are Medium for Gemini Neon and GPT Astra and High for other models, and an unavailable default is not silently replaced.
 
-Use `claude`, `antigravity`, or `codex` for the provider, the exact model generation, and one row per supported effort. To add a generation, add complete rows for its efforts and retain older generation rows needed for historical comparisons. Evidence matching requires an exact generation or an explicit generation-specific alias. A Claude model ID with a valid `-YYYYMMDD` suffix matches its explicit base generation. A price match alone does not establish benchmark identity. Both sides of an assessment must have complete entries in the same snapshot and compatible suite versions. The available efforts come from those entries. Defaults are Medium for Gemini Neon and GPT Astra and High for other models, and an unavailable default is not silently replaced.
-
-If the assessment reports `snapshot_invalid`, check the file locally without displaying its contents:
-
-1. Run `test -f ~/.config/ai-usage-dashboard/capabilities.json && test ! -L ~/.config/ai-usage-dashboard/capabilities.json` to check that it is a regular file and not a symbolic link. Success produces no output.
-2. Run `ls -l ~/.config/ai-usage-dashboard/capabilities.json` and `id -un`. The file owner must be the dashboard user and permissions must grant no access to group or others, such as `-rw-------`.
-3. Run `python -m json.tool ~/.config/ai-usage-dashboard/capabilities.json > /dev/null` to check JSON syntax without printing the snapshot.
-
-Also check the path, source and date, units, suite versions, and numeric values. Repeated JSON object keys or duplicate provider/model/effort rows are ambiguous. Correct the file and retry. The assessment stays unassessed until it has usable evidence. The ordinary simulator remains available with its existing fallback. When upgrading or rolling back the application, preserve this file and the separate catalog cache. To roll back the feature, use the ordinary simulator or restore the previous application version and restart it. No usage database migration is required.
+To update the chart data, edit the bundled file with the new source, date, versions, and complete model and effort rows, retaining older generations needed for historical comparisons. Repeated JSON object keys or duplicate provider/model/effort rows are ambiguous. If the assessment reports invalid data, check the file's JSON syntax, date, source, units, versions, and numeric values. The assessment stays unassessed until it has usable evidence. To roll back, disable capability adjustments or restore the previous application version and restart it. No usage database migration is required. The cost-only simulator's separate API cache remains private.
 
 ## Data sources
 

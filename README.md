@@ -4,7 +4,7 @@ A local dashboard that prices your Codex, Claude Code, and Antigravity usage at 
 
 - Hooks, history backfills, and a T3 Code importer write token counts into one SQLite file on your machine.
 - The dashboard reads that file and estimates costs from locally available pricing: a bundled catalog and a cached LiteLLM rate list. AGY capture uses this local data without fetching rates.
-- It needs no provider API keys, and usage data never leaves the machine. An optional Artificial Analysis key enables task-based estimates in the Model Simulator.
+- It needs no provider API keys, and usage data never leaves the machine. The default capability assessment uses bundled chart data. An optional Artificial Analysis key enables task-based estimates when capability adjustments are turned off.
 
 ![One month on the meter, with $355.46 on a Nixie-tube register, token and cost splits, a receipt of the top models, and burn rate, cache, and Haiku share readouts](docs/screenshots/hero.png)
 
@@ -73,7 +73,7 @@ Antigravity records time to first token directly. Codex reports it once per turn
 
 - Pricing uses bundled rates and a locally cached LiteLLM price list, refreshed when online. AGY capture reads the bundled catalog and local cache without network access; there is no historical rate archive, so later dashboard aggregation may price stored usage with the rates currently available.
 - A model without a known rate gets an `unpriced` tag instead of a guessed price, and the dashboard marks totals that include it as partial.
-- The Model Simulator compares [Artificial Analysis](https://artificialanalysis.ai/) Intelligence Index cost per task using Medium reasoning effort for Gemini Neon and GPT Astra and High for all other models, regardless of recorded session effort. If either required benchmark is missing or ambiguous, it estimates using the observed tokens and target model rates. Set up an optional key using the [setup guide](docs/SETUP.md#optional-model-simulator-setup).
+- The Model Simulator's default capability assessment uses bundled [Artificial Analysis](https://artificialanalysis.ai/) chart data and selectable effort assumptions without a key. With capability adjustments turned off, the cost-only simulator uses Medium effort for Gemini Neon and GPT Astra and High for other models, regardless of recorded effort. If either required benchmark is missing or ambiguous, it estimates using observed tokens and target model rates. Set up an optional key for cost-only estimates using the [setup guide](docs/SETUP.md#optional-model-simulator-setup).
 - SQL summaries sum the costs stored with usage rows; those stored costs may differ from dashboard totals when aggregation reprices usage.
 - Some standalone Antigravity sessions have no recorded token counts. For those, the writer estimates tokens from transcript text with `tiktoken`, or with a regex count if `tiktoken` is not installed.
 - Estimated rows carry an `est.` tag. Totals that combine estimated and reported counts show `mixed`.
@@ -98,4 +98,4 @@ The dashboard runs at http://127.0.0.1:8765.
 
 - The [setup guide](docs/SETUP.md) covers database migration, Codex transcript retention, the background launcher, T3 Code import, environment variables, and the API.
 - [How it works](HOW_IT_WORKS.md) explains the read path, estimates, and caches.
-- The [capability adjustments guide](docs/capability-simulator.html) explains the opt-in assessment with synthetic examples. The live simulator uses a private, user-supplied snapshot described in the [setup guide](docs/SETUP.md#optional-capability-assessment-setup).
+- The [capability adjustments guide](docs/capability-simulator.html) explains the assessment with synthetic examples. The live simulator enables capability adjustments by default and uses the chart data included in the repository, as described in the [setup guide](docs/SETUP.md#capability-assessment-data).
