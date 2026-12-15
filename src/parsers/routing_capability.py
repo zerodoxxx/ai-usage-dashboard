@@ -58,7 +58,8 @@ def assess_route(
     if snapshot.reason:
         assessment["reason"] = snapshot.reason
     elif not routed:
-        assessment["reason"] = reasons[0] if reasons else "no_matching_usage"
+        # Exclusions of other models are not why the selected source routed nothing.
+        assessment["reason"] = reasons[0] if excluded and reasons else "no_matching_usage"
     elif source is None:
         assessment["reason"] = "source_evidence_unavailable"
     elif destination is None:

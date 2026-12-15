@@ -215,3 +215,11 @@ def test_reversed_claude_alias_is_assessed_against_bundled_snapshot():
     )
     assert result["assessment"]["reason"] != "source_identity_unavailable"
     assert result["assessment"]["status"] == "comparable"
+
+
+def test_empty_route_is_not_blamed_on_unrelated_unpriced_usage(snapshot):
+    driver = dict(session(), id="driver")
+    unrelated = dict(session("mystery-model"), id="other")
+    result, assessment = simulate(snapshot, [driver, unrelated], role="subagent", parents={})
+    assert assessment["coverage"] == {"partial": False, "excluded": False, "routed": False}
+    assert assessment["reason"] == "no_matching_usage"
