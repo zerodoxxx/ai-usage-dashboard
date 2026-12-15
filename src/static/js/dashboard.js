@@ -1014,8 +1014,21 @@
       || !activeFilterMatches(request)) {
       return;
     }
+    if (hasRenderedOnce && state.currentUsageData.view !== 'bill') {
+      updateRoutingSimulatorScope(request);
+    }
     loadDeferredSections(state.currentUsageData, generation, request)
       .catch((err) => console.error('Error resuming deferred sections:', err));
+  }
+
+  function updateRoutingSimulatorScope(request) {
+    if (window.DashboardRoutingSimulator && typeof window.DashboardRoutingSimulator.setScope === 'function') {
+      try {
+        window.DashboardRoutingSimulator.setScope(request);
+      } catch (featureErr) {
+        console.error('Failed to update routing simulator:', featureErr);
+      }
+    }
   }
 
   /**
@@ -1301,13 +1314,7 @@
         console.error('Failed to update linked views:', featureErr);
       }
     }
-    if (window.DashboardRoutingSimulator && typeof window.DashboardRoutingSimulator.setScope === 'function') {
-      try {
-        window.DashboardRoutingSimulator.setScope(request);
-      } catch (featureErr) {
-        console.error('Failed to update routing simulator:', featureErr);
-      }
-    }
+    updateRoutingSimulatorScope(request);
 
     hasRenderedOnce = true;
     lastUsageRender = { data, queryKey: ctx.queryKey, calendarKey };

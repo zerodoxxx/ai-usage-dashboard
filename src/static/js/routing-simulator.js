@@ -39,6 +39,15 @@
     no_matching_usage: 'No usage matched the selected source model and role.',
   };
 
+  const ARTIFICIAL_ANALYSIS_URL = 'https://artificialanalysis.ai/';
+  const ARTIFICIAL_ANALYSIS_KEY_URL = 'https://artificialanalysis.ai/api-key-management-redirect';
+
+  const ESTIMATE_FALLBACK_REASONS = {
+    no_data: 'Task-cost benchmark data is unavailable.',
+    unmatched: 'A unique benchmark for the required effort is unavailable for one or both models.',
+    unpriced: 'The source model has no API rate for this usage.',
+  };
+
   const EXCLUDED_REASON_LABELS = {
     unknown_price: 'missing catalog rate',
     unknown_source_price: 'missing source price',
@@ -54,6 +63,7 @@
     scope: null,
     scopeKey: null,
     loadedScopeKey: null,
+    benchmarkStatus: '',
     options: null,
     optionsGeneration: 0,
     simGeneration: 0,
@@ -114,6 +124,46 @@
     const n = Number(pct);
     const sign = n < 0 ? '−' : n > 0 ? '+' : '';
     return `${sign}${Math.abs(n).toFixed(1)}%`;
+  }
+
+  function formatCostPerTask(amount) {
+    const n = Number(amount);
+    if (!Number.isFinite(n)) return 'n/a';
+    if (n === 0) return formatUsd(0, 2);
+    const abs = Math.abs(n);
+    if (abs >= 1) return formatUsd(n, 2);
+    if (abs >= 0.01) return formatUsd(n, 3);
+    if (abs >= 0.0001) return formatUsd(n, 4);
+    // Preserve at least 2 significant digits so tiny positive CPTs never render $0.0000.
+    const decimals = Math.min(10, Math.max(4, Math.ceil(-Math.log10(abs)) + 1));
+    if (Number(abs.toFixed(decimals)) > 0) {
+      return formatUsd(n, decimals);
+    }
+    return `${n < 0 ? '-' : ''}$${abs.toExponential(1)}`;
+  }
+
+  function formatApproxTasks(count) {
+    const n = Number(count);
+    if (!Number.isFinite(n) || n < 0) return 'n/a';
+    if (n === 0) return '0';
+    if (n >= 10) return formatInt(n);
+    if (n >= 0.1) return n.toFixed(1).replace(/\.0$/, '');
+    // Preserve significant digits so tiny nonzero task counts never render ~0.
+    const decimals = Math.min(8, Math.max(2, Math.ceil(-Math.log10(n)) + 1));
+    if (Number(n.toFixed(decimals)) > 0) {
+      return n.toFixed(decimals).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
+    }
+    return '<0.00000001';
+  }
+
+  function formatBenchmarkDate(epochSeconds) {
+    const n = Number(epochSeconds);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    try {
+      return new Date(n * 1000).toISOString().slice(0, 10);
+    } catch {
+      return '';
+    }
   }
 
   function formatCompact(value) {
@@ -178,6 +228,7 @@
     el.destination = document.getElementById('routing-sim-destination');
     el.calculate = document.getElementById('routing-sim-calculate');
     el.status = document.getElementById('routing-sim-status');
+    el.benchmarkNote = document.getElementById('routing-sim-benchmark-note');
     el.error = document.getElementById('routing-sim-error');
     el.results = document.getElementById('routing-sim-results');
     el.panelInsights = document.getElementById('panel-insights');
@@ -206,6 +257,53 @@
       : '';
     el.error.innerHTML = `<span class="chip">Error</span><span>${escapeHtml(message)}</span>${retryHtml}`;
     el.error.hidden = false;
+  }
+
+  function needsBenchmarkRefresh() {
+    const status = state.benchmarkStatus;
+    return status === 'unconfigured' || status === 'invalid_key';
+  }
+
+  function renderBenchmarkNote(benchmark, { hideStale = false } = {}) {
+    if (!el.benchmarkNote) return;
+    if (!benchmark || typeof benchmark !== 'object') {
+      el.benchmarkNote.innerHTML = '';
+      el.benchmarkNote.hidden = true;
+      return;
+    }
+    const status = String(benchmark.status || '');
+    if (status === 'stale' && hideStale) {
+      el.benchmarkNote.innerHTML = '';
+      el.benchmarkNote.hidden = true;
+      return;
+    }
+    const keyLink = `<a href="${ARTIFICIAL_ANALYSIS_KEY_URL}" target="_blank" rel="noopener noreferrer">Artificial Analysis</a>`;
+    let chip = '';
+    let body = '';
+    if (status === 'unconfigured') {
+      chip = 'Optional';
+      body = `Task-cost benchmarks are not configured. Get a free ${keyLink} API key, run <code style="overflow-wrap: anywhere;">python scripts/configure_artificial_analysis.py</code> from the repo, then refresh or reopen.`;
+    } else if (status === 'invalid_key') {
+      chip = 'Key invalid';
+      body = `Artificial Analysis API key was rejected. Get a free ${keyLink} API key, run <code style="overflow-wrap: anywhere;">python scripts/configure_artificial_analysis.py</code> from the repo, then refresh or reopen.`;
+    } else if (status === 'stale') {
+      const dateText = formatBenchmarkDate(benchmark.fetched_at);
+      chip = 'Stale';
+      body = `Cached Artificial Analysis benchmarks may be outdated${dateText ? ` (updated ${escapeHtml(dateText)})` : ''}.`;
+    } else if (status === 'rate_limited') {
+      chip = 'Rate limited';
+      body = 'Artificial Analysis benchmark refresh was rate-limited; using token-cost fallback.';
+    } else if (status === 'unavailable') {
+      chip = 'Unavailable';
+      body = 'Artificial Analysis benchmarks are temporarily unavailable; using token-cost fallback.';
+    }
+    if (!body) {
+      el.benchmarkNote.innerHTML = '';
+      el.benchmarkNote.hidden = true;
+      return;
+    }
+    el.benchmarkNote.innerHTML = `<span class="chip">${escapeHtml(chip)}</span><span>${body}</span>`;
+    el.benchmarkNote.hidden = false;
   }
 
   function clearResults() {
@@ -365,6 +463,7 @@
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     state.optionsController = controller;
     state.loadingOptions = true;
+    renderBenchmarkNote(null);
     clearResults();
     setError('');
     setStatus('Loading available models…');
@@ -384,7 +483,9 @@
 
       state.options = data && typeof data === 'object' ? data : {};
       state.loadedScopeKey = scopeKey;
+      state.benchmarkStatus = String((state.options.benchmark && state.options.benchmark.status) || '');
       populateSelects(state.options);
+      renderBenchmarkNote(state.options.benchmark || null);
 
       const sources = Array.isArray(state.options.source_models) ? state.options.source_models : [];
       const destinations = Array.isArray(state.options.destination_models) ? state.options.destination_models : [];
@@ -400,6 +501,8 @@
       if (gen !== state.optionsGeneration || scopeKey !== state.scopeKey || !canLoadOptions()) return;
       state.options = null;
       state.loadedScopeKey = null;
+      state.benchmarkStatus = '';
+      renderBenchmarkNote(null);
       resetSelects();
       setStatus('');
       const detail = err && err.message ? err.message : 'Request failed';
@@ -483,6 +586,80 @@
     return result.status === 'no_matching_usage' || reasons.includes('no_matching_usage');
   }
 
+  function buildEstimateMethodHtml(estimate, benchmark, sourceLabel, destLabel, routed) {
+    if (!estimate || typeof estimate !== 'object') return '';
+    const method = String(estimate.method || '');
+    const benchStatus = String((benchmark && benchmark.status) || '');
+    const dateText = benchStatus === 'stale' ? formatBenchmarkDate(benchmark.fetched_at) : '';
+    const staleChip = benchStatus === 'stale'
+      ? `<span class="chip">Stale${dateText ? ` (${escapeHtml(dateText)})` : ''}</span>`
+      : '';
+
+    if (method === 'task') {
+      const srcName = String(estimate.source_name || sourceLabel);
+      const destName = String(estimate.destination_name || destLabel);
+      const hasCosts = estimate.source_cost_per_task !== null
+        && estimate.source_cost_per_task !== undefined
+        && estimate.destination_cost_per_task !== null
+        && estimate.destination_cost_per_task !== undefined;
+      const srcCpt = hasCosts ? formatCostPerTask(estimate.source_cost_per_task) : '';
+      const destCpt = hasCosts ? formatCostPerTask(estimate.destination_cost_per_task) : '';
+      const baselineUsd = formatUsdSmart(routed.baseline_cost_usd || 0);
+      const simulatedUsd = formatUsdSmart(routed.simulated_cost_usd || 0);
+      const formulaPart = hasCosts
+        ? `${escapeHtml(srcName)} (${escapeHtml(srcCpt)}/task) → ${escapeHtml(destName)} (${escapeHtml(destCpt)}/task)<br>API cost ${escapeHtml(baselineUsd)} × (${escapeHtml(destCpt)} / ${escapeHtml(srcCpt)}) ≈ ${escapeHtml(simulatedUsd)}`
+        : `${escapeHtml(srcName)} → ${escapeHtml(destName)}<br>API cost ${escapeHtml(baselineUsd)} → ${escapeHtml(simulatedUsd)}`;
+      const hasTasks = estimate.estimated_tasks !== null
+        && estimate.estimated_tasks !== undefined
+        && Number.isFinite(Number(estimate.estimated_tasks));
+      const approxText = hasTasks ? formatApproxTasks(estimate.estimated_tasks) : '';
+      const tasksPrefix = approxText.startsWith('<') ? '' : '~';
+      const tasksPart = hasTasks
+        ? ` · ${tasksPrefix}${escapeHtml(approxText)} benchmark-equivalent tasks`
+        : '';
+      const versionPart = benchmark && benchmark.version
+        ? ` (${escapeHtml(String(benchmark.version))})`
+        : '';
+      const attribution = `<a href="${ARTIFICIAL_ANALYSIS_URL}" target="_blank" rel="noopener noreferrer">Artificial Analysis</a>${versionPart}`;
+      return `
+        <div class="notice notice--inline" role="status" style="margin-bottom: 12px; flex-wrap: wrap;">
+          <span class="chip">Task cost</span>
+          ${staleChip}
+          <span>${formulaPart}${tasksPart} · Benchmarks by ${attribution}.</span>
+        </div>
+      `;
+    }
+
+    if (method === 'tokens') {
+      const reasonKey = estimate.reason ? String(estimate.reason) : '';
+      const hasBenchBanner = ['unconfigured', 'invalid_key', 'rate_limited', 'unavailable'].includes(benchStatus);
+      let reasonText;
+      if (reasonKey === 'no_data' && hasBenchBanner) {
+        reasonText = 'Repriced same token counts using catalog rates.';
+      } else {
+        reasonText = ESTIMATE_FALLBACK_REASONS[reasonKey] || 'Fell back to same-token repricing.';
+      }
+      return `
+        <div class="notice notice--inline" role="status" style="margin-bottom: 12px; flex-wrap: wrap;">
+          <span class="chip">Same-token fallback</span>
+          ${staleChip}
+          <span>${escapeHtml(reasonText)}</span>
+        </div>
+      `;
+    }
+
+    if (method === 'identity') {
+      return `
+        <div class="notice notice--inline" role="status" style="margin-bottom: 12px;">
+          <span class="chip">Identity</span>
+          <span>Same model selected — spend unchanged.</span>
+        </div>
+      `;
+    }
+
+    return '';
+  }
+
   function renderSimulationResult(result) {
     if (!el.results) return;
     if (!result || typeof result !== 'object') {
@@ -490,6 +667,16 @@
       setError('Unexpected response from routing simulator.');
       return;
     }
+
+    const benchmark = (result.benchmark && typeof result.benchmark === 'object')
+      ? result.benchmark
+      : (state.options && state.options.benchmark && typeof state.options.benchmark === 'object' ? state.options.benchmark : null);
+    state.benchmarkStatus = String((benchmark && benchmark.status) || '');
+    const estimate = result.estimate && typeof result.estimate === 'object' ? result.estimate : null;
+    const estimateMethod = String((estimate && estimate.method) || '');
+    renderBenchmarkNote(benchmark, {
+      hideStale: result.ok !== false && (estimateMethod === 'task' || estimateMethod === 'tokens'),
+    });
 
     if (result.ok === false) {
       clearResults();
@@ -510,6 +697,8 @@
     const routed = result.routed && typeof result.routed === 'object' ? result.routed : {};
     const untouched = result.untouched && typeof result.untouched === 'object' ? result.untouched : {};
     const excludedHtml = buildExcludedHtml(result);
+    const isTaskMethod = Boolean(estimate && estimate.method === 'task');
+    const destBenchName = String((estimate && estimate.destination_name) || destLabel);
 
     if (hasNoRoutedUsage(result)) {
       let message;
@@ -549,11 +738,15 @@
     if (result.is_identity) {
       savingsDetail = 'Same model selected — spend unchanged';
     } else if (isIncrease) {
-      savingsDetail = `Repricing increases total spend by ${formatSignedUsd(Math.abs(costDelta))}`;
+      savingsDetail = isTaskMethod
+        ? `Task-cost estimate increases total spend by ${formatSignedUsd(Math.abs(costDelta))}`
+        : `Repricing increases total spend by ${formatSignedUsd(Math.abs(costDelta))}`;
     } else if (isSavings && routed.savings_pct !== null && routed.savings_pct !== undefined) {
       savingsDetail = `${formatSignedPct(routed.savings_pct)} on routed ${escapeHtml(sourceLabel)} usage`;
     } else if (savings === 0) {
-      savingsDetail = 'Matching effective cost across routed tokens';
+      savingsDetail = isTaskMethod
+        ? 'Matching task-cost estimate across routed usage'
+        : 'Matching effective cost across routed tokens';
     } else {
       savingsDetail = `${escapeHtml(sourceLabel)} → ${escapeHtml(destLabel)}`;
     }
@@ -561,19 +754,34 @@
     const routedTokens = Number(routed.total_tokens || 0);
     const routedCalls = Number(routed.call_count || 0);
     const routedSessions = Number(routed.session_count || 0);
-    const cacheRate = Number(routed.cache_hit_rate || 0);
+    const hasCacheRate = !isTaskMethod
+      && routed.cache_hit_rate !== null
+      && routed.cache_hit_rate !== undefined
+      && Number.isFinite(Number(routed.cache_hit_rate));
+    const routedTokensCell = hasCacheRate
+      ? `${escapeHtml(formatCompact(routedTokens))} (${escapeHtml(Number(routed.cache_hit_rate).toFixed(1))}%)`
+      : escapeHtml(formatCompact(routedTokens));
+    const tokensHeader = hasCacheRate ? 'Tokens (Cache hit)' : 'Tokens';
+    const simulatedHeading = isTaskMethod ? 'Estimated cost' : 'Repriced cost';
+    const simulatedColHeader = isTaskMethod ? 'Estimated' : 'Repriced';
+    const simulatedDetail = isTaskMethod
+      ? `Routed ${escapeHtml(formatUsdSmart(routed.simulated_cost_usd || 0))} at ${escapeHtml(destBenchName)} cost per task`
+      : `Routed ${escapeHtml(formatUsdSmart(routed.simulated_cost_usd || 0))} at ${escapeHtml(destLabel)} rates`;
+    const baselineDetail = `Routed ${escapeHtml(formatUsdSmart(routed.baseline_cost_usd || 0))}${isTaskMethod ? ' (at source API rates)' : ''} · Untouched ${escapeHtml(formatUsdSmart(untouched.cost_usd || 0))}`;
+    const methodBannerHtml = buildEstimateMethodHtml(estimate, benchmark, sourceLabel, destLabel, routed);
 
     el.results.innerHTML = `
+      ${methodBannerHtml}
       <dl class="stat-grid" style="margin-bottom: 16px;">
         <div class="stat">
           <dt class="stat__label">Current cost</dt>
           <dd class="stat__value">${escapeHtml(formatUsdSmart(baseline))}</dd>
-          <dd class="stat__detail">Routed ${escapeHtml(formatUsdSmart(routed.baseline_cost_usd || 0))} · Untouched ${escapeHtml(formatUsdSmart(untouched.cost_usd || 0))}</dd>
+          <dd class="stat__detail">${baselineDetail}</dd>
         </div>
         <div class="stat">
-          <dt class="stat__label">Repriced cost</dt>
+          <dt class="stat__label">${simulatedHeading}</dt>
           <dd class="stat__value">${escapeHtml(formatUsdSmart(simulated))}</dd>
-          <dd class="stat__detail">Routed ${escapeHtml(formatUsdSmart(routed.simulated_cost_usd || 0))} at ${escapeHtml(destLabel)} rates</dd>
+          <dd class="stat__detail">${simulatedDetail}</dd>
         </div>
         <div class="stat">
           <dt class="stat__label">${escapeHtml(savingsHeading)}</dt>
@@ -588,9 +796,9 @@
             <tr>
               <th scope="col">Scope</th>
               <th scope="col" class="cell-right">Sessions / Calls</th>
-              <th scope="col" class="cell-right">Tokens (Cache hit)</th>
+              <th scope="col" class="cell-right">${tokensHeader}</th>
               <th scope="col" class="cell-right">Current</th>
-              <th scope="col" class="cell-right">Repriced</th>
+              <th scope="col" class="cell-right">${simulatedColHeader}</th>
               <th scope="col" class="cell-right">Savings</th>
             </tr>
           </thead>
@@ -598,7 +806,7 @@
             <tr>
               <th scope="row">Routed (${escapeHtml(roleLabel)})</th>
               <td class="cell-num">${escapeHtml(formatInt(routedSessions))} / ${escapeHtml(formatInt(routedCalls))}</td>
-              <td class="cell-num">${escapeHtml(formatCompact(routedTokens))} (${escapeHtml(cacheRate.toFixed(1))}%)</td>
+              <td class="cell-num">${routedTokensCell}</td>
               <td class="cell-num">${escapeHtml(formatUsdSmart(routed.baseline_cost_usd || 0))}</td>
               <td class="cell-num">${escapeHtml(formatUsdSmart(routed.simulated_cost_usd || 0))}</td>
               <td class="cell-num ${savingsClass}"><span class="comparison__delta">${escapeHtml(formatSignedUsd(routed.savings_usd ?? savings))}</span><span class="comparison__pct">${escapeHtml(formatSignedPct(routed.savings_pct))}</span></td>
@@ -703,7 +911,7 @@
       syncControlAvailability();
       return;
     }
-    if (state.loadedScopeKey !== state.scopeKey && state.insightsOpen) {
+    if ((state.loadedScopeKey !== state.scopeKey || needsBenchmarkRefresh()) && state.insightsOpen) {
       loadOptions().catch((err) => console.error('Error loading simulator options:', err));
     } else {
       syncControlAvailability();
@@ -718,7 +926,7 @@
       abortPending();
       return;
     }
-    if (state.expanded && state.scope && state.loadedScopeKey !== state.scopeKey) {
+    if (state.expanded && state.scope && (state.loadedScopeKey !== state.scopeKey || needsBenchmarkRefresh())) {
       loadOptions().catch((err) => console.error('Error loading simulator options:', err));
     }
   }
@@ -737,7 +945,9 @@
     state.scope = normalized;
     state.scopeKey = nextKey;
     state.loadedScopeKey = null;
+    state.benchmarkStatus = '';
     state.options = null;
+    renderBenchmarkNote(null);
     resetSelects();
     clearResults();
     setError('');

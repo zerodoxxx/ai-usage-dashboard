@@ -108,12 +108,22 @@ def query_routing_simulation(
         now=now,
     )
     parents = _read_parents_optional()
+    from src.aa_catalog import get_catalog
+
+    benchmark = get_catalog()
+    metadata = {
+        "status": benchmark.status,
+        "version": benchmark.version,
+        "fetched_at": benchmark.fetched_at,
+    }
 
     if not has_scenario_params:
-        return list_simulation_models(sessions, parents=parents, catalog=PRICING_CATALOG)
+        result = list_simulation_models(sessions, parents=parents, catalog=PRICING_CATALOG)
+        result["benchmark"] = metadata
+        return result
 
     effective_role: SimulationRole = role or "all"
-    return simulate_model_routing(
+    result = simulate_model_routing(
         sessions,
         source_model=source_model.strip(),
         role=effective_role,
@@ -122,4 +132,8 @@ def query_routing_simulation(
         source_provider=source_provider.strip() if source_provider is not None else None,
         destination_provider=destination_provider.strip() if destination_provider is not None else None,
         catalog=PRICING_CATALOG,
+        task_cost_rows=benchmark.rows,
     )
+    if result.get("ok", True):
+        result["benchmark"] = metadata
+    return result

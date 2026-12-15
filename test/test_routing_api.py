@@ -462,7 +462,11 @@ def test_routing_destinations_limited_to_models_observed_in_active_window(monkey
     assert "deepseek|deepseek-v4-pro" in {row["key"] for row in everything["destination_models"]}
     assert "claude|Claude Opus 4.6" in {row["key"] for row in everything["destination_models"]}
 
-    assert empty == {"source_models": [], "destination_models": []}
+    assert empty == {
+        "source_models": [],
+        "destination_models": [],
+        "benchmark": {"status": "unconfigured", "version": None, "fetched_at": None},
+    }
 
     # The scenario API still prices supported destinations that are not in the dropdown.
     assert unlisted["ok"] is True
