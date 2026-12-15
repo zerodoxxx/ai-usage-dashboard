@@ -1,4 +1,5 @@
 import getpass
+import os
 from pathlib import Path
 import runpy
 import stat
@@ -8,6 +9,10 @@ import pytest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/configure_artificial_analysis.py"
+private_permissions = pytest.mark.skipif(
+    not all(hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW", "fchmod")),
+    reason="Private file permissions require POSIX file checks",
+)
 
 
 def run_setup(monkeypatch, tmp_path, get_key):
@@ -18,6 +23,7 @@ def run_setup(monkeypatch, tmp_path, get_key):
     return result.value.code
 
 
+@private_permissions
 def test_configures_private_key_without_printing_it(monkeypatch, tmp_path, capsys):
     key = "secret-sample-key"
     assert run_setup(monkeypatch, tmp_path, lambda prompt: f"  {key}  ") == 0
@@ -31,6 +37,7 @@ def test_configures_private_key_without_printing_it(monkeypatch, tmp_path, capsy
     assert "reopen" in output.out.lower()
 
 
+@private_permissions
 def test_existing_permissive_directory_is_hardened(monkeypatch, tmp_path):
     directory = tmp_path / ".config/ai-usage-dashboard"
     directory.mkdir(parents=True, mode=0o755)
@@ -39,6 +46,7 @@ def test_existing_permissive_directory_is_hardened(monkeypatch, tmp_path):
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
 
 
+@private_permissions
 def test_symlink_directory_is_rejected_without_changing_target(monkeypatch, tmp_path):
     target = tmp_path / "target"
     target.mkdir(mode=0o755)
@@ -49,6 +57,17 @@ def test_symlink_directory_is_rejected_without_changing_target(monkeypatch, tmp_
     assert run_setup(monkeypatch, tmp_path, lambda prompt: "valid-key") != 0
     assert stat.S_IMODE(target.stat().st_mode) == 0o755
     assert not (target / "artificial-analysis.key").exists()
+
+
+@pytest.mark.parametrize("capability", ["O_DIRECTORY", "O_NOFOLLOW", "fchmod"])
+def test_unsupported_platform_exits_before_prompt(monkeypatch, tmp_path, capsys, capability):
+    def unexpected_prompt(prompt):
+        pytest.fail("Prompt must not run when private permissions are unavailable")
+
+    with monkeypatch.context() as scoped:
+        scoped.delattr(os, capability, raising=False)
+        assert run_setup(scoped, tmp_path, unexpected_prompt) != 0
+    assert "private file permissions" in capsys.readouterr().out.lower()
 
 
 @pytest.mark.parametrize("key", ["", " ", "one two", "one\ntwo", "key\x00", "kéy"])

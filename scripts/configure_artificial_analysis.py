@@ -11,6 +11,9 @@ import warnings
 def main() -> int:
     print("An optional free Artificial Analysis key enables task-based model estimates.")
     print("Get a key at https://artificialanalysis.ai/api-key-management-redirect")
+    if not all(hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW", "fchmod")):
+        print("Private file permissions are unavailable. Please try again on a supported system.")
+        return 1
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
