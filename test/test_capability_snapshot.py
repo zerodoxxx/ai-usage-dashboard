@@ -1,0 +1,113 @@
+import json
+
+import pytest
+
+from src.parsers.capability_snapshot import default_effort, load_snapshot
+from src.pricing import PRICING_CATALOG
+
+
+@pytest.fixture
+def snapshot_data():
+    return {
+        "date": "2026-12-15",
+        "source": "synthetic fixture",
+        "versions": {"intelligence": "5.0.2", "frontiercode": "2.0", "terminalbench": "4.1"},
+        "units": "percentage_points",
+        "rows": [
+            {"provider": "claude", "model": "Claude Opus 5.5", "effort": "high", "intelligence": 50, "frontiercode": 40, "terminalbench": 60, "cost_per_task": 4},
+            {"provider": "claude", "model": "Claude Opus 5.6", "effort": "max", "intelligence": 51, "frontiercode": 41, "terminalbench": 61, "cost_per_task": 5},
+        ],
+    }
+
+
+def write_snapshot(path, data):
+    path.write_text(json.dumps(data), encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+def test_exact_generations_efforts_and_provenance(tmp_path, snapshot_data):
+    snapshot = load_snapshot(write_snapshot(tmp_path / "scores.json", snapshot_data))
+    assert snapshot.reason is None
+    assert snapshot.provenance == {key: snapshot_data[key] for key in ("date", "source", "versions")}
+    assert snapshot.lookup("anthropic", "claude-opus-5-5", "high").intelligence == 50
+    assert snapshot.lookup("anthropic", "claude-5.5-opus", "high").intelligence == 50
+    assert snapshot.lookup("claude", "Claude Opus 5.6", "max").intelligence == 51
+    assert snapshot.lookup("claude", "Claude Opus 5.6", "high") is None
+    assert snapshot.lookup("claude", "claude-opus-5-7", "high") is None
+    assert snapshot.efforts("claude", "Claude Opus 5.5") == ["high"]
+
+
+def test_duplicate_normalized_identity_is_ambiguous(tmp_path, snapshot_data):
+    snapshot_data["rows"].append({**snapshot_data["rows"][0], "provider": "anthropic", "model": "claude-opus-5-5"})
+    assert load_snapshot(write_snapshot(tmp_path / "scores.json", snapshot_data)).reason == "snapshot_ambiguous"
+
+
+def test_fuzzy_pricing_does_not_supply_benchmark_identity(tmp_path, snapshot_data):
+    assert PRICING_CATALOG.resolve("claude-opus-5-7", "claude").status == "known"
+    snapshot = load_snapshot(write_snapshot(tmp_path / "scores.json", snapshot_data))
+    assert snapshot.lookup("claude", "claude-opus-5-7", "high") is None
+
+
+@pytest.mark.parametrize("model", ["gpt-4o", "o1", "o3-mini"])
+def test_compact_openai_generations_remain_valid(tmp_path, snapshot_data, model):
+    snapshot_data["rows"][0].update(provider="codex", model=model)
+    snapshot = load_snapshot(write_snapshot(tmp_path / "scores.json", snapshot_data))
+    assert snapshot.reason is None
+    assert snapshot.lookup("openai", model, "high").model == model
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("intelligence", None), ("frontiercode", float("nan")), ("terminalbench", float("inf")),
+        ("terminalbench", 101), ("cost_per_task", 0), ("effort", "unknown"), ("provider", "unknown"),
+        ("model", "mystery"), ("model", "mystery123"), ("model", "123"),
+    ],
+)
+def test_invalid_rows_are_rejected(tmp_path, snapshot_data, field, value):
+    snapshot_data["rows"][0][field] = value
+    assert load_snapshot(write_snapshot(tmp_path / "scores.json", snapshot_data)).reason == "snapshot_invalid"
+
+
+@pytest.mark.parametrize("field,value", [("date", "2026-02-30"), ("source", ""), ("units", "fractions"), ("rows", [])])
+def test_invalid_snapshot_metadata(tmp_path, snapshot_data, field, value):
+    snapshot_data[field] = value
+    assert load_snapshot(write_snapshot(tmp_path / "scores.json", snapshot_data)).reason == "snapshot_invalid"
+
+
+def test_incompatible_versions(tmp_path, snapshot_data):
+    snapshot_data["versions"]["intelligence"] = "5.0"
+    assert load_snapshot(write_snapshot(tmp_path / "scores.json", snapshot_data)).reason == "version_mismatch"
+
+
+def test_provenance_excludes_extra_version_metadata(tmp_path, snapshot_data):
+    snapshot_data["versions"]["private"] = "private value"
+    snapshot = load_snapshot(write_snapshot(tmp_path / "scores.json", snapshot_data))
+    assert snapshot.reason is None
+    assert snapshot.provenance["versions"] == {
+        "intelligence": "5.0.2", "frontiercode": "2.0", "terminalbench": "4.1"
+    }
+
+
+def test_deeply_nested_json_is_invalid(tmp_path):
+    path = tmp_path / "scores.json"
+    path.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+    path.chmod(0o600)
+    assert load_snapshot(path).reason == "snapshot_invalid"
+
+
+def test_missing_and_unsafe_file(tmp_path, snapshot_data):
+    path = tmp_path / "scores.json"
+    assert load_snapshot(path).reason == "snapshot_unavailable"
+    write_snapshot(path, snapshot_data).chmod(0o644)
+    assert load_snapshot(path).reason == "snapshot_invalid"
+    path.chmod(0o600)
+    link = tmp_path / "link.json"
+    link.symlink_to(path)
+    assert load_snapshot(link).reason == "snapshot_invalid"
+
+
+@pytest.mark.parametrize("model,effort", [("GPT-6.3 Astra", "medium"), ("GPT-6.3 Astra (Medium)", "medium"), ("Gemini 3 Neon", "medium"), ("Claude Opus 5.5", "high")])
+def test_default_effort(model, effort):
+    assert default_effort(model) == effort
