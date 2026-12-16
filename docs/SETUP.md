@@ -40,7 +40,9 @@ For manual installation or additional options, follow the steps below. Hook inst
    python scripts/install_codex_usage_hooks.py
    ```
 
-   The installer deploys frozen releases behind an atomic `current` symlink and points the hooks at the fixed `~/.codex/usage-publisher/launch.py` launcher, retaining any previously pinned Python unless you pass `--python`. One-time trust covers future installed updates when hook definitions stay the same; when hook definitions change (including first install and old-to-new migration), review and approve the exact definitions via `/hooks` in Codex CLI, then start a fresh Codex session or reopen Codex Desktop before relying on capture. `Stop` and `SubagentStop` have a 25-second deadline. `Interrupt` and `SessionEnd` have 2.5 seconds.
+   The installer points the hooks at a fixed `~/.codex/usage-publisher/launch.py` launcher and switches frozen releases through an atomic `current` symlink. If the pinned Python is missing or points to a different executable from the one running the installer, the installer stops. Rerun it with `--python /path/to/trusted/python` to confirm the interpreter you want.
+
+   Review the hooks in `/hooks` on first install, when migrating from versioned commands, or whenever the definitions change. Then start a fresh Codex session or reopen Codex Desktop. Approval covers future installed updates while the definitions stay the same. `Stop` and `SubagentStop` have a 25-second deadline. `Interrupt` and `SessionEnd` have 2.5 seconds.
 
 3. Install the asynchronous Claude Code `Stop`, `SubagentStop`, and `SessionEnd` hooks:
 

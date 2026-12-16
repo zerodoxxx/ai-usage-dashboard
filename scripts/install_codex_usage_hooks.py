@@ -413,12 +413,48 @@ def _is_publisher_handler(handler: Any, install_directory: Path) -> bool:
     return _managed_command_interpreter(handler, install_directory) is not None
 
 
+def _validate_pinned_python_candidate(candidate: str, trusted_python: Path) -> Path:
+    raw_path = Path(candidate)
+    if not raw_path.is_absolute():
+        raise InstallError(
+            f"Configured hook Python interpreter must be an absolute path ({candidate}); "
+            "re-run with --python <path> to update it."
+        )
+    candidate_path = Path(os.path.abspath(raw_path))
+    try:
+        resolved = candidate_path.resolve(strict=True)
+    except OSError as exc:
+        raise InstallError(
+            f"Configured hook Python interpreter does not exist ({candidate_path}); "
+            "re-run with --python <path> to update it."
+        ) from exc
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise InstallError(
+            f"Configured hook Python interpreter is not executable ({candidate_path}); "
+            "re-run with --python <path> to update it."
+        )
+    try:
+        same_interpreter = os.path.samefile(candidate_path, trusted_python)
+    except OSError as exc:
+        raise InstallError(
+            f"Configured hook Python interpreter could not be verified ({candidate_path}); "
+            "re-run with --python <path> to update it."
+        ) from exc
+    if not same_interpreter:
+        raise InstallError(
+            f"Configured hook Python interpreter ({candidate_path}) differs from current Python "
+            f"({trusted_python}); re-run with --python <path> to update it."
+        )
+    return candidate_path
+
+
 def _extract_pinned_python(
-    config: dict[str, Any], install_directory: Path
+    config: dict[str, Any], install_directory: Path, trusted_python: Path
 ) -> Path | None:
     hooks = config.get("hooks")
     if not isinstance(hooks, dict):
         return None
+    pinned: Path | None = None
     for event in HOOK_EVENTS:
         groups = hooks.get(event)
         if not isinstance(groups, list):
@@ -430,14 +466,10 @@ def _extract_pinned_python(
                 candidate = _managed_command_interpreter(handler, install_directory)
                 if candidate is None:
                     continue
-                try:
-                    return _validate_python_interpreter(candidate)
-                except InstallError as exc:
-                    raise InstallError(
-                        f"Configured hook Python interpreter is invalid ({exc}); "
-                        "re-run with --python <path> to update it."
-                    ) from exc
-    return None
+                validated = _validate_pinned_python_candidate(candidate, trusted_python)
+                if pinned is None:
+                    pinned = validated
+    return pinned
 
 
 def _upsert_publisher_hook(
@@ -596,11 +628,13 @@ def install_codex_usage_hooks(
         raise InstallError(f"Refusing to replace non-directory publisher path: {install_directory}")
 
     if python_interpreter is not None:
-        interpreter = _validate_python_interpreter(python_interpreter)
+        validation_interpreter = _validate_python_interpreter(python_interpreter)
+        hook_interpreter = validation_interpreter
     else:
-        interpreter = (
-            _extract_pinned_python(existing_config, install_directory)
-            or _validate_python_interpreter(sys.executable)
+        validation_interpreter = _validate_python_interpreter(sys.executable)
+        hook_interpreter = (
+            _extract_pinned_python(existing_config, install_directory, validation_interpreter)
+            or validation_interpreter
         )
 
     launch_path = install_directory / LAUNCHER_NAME
@@ -615,7 +649,7 @@ def install_codex_usage_hooks(
     if (current_path.exists() or current_path.is_symlink()) and not current_path.is_symlink():
         raise InstallError(f"Refusing to replace non-symlink current path: {current_path}")
 
-    command = _hook_command(interpreter, launch_path, database)
+    command = _hook_command(hook_interpreter, launch_path, database)
     merged_config, hooks_changed = _merge_hooks(
         existing_config,
         command,
@@ -648,7 +682,7 @@ def install_codex_usage_hooks(
     try:
         staging_directory.mkdir()
         _copy_payload(source, staging_directory)
-        _validate_staged_publisher(interpreter, staging_directory)
+        _validate_staged_publisher(validation_interpreter, staging_directory)
 
         publisher_digest = _artifact_digest(staging_directory)
         release_directory = releases_directory / publisher_digest

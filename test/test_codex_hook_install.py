@@ -682,7 +682,19 @@ def test_interpreter_drift_preserves_pinned_venv_and_explicit_python_overrides(
         encoding="utf-8",
     )
     monkeypatch.setattr(installer.sys, "executable", str(venv_b))
-    assert installer.main(base_args) == 0
+    executed_binaries: list[Path] = []
+    real_run = installer.subprocess.run
+
+    def spy_run(cmd, *args, **kwargs):
+        executed_binaries.append(Path(cmd[0]))
+        return real_run(cmd, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(installer.subprocess, "run", spy_run)
+        assert installer.main(base_args) == 0
+    assert executed_binaries
+    assert all(binary == Path(os.path.abspath(venv_b)) for binary in executed_binaries)
+    assert Path(os.path.abspath(venv_a)) not in executed_binaries
     assert "Review and trust" not in capsys.readouterr().out
     assert hooks_file.read_bytes() == first_bytes
 
@@ -825,6 +837,113 @@ def test_unrelated_commands_mentioning_launcher_do_not_infer_pin_or_execute(
     parts = shlex.split(managed[0])
     assert parts[1] == str(Path(os.path.abspath(sys.executable)))
     assert parts[2] == str(launcher)
+
+
+@pytest.mark.parametrize(
+    ("probe_name", "build_command"),
+    [
+        ("python-probe", lambda probe, launcher, db: shlex.join([str(probe), str(launcher)])),
+        (
+            "python-probe",
+            lambda probe, launcher, db: shlex.join(
+                ["PYTHONDONTWRITEBYTECODE=1", str(probe), str(launcher)]
+            ),
+        ),
+        (
+            "python-probe",
+            lambda probe, launcher, db: shlex.join(
+                [
+                    "PYTHONDONTWRITEBYTECODE=1",
+                    str(probe),
+                    str(launcher),
+                    "--db",
+                    str(db),
+                    "--deadline-seconds",
+                    "25",
+                ]
+            ),
+        ),
+        (
+            "custom-probe",
+            lambda probe, launcher, db: shlex.join(
+                [
+                    "PYTHONDONTWRITEBYTECODE=1",
+                    str(probe),
+                    str(launcher),
+                    "--db",
+                    str(db),
+                    "--deadline-seconds",
+                    "25",
+                ]
+            ),
+        ),
+    ],
+)
+def test_untrusted_pinned_executable_is_never_executed_and_fails_without_mutation(
+    tmp_path: Path,
+    probe_name: str,
+    build_command,
+) -> None:
+    source = _make_source_tree(tmp_path / "repo")
+    codex_home = tmp_path / "codex home"
+    codex_home.mkdir()
+    database = tmp_path / "agy db" / "usage.db"
+    launcher = codex_home / "usage-publisher" / installer.LAUNCHER_NAME
+
+    marker = tmp_path / "executed.marker"
+    probe = tmp_path / probe_name
+    probe.write_text(
+        f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\necho '(3, 12)'\n",
+        encoding="utf-8",
+    )
+    probe.chmod(0o755)
+
+    hooks_file = codex_home / "hooks.json"
+    original_bytes = (
+        json.dumps(
+            {
+                "hooks": {
+                    "Stop": [
+                        {
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": build_command(probe, launcher, database),
+                                }
+                            ]
+                        }
+                    ]
+                }
+            },
+            indent=2,
+        )
+        + "\n"
+    ).encode("utf-8")
+    hooks_file.write_bytes(original_bytes)
+
+    with pytest.raises(installer.InstallError, match="--python"):
+        installer.install_codex_usage_hooks(
+            source_root=source,
+            codex_home=codex_home,
+            database_path=database,
+        )
+
+    assert not marker.exists()
+    assert hooks_file.read_bytes() == original_bytes
+    assert not (codex_home / "usage-publisher").exists()
+    assert not list(codex_home.glob(".usage-publisher.stage-*"))
+
+    repaired = installer.install_codex_usage_hooks(
+        source_root=source,
+        codex_home=codex_home,
+        database_path=database,
+        python_interpreter=sys.executable,
+    )
+    assert not marker.exists()
+    assert repaired.hooks_changed is True
+    stop_commands = _publisher_commands(_read_hooks(hooks_file), "Stop", launcher)
+    assert len(stop_commands) == 1
+    assert shlex.split(stop_commands[0])[1] == str(Path(os.path.abspath(sys.executable)))
 
 
 def test_launcher_and_installer_reject_unsafe_paths(tmp_path: Path) -> None:
