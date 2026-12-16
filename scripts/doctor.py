@@ -65,11 +65,72 @@ def expected_digest(installer) -> str:
     return codex_installer._artifact_digest(_PayloadView(installer))
 
 
-def _path(value: str | Path, home: Path) -> Path:
+def _expand(value: str | Path, home: Path) -> Path:
     raw = str(value)
     if raw == "~" or raw.startswith("~/"):
         raw = str(home) + raw[1:]
-    return Path(raw).expanduser().resolve()
+    return Path(os.path.abspath(Path(raw).expanduser()))
+
+
+def _path(value: str | Path, home: Path) -> Path:
+    return _expand(value, home).resolve()
+
+
+def _valid_launcher(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        source = path.read_text(encoding="utf-8")
+        if not source.strip():
+            return False
+        compile(source, str(path), "exec")
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+        return False
+    return True
+
+
+def _check_stable_launcher(
+    label: str,
+    script_part: str,
+    expected_launcher: Path,
+    ok,
+) -> Path | None:
+    install_dir = expected_launcher.parent
+    releases_dir = install_dir / "releases"
+    current = install_dir / "current"
+
+    ok(
+        label + ".launcher",
+        not install_dir.is_symlink() and install_dir.is_dir() and _valid_launcher(expected_launcher),
+        f"launcher={script_part}; expected={expected_launcher}",
+    )
+
+    release = None
+    current_detail = str(current)
+    try:
+        if (
+            not install_dir.is_symlink()
+            and not releases_dir.is_symlink()
+            and releases_dir.is_dir()
+            and current.is_symlink()
+        ):
+            target = current.resolve(strict=True)
+            resolved_releases = install_dir.resolve() / "releases"
+            current_detail = f"target={target}; releases={resolved_releases}"
+            if (
+                target.is_dir()
+                and target.parent == resolved_releases
+                and not (resolved_releases / target.name).is_symlink()
+            ):
+                release = target
+        elif current.exists() or current.is_symlink():
+            current_detail = f"not a valid symlink under {releases_dir}: {current}"
+        else:
+            current_detail = f"missing symlink: {current}"
+    except (OSError, RuntimeError) as exc:
+        current_detail = f"{current}: {exc}"
+    ok(label + ".current", release is not None, current_detail)
+    return release
 
 
 def _command(command: str) -> tuple[list[str], dict[str, str]]:
@@ -180,6 +241,11 @@ def diagnose(home: Path | None = None) -> dict:
         except OSError as exc:
             add(f"{name}.repo_digest", "FAIL", str(exc))
             wanted_digest = None
+        expected_launcher = (
+            _expand(config.parent / "usage-publisher" / codex_installer.LAUNCHER_NAME, home)
+            if name == "codex"
+            else None
+        )
         hooks = document.get("hooks", {}) if document else {}
         if not isinstance(hooks, dict):
             add(f"{name}.hooks", "FAIL", "hooks must be an object")
@@ -197,11 +263,20 @@ def diagnose(home: Path | None = None) -> dict:
                                 parts, environment = _command(handler["command"])
                             except ValueError:
                                 continue
-                            if any(Path(part).name == installer.PUBLISHER_RELATIVE_PATH.name for part in parts):
-                                handlers.append((handler, parts, environment))
+                            for part in parts:
+                                if (
+                                    expected_launcher is not None
+                                    and (Path(part).is_absolute() or part.startswith("~/"))
+                                    and _expand(part, home) == expected_launcher
+                                ):
+                                    handlers.append((handler, parts, environment, part, True))
+                                    break
+                                if Path(part).name == installer.PUBLISHER_RELATIVE_PATH.name:
+                                    handlers.append((handler, parts, environment, part, False))
+                                    break
             prefix = f"{name}.{event}"
             ok(prefix + ".present", bool(handlers), f"{len(handlers)} usage hooks")
-            for index, (handler, parts, environment) in enumerate(handlers):
+            for index, (handler, parts, environment, script_part, is_launcher) in enumerate(handlers):
                 label = prefix if len(handlers) == 1 else f"{prefix}.{index}"
                 ok(label + ".type", handler.get("type") == "command",
                    f"type={handler.get('type')}")
@@ -215,17 +290,24 @@ def diagnose(home: Path | None = None) -> dict:
                 located = shutil.which(interpreter) if "/" not in interpreter else interpreter
                 executable = _path(located, home) if located else None
                 ok(label + ".interpreter", bool(executable and executable.is_file() and os.access(executable, os.X_OK)), interpreter)
-                script = next(_path(part, home) for part in parts
-                              if Path(part).name == installer.PUBLISHER_RELATIVE_PATH.name)
-                release = script.parent.parent
+                if is_launcher:
+                    release = _check_stable_launcher(label, script_part, expected_launcher, ok)
+                    script = (release / installer.PUBLISHER_RELATIVE_PATH) if release is not None else None
+                    has_script = script is not None and not script.is_symlink() and script.is_file()
+                    check_pinned_digest = False
+                else:
+                    script = _path(script_part, home)
+                    release = script.parent.parent
+                    has_script = script.is_file()
+                    check_pinned_digest = name == "codex"
                 try:
-                    digest = codex_installer._artifact_digest(release) if script.is_file() else None
+                    digest = codex_installer._artifact_digest(release) if has_script else None
                     ok(label + ".release", digest is not None and digest == release.name,
                        f"deployed={digest}; release={release}")
                     ok(label + ".digest", digest is not None and digest == wanted_digest,
                        f"deployed={digest}; repo={wanted_digest}", "WARN" if digest else "FAIL")
-                    pinned_digest = environment.get("CODEX_USAGE_PUBLISHER_SHA256")
-                    if name == "codex":
+                    if check_pinned_digest:
+                        pinned_digest = environment.get("CODEX_USAGE_PUBLISHER_SHA256")
                         ok(label + ".pinned_digest", pinned_digest == digest and digest is not None,
                            f"pinned={pinned_digest}")
                 except OSError as exc:

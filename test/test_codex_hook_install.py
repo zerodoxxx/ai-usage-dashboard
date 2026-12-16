@@ -35,7 +35,9 @@ def _make_source_tree(root: Path, publisher_value: str = "v1") -> Path:
         "args = parser.parse_args()\n"
         "if args.db:\n"
         "    print('{}')\n"
-        f"VALUE_MARKER = {publisher_value!r}\n",
+        f"VALUE_MARKER = {publisher_value!r}\n"
+        "if args.db:\n"
+        "    print(f'marker={VALUE_MARKER}', file=sys.stderr)\n",
         encoding="utf-8",
     )
     (src / "__init__.py").write_text("", encoding="utf-8")
@@ -65,13 +67,24 @@ def _read_hooks(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _publisher_commands(document: dict, event: str, script: Path) -> list[str]:
+def _publisher_commands(document: dict, event: str, target: Path) -> list[str]:
     commands: list[str] = []
     for group in document["hooks"][event]:
         for hook in group.get("hooks", []):
-            if str(script) in shlex.split(hook.get("command", "")):
+            if str(target) in shlex.split(hook.get("command", "")):
                 commands.append(hook["command"])
     return commands
+
+
+def _run_stored_command(command: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["/bin/sh", "-c", command],
+        cwd=cwd,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
 
 
 def test_installs_frozen_payload_merges_existing_hooks_and_quotes_paths(
@@ -111,6 +124,7 @@ def test_installs_frozen_payload_merges_existing_hooks_and_quotes_paths(
     )
 
     assert result.changed is True
+    assert result.hooks_changed is True
     assert result.install_directory == codex_home / "usage-publisher"
     assert database.read_bytes() == b"test database must not be opened"
     assert result.backup_file is not None
@@ -121,6 +135,11 @@ def test_installs_frozen_payload_merges_existing_hooks_and_quotes_paths(
     installed = result.install_directory
     artifact = result.artifact_directory
     installed_script = result.publisher_script
+    launcher = installed / installer.LAUNCHER_NAME
+    current_link = installed / "current"
+    assert launcher.is_file()
+    assert current_link.is_symlink()
+    assert current_link.resolve() == artifact.resolve()
     assert installed_script.is_relative_to(installed / "releases")
     assert installed_script.read_text(encoding="utf-8") == (
         source / "scripts/codex_usage_writer.py"
@@ -141,6 +160,7 @@ def test_installs_frozen_payload_merges_existing_hooks_and_quotes_paths(
         assert not (artifact / excluded).exists()
 
     document = _read_hooks(hooks_file)
+    assert "CODEX_USAGE_PUBLISHER_SHA256" not in hooks_file.read_text(encoding="utf-8")
     assert document["description"] == original["description"]
     assert document["other_top_level"] == original["other_top_level"]
     assert document["hooks"]["PreToolUse"] == original["hooks"]["PreToolUse"]
@@ -152,14 +172,13 @@ def test_installs_frozen_payload_merges_existing_hooks_and_quotes_paths(
 
     resolved_python = Path(os.path.abspath(sys.executable))
     for event in ("Stop", "SubagentStop", "Interrupt", "SessionEnd"):
-        commands = _publisher_commands(document, event, installed_script)
+        commands = _publisher_commands(document, event, launcher)
         assert len(commands) == 1
         parts = shlex.split(commands[0])
         assert parts[0] == "PYTHONDONTWRITEBYTECODE=1"
-        assert parts[1].startswith("CODEX_USAGE_PUBLISHER_SHA256=")
-        assert parts[2] == str(resolved_python)
-        assert parts[3] == str(installed_script)
-        assert parts[4:] == [
+        assert parts[1] == str(resolved_python)
+        assert parts[2] == str(launcher)
+        assert parts[3:] == [
             "--db", str(database.resolve()), "--deadline-seconds",
             "2.5" if event in ("Interrupt", "SessionEnd") else "25",
         ]
@@ -178,17 +197,12 @@ def test_installs_frozen_payload_merges_existing_hooks_and_quotes_paths(
         # live publisher must be a synchronous hook.
         assert publisher_hook["async"] is False
 
-    # --help imports the deployed src package from the frozen sibling tree.
-    validated = subprocess.run(
-        [str(resolved_python), str(installed_script), "--help"],
-        cwd=installed,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=10,
-        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-    )
-    assert validated.returncode == 0
+    # Exercise the actual stored shell command from hooks.json.
+    stop_command = _publisher_commands(document, "Stop", launcher)[0]
+    executed = _run_stored_command(stop_command, cwd=tmp_path)
+    assert executed.returncode == 0, executed.stderr
+    assert executed.stdout.strip() == "{}"
+    assert "marker=v1" in executed.stderr
 
 
 def test_install_is_idempotent_without_rewriting_hooks_or_making_backups(
@@ -215,16 +229,19 @@ def test_install_is_idempotent_without_rewriting_hooks_or_making_backups(
         python_interpreter=sys.executable,
     )
 
+    assert first.hooks_changed is True
     assert second.changed is False
+    assert second.hooks_changed is False
     assert second.backup_file is None
     assert second.hooks_file.read_bytes() == first_bytes
     assert list(codex_home.glob("hooks.json.*.bak")) == backups_after_first
     document = _read_hooks(second.hooks_file)
+    launcher = second.install_directory / installer.LAUNCHER_NAME
     for event in installer.HOOK_EVENTS:
         commands = _publisher_commands(
             document,
             event,
-            second.publisher_script,
+            launcher,
         )
         assert len(commands) == 1
 
@@ -248,7 +265,7 @@ def test_environment_database_default_and_explicit_override(
     first_command = _publisher_commands(
         first_document,
         "Stop",
-        first.publisher_script,
+        first.install_directory / installer.LAUNCHER_NAME,
     )[0]
     parts = shlex.split(first_command)
     assert parts[parts.index("--db") + 1] == str(configured_database.resolve())
@@ -259,33 +276,42 @@ def test_environment_database_default_and_explicit_override(
         database_path=explicit_database,
         python_interpreter=sys.executable,
     )
+    assert second.hooks_changed is True
     second_document = _read_hooks(second.hooks_file)
     commands = _publisher_commands(
         second_document,
         "Stop",
-        second.publisher_script,
+        second.install_directory / installer.LAUNCHER_NAME,
     )
     assert len(commands) == 1
     parts = shlex.split(commands[0])
     assert parts[parts.index("--db") + 1] == str(explicit_database.resolve())
 
 
-def test_source_update_uses_a_new_immutable_release_and_updates_hook_command(
+def test_source_update_switches_current_atomically_and_keeps_hooks_byte_stable(
     tmp_path: Path,
 ) -> None:
-    source = _make_source_tree(tmp_path / "repo", publisher_value="v1")
-    codex_home = tmp_path / "codex home"
+    source = _make_source_tree(tmp_path / "repo with spaces", publisher_value="v1")
+    codex_home = tmp_path / "codex home with spaces"
+    database = tmp_path / "agy db with spaces" / "usage.db"
     first = installer.install_codex_usage_hooks(
         source_root=source,
         codex_home=codex_home,
-        database_path=tmp_path / "agy db" / "usage.db",
+        database_path=database,
         python_interpreter=sys.executable,
     )
+    launcher = first.install_directory / installer.LAUNCHER_NAME
     old_release = first.artifact_directory
     old_script = first.publisher_script
+    old_hooks_bytes = first.hooks_file.read_bytes()
     old_command = _publisher_commands(
-        _read_hooks(first.hooks_file), "Stop", old_script
+        _read_hooks(first.hooks_file), "Stop", launcher
     )[0]
+
+    before_upgrade = _run_stored_command(old_command, cwd=tmp_path)
+    assert before_upgrade.returncode == 0, before_upgrade.stderr
+    assert before_upgrade.stdout.strip() == "{}"
+    assert "marker=v1" in before_upgrade.stderr
 
     writer = source / "scripts/codex_usage_writer.py"
     writer.write_text(
@@ -296,20 +322,29 @@ def test_source_update_uses_a_new_immutable_release_and_updates_hook_command(
     second = installer.install_codex_usage_hooks(
         source_root=source,
         codex_home=codex_home,
-        database_path=tmp_path / "agy db" / "usage.db",
+        database_path=database,
         python_interpreter=sys.executable,
     )
     commands = _publisher_commands(
-        _read_hooks(second.hooks_file), "Stop", second.publisher_script
+        _read_hooks(second.hooks_file), "Stop", launcher
     )
 
+    assert second.changed is True
+    assert second.hooks_changed is False
+    assert second.backup_file is None
+    assert second.hooks_file.read_bytes() == old_hooks_bytes
     assert second.artifact_directory != old_release
+    assert second.publisher_script == second.artifact_directory / installer.PUBLISHER_RELATIVE_PATH
     assert old_release.is_dir()
     assert old_script.is_file()
+    assert (second.install_directory / "current").resolve() == second.artifact_directory.resolve()
     assert len(commands) == 1
-    assert commands[0] != old_command
-    assert old_command not in json.dumps(_read_hooks(second.hooks_file))
-    assert str(second.publisher_script) in shlex.split(commands[0])
+    assert commands[0] == old_command
+
+    after_upgrade = _run_stored_command(commands[0], cwd=tmp_path)
+    assert after_upgrade.returncode == 0, after_upgrade.stderr
+    assert after_upgrade.stdout.strip() == "{}"
+    assert "marker=v2" in after_upgrade.stderr
 
 
 def test_failed_hooks_update_restores_previous_artifact_and_config(
@@ -319,6 +354,7 @@ def test_failed_hooks_update_restores_previous_artifact_and_config(
     source = _make_source_tree(tmp_path / "repo", publisher_value="v1")
     codex_home = tmp_path / "codex home"
     database = tmp_path / "agy db" / "token usage.db"
+    other_database = tmp_path / "agy db" / "other usage.db"
     database.parent.mkdir()
     database.write_bytes(b"unchanged")
 
@@ -328,9 +364,12 @@ def test_failed_hooks_update_restores_previous_artifact_and_config(
         database_path=database,
         python_interpreter=sys.executable,
     )
+    old_release = first.artifact_directory
     old_script = first.publisher_script
     old_contents = old_script.read_bytes()
     old_config = first.hooks_file.read_bytes()
+    launcher = first.install_directory / installer.LAUNCHER_NAME
+    stored_command = _publisher_commands(_read_hooks(first.hooks_file), "Stop", launcher)[0]
 
     (source / "scripts/codex_usage_writer.py").write_text(
         (source / "scripts/codex_usage_writer.py")
@@ -347,14 +386,72 @@ def test_failed_hooks_update_restores_previous_artifact_and_config(
         installer.install_codex_usage_hooks(
             source_root=source,
             codex_home=codex_home,
-            database_path=database,
+            database_path=other_database,
             python_interpreter=sys.executable,
         )
 
     assert old_script.read_bytes() == old_contents
+    assert (first.install_directory / "current").resolve() == old_release.resolve()
+    assert list((first.install_directory / "releases").iterdir()) == [old_release]
     assert first.hooks_file.read_bytes() == old_config
     assert not list(codex_home.glob(".usage-publisher.stage-*"))
     assert not list(codex_home.glob(".usage-publisher.previous-*"))
+    assert not list(first.install_directory.glob(".current.tmp-*"))
+    assert not list(first.install_directory.glob(".launch.py.tmp-*"))
+
+    still_v1 = _run_stored_command(stored_command, cwd=tmp_path)
+    assert still_v1.returncode == 0, still_v1.stderr
+    assert "marker=v1" in still_v1.stderr
+
+
+def test_failed_current_switch_rolls_back_new_release_and_preserves_v1(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _make_source_tree(tmp_path / "repo with spaces", publisher_value="v1")
+    codex_home = tmp_path / "codex home with spaces"
+    database = tmp_path / "agy db" / "token usage.db"
+    first = installer.install_codex_usage_hooks(
+        source_root=source,
+        codex_home=codex_home,
+        database_path=database,
+        python_interpreter=sys.executable,
+    )
+    old_release = first.artifact_directory
+    old_hooks = first.hooks_file.read_bytes()
+    launcher = first.install_directory / installer.LAUNCHER_NAME
+    stored_command = _publisher_commands(_read_hooks(first.hooks_file), "Stop", launcher)[0]
+
+    (source / "scripts/codex_usage_writer.py").write_text(
+        (source / "scripts/codex_usage_writer.py")
+        .read_text(encoding="utf-8")
+        .replace("'v1'", "'v2'"),
+        encoding="utf-8",
+    )
+
+    real_replace = os.replace
+
+    def fail_on_current_replace(src, dst):
+        if Path(dst) == first.install_directory / "current":
+            raise OSError("simulated current symlink replacement failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(installer.os, "replace", fail_on_current_replace)
+    with pytest.raises(OSError, match="simulated current symlink replacement failure"):
+        installer.install_codex_usage_hooks(
+            source_root=source,
+            codex_home=codex_home,
+            database_path=database,
+            python_interpreter=sys.executable,
+        )
+
+    assert (first.install_directory / "current").resolve() == old_release.resolve()
+    assert list((first.install_directory / "releases").iterdir()) == [old_release]
+    assert first.hooks_file.read_bytes() == old_hooks
+    assert not list(first.install_directory.glob(".current.tmp-*"))
+    still_v1 = _run_stored_command(stored_command, cwd=tmp_path)
+    assert still_v1.returncode == 0, still_v1.stderr
+    assert "marker=v1" in still_v1.stderr
 
 
 def test_missing_publisher_fails_without_partial_config_or_package(
@@ -439,7 +536,343 @@ def test_default_database_is_the_tool_neutral_store_path(
         python_interpreter=sys.executable,
     )
     command = _publisher_commands(
-        _read_hooks(result.hooks_file), "Stop", result.publisher_script
+        _read_hooks(result.hooks_file),
+        "Stop",
+        result.install_directory / installer.LAUNCHER_NAME,
     )[0]
     parts = shlex.split(command)
     assert parts[parts.index("--db") + 1] == str(expected.resolve())
+
+
+def test_migrates_legacy_digest_pinned_hooks_replaces_duplicates_and_preserves_config(
+    tmp_path: Path,
+) -> None:
+    source = _make_source_tree(tmp_path / "repo with spaces", publisher_value="v1")
+    codex_home = tmp_path / "codex home with spaces"
+    codex_home.mkdir()
+    database = tmp_path / "agy db" / "token usage.db"
+    venv_bin = tmp_path / "legacy venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    legacy_python = venv_bin / "python"
+    legacy_python.symlink_to(sys.executable)
+
+    install_dir = codex_home / "usage-publisher"
+    legacy_release = install_dir / "releases" / ("a" * 64)
+    (legacy_release / "scripts").mkdir(parents=True)
+    legacy_script = legacy_release / "scripts" / "codex_usage_writer.py"
+    legacy_script.write_text("# legacy\n", encoding="utf-8")
+
+    legacy_cmd = shlex.join([
+        "PYTHONDONTWRITEBYTECODE=1",
+        f"CODEX_USAGE_PUBLISHER_SHA256={'a' * 64}",
+        str(legacy_python),
+        str(legacy_script),
+        "--db",
+        str(database),
+        "--deadline-seconds",
+        "25",
+    ])
+    duplicate_legacy_cmd = shlex.join([
+        "PYTHONDONTWRITEBYTECODE=1",
+        f"CODEX_USAGE_PUBLISHER_SHA256={'b' * 64}",
+        str(legacy_python),
+        str(install_dir / "releases" / ("b" * 64) / "scripts" / "codex_usage_writer.py"),
+        "--db",
+        str(database),
+        "--deadline-seconds",
+        "25",
+    ])
+
+    hooks_file = codex_home / "hooks.json"
+    hooks_file.write_text(
+        json.dumps(
+            {
+                "custom_top": {"keep": 1},
+                "hooks": {
+                    "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "keep"}]}],
+                    "Stop": [
+                        {
+                            "matcher": "custom",
+                            "hooks": [
+                                {"type": "command", "command": legacy_cmd},
+                                {"type": "command", "command": "unrelated-stop"},
+                            ],
+                        },
+                        {"hooks": [{"type": "command", "command": duplicate_legacy_cmd}]},
+                    ],
+                },
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = installer.install_codex_usage_hooks(
+        source_root=source,
+        codex_home=codex_home,
+        database_path=database,
+    )
+
+    assert result.changed is True
+    assert result.hooks_changed is True
+    assert result.backup_file is not None
+    doc = _read_hooks(hooks_file)
+    assert doc["custom_top"] == {"keep": 1}
+    assert doc["hooks"]["PreToolUse"] == [
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": "keep"}]}
+    ]
+    assert "CODEX_USAGE_PUBLISHER_SHA256" not in hooks_file.read_text(encoding="utf-8")
+    assert any(
+        group.get("matcher") == "custom"
+        and group["hooks"] == [{"type": "command", "command": "unrelated-stop"}]
+        for group in doc["hooks"]["Stop"]
+    )
+
+    launcher = result.install_directory / installer.LAUNCHER_NAME
+    for event in installer.HOOK_EVENTS:
+        commands = _publisher_commands(doc, event, launcher)
+        assert len(commands) == 1
+        parts = shlex.split(commands[0])
+        assert parts[1] == str(Path(os.path.abspath(legacy_python)))
+        assert parts[2] == str(launcher)
+
+    executed = _run_stored_command(_publisher_commands(doc, "Stop", launcher)[0], cwd=tmp_path)
+    assert executed.returncode == 0, executed.stderr
+    assert "marker=v1" in executed.stderr
+
+
+def _make_venv_python(venv_dir: Path, name: str = "python") -> Path:
+    python_path = venv_dir / "bin" / name
+    python_path.parent.mkdir(parents=True)
+    python_path.symlink_to(sys.executable)
+    return python_path
+
+
+def test_interpreter_drift_preserves_pinned_venv_and_explicit_python_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = _make_source_tree(tmp_path / "repo with spaces", publisher_value="v1")
+    codex_home = tmp_path / "codex home with spaces"
+    database = tmp_path / "agy db" / "usage.db"
+    venv_a = _make_venv_python(tmp_path / "venv A")
+    venv_b = _make_venv_python(tmp_path / "venv B", name="my-interpreter")
+    base_args = [
+        "--repo-root", str(source),
+        "--codex-home", str(codex_home),
+        "--db", str(database),
+    ]
+
+    monkeypatch.setattr(installer.sys, "executable", str(venv_a))
+    assert installer.main(base_args) == 0
+    assert "Review and trust the exact definitions with /hooks in Codex CLI." in capsys.readouterr().out
+
+    hooks_file = codex_home / "hooks.json"
+    first_bytes = hooks_file.read_bytes()
+    launcher = codex_home / "usage-publisher" / installer.LAUNCHER_NAME
+    stop_parts = shlex.split(_publisher_commands(_read_hooks(hooks_file), "Stop", launcher)[0])
+    assert stop_parts[1] == str(Path(os.path.abspath(venv_a)))
+
+    # Simulate running CLI from another Python interpreter without --python (drift) + source update.
+    writer = source / "scripts/codex_usage_writer.py"
+    writer.write_text(
+        writer.read_text(encoding="utf-8").replace("'v1'", "'v2'"),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(installer.sys, "executable", str(venv_b))
+    assert installer.main(base_args) == 0
+    assert "Review and trust" not in capsys.readouterr().out
+    assert hooks_file.read_bytes() == first_bytes
+
+    # Explicit --python overrides the previously pinned interpreter (even with custom basename).
+    assert installer.main([*base_args, "--python", str(venv_b)]) == 0
+    assert "Review and trust the exact definitions with /hooks in Codex CLI." in capsys.readouterr().out
+    stop_parts = shlex.split(_publisher_commands(_read_hooks(hooks_file), "Stop", launcher)[0])
+    assert stop_parts[1] == str(Path(os.path.abspath(venv_b)))
+
+    # Reinstalling (with explicit --python or under drifted sys.executable) leaves a single handler and does not rewrite hooks.
+    no_op_bytes = hooks_file.read_bytes()
+    assert installer.main([*base_args, "--python", str(venv_b)]) == 0
+    reinstall_out = capsys.readouterr().out
+    assert "Review and trust" not in reinstall_out
+    assert "already up to date" in reinstall_out
+    assert hooks_file.read_bytes() == no_op_bytes
+    for event in installer.HOOK_EVENTS:
+        assert len(_publisher_commands(_read_hooks(hooks_file), event, launcher)) == 1
+
+    monkeypatch.setattr(installer.sys, "executable", str(venv_a))
+    assert installer.main(base_args) == 0
+    noop_out = capsys.readouterr().out
+    assert "Review and trust" not in noop_out
+    assert "already up to date" in noop_out
+    assert hooks_file.read_bytes() == no_op_bytes
+    for event in installer.HOOK_EVENTS:
+        assert len(_publisher_commands(_read_hooks(hooks_file), event, launcher)) == 1
+
+    # Explicit --python also replaces a custom-named pinned handler without duplicating it.
+    assert installer.main([*base_args, "--python", str(venv_a)]) == 0
+    capsys.readouterr()
+    for event in installer.HOOK_EVENTS:
+        commands = _publisher_commands(_read_hooks(hooks_file), event, launcher)
+        assert len(commands) == 1
+        assert shlex.split(commands[0])[1] == str(Path(os.path.abspath(venv_a)))
+
+
+def test_invalid_pinned_interpreter_fails_early_and_repairs_with_explicit_python(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = _make_source_tree(tmp_path / "repo with spaces", publisher_value="v1")
+    codex_home = tmp_path / "codex home with spaces"
+    database = tmp_path / "agy db" / "usage.db"
+    venv_a = _make_venv_python(tmp_path / "venv A")
+    venv_b = _make_venv_python(tmp_path / "venv B")
+    base_args = [
+        "--repo-root", str(source),
+        "--codex-home", str(codex_home),
+        "--db", str(database),
+    ]
+
+    assert installer.main([*base_args, "--python", str(venv_a)]) == 0
+    capsys.readouterr()
+
+    hooks_file = codex_home / "hooks.json"
+    install_dir = codex_home / "usage-publisher"
+    launcher = install_dir / installer.LAUNCHER_NAME
+    current_link = install_dir / "current"
+    original_hooks_bytes = hooks_file.read_bytes()
+    original_target = os.readlink(current_link)
+    original_releases = list((install_dir / "releases").iterdir())
+
+    # Break the pinned venv symlink and update source; repair must not happen silently.
+    venv_a.unlink()
+    writer = source / "scripts/codex_usage_writer.py"
+    writer.write_text(
+        writer.read_text(encoding="utf-8").replace("'v1'", "'v2'"),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(installer.sys, "executable", str(venv_b))
+
+    assert installer.main(base_args) == 1
+    assert "--python" in capsys.readouterr().err
+    assert hooks_file.read_bytes() == original_hooks_bytes
+    assert os.readlink(current_link) == original_target
+    assert list((install_dir / "releases").iterdir()) == original_releases
+    assert not list(codex_home.glob(".usage-publisher.stage-*"))
+
+    # Explicit --python repairs the pin and finishes the rollout.
+    assert installer.main([*base_args, "--python", str(venv_b)]) == 0
+    capsys.readouterr()
+    assert os.readlink(current_link) != original_target
+    stop_cmd = _publisher_commands(_read_hooks(hooks_file), "Stop", launcher)[0]
+    assert shlex.split(stop_cmd)[1] == str(Path(os.path.abspath(venv_b)))
+    executed = _run_stored_command(stop_cmd, cwd=tmp_path)
+    assert executed.returncode == 0, executed.stderr
+    assert "marker=v2" in executed.stderr
+
+
+@pytest.mark.parametrize(
+    "build_command",
+    [
+        lambda tool, launcher: f"sh -c 'true {shlex.quote(str(launcher))}'",
+        lambda tool, launcher: shlex.join([str(tool), str(launcher)]),
+        lambda tool, launcher: shlex.join([str(tool), "--target", str(launcher)]),
+        lambda tool, launcher: shlex.join([sys.executable, "-c", "pass", str(launcher)]),
+        lambda tool, launcher: shlex.join(["PYTHONDONTWRITEBYTECODE=1", str(tool), str(launcher)]),
+        lambda tool, launcher: shlex.join(["PYTHONDONTWRITEBYTECODE=1", str(tool), str(launcher), "--db", "/tmp/db"]),
+    ],
+)
+def test_unrelated_commands_mentioning_launcher_do_not_infer_pin_or_execute(
+    tmp_path: Path,
+    build_command,
+) -> None:
+    source = _make_source_tree(tmp_path / "repo")
+    codex_home = tmp_path / "codex home"
+    codex_home.mkdir()
+    database = tmp_path / "agy db" / "usage.db"
+    launcher = codex_home / "usage-publisher" / installer.LAUNCHER_NAME
+
+    marker = tmp_path / "executed.marker"
+    tool = tmp_path / "probe_tool"
+    tool.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\n", encoding="utf-8")
+    tool.chmod(0o755)
+    unrelated_command = build_command(tool, launcher)
+
+    hooks_file = codex_home / "hooks.json"
+    hooks_file.write_text(
+        json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": unrelated_command}]}]}}),
+        encoding="utf-8",
+    )
+
+    installer.install_codex_usage_hooks(
+        source_root=source,
+        codex_home=codex_home,
+        database_path=database,
+    )
+
+    assert not marker.exists()
+    stop_commands = [
+        hook["command"]
+        for group in _read_hooks(hooks_file)["hooks"]["Stop"]
+        for hook in group["hooks"]
+    ]
+    assert unrelated_command in stop_commands
+    managed = [cmd for cmd in stop_commands if cmd != unrelated_command]
+    assert len(managed) == 1
+    parts = shlex.split(managed[0])
+    assert parts[1] == str(Path(os.path.abspath(sys.executable)))
+    assert parts[2] == str(launcher)
+
+
+def test_launcher_and_installer_reject_unsafe_paths(tmp_path: Path) -> None:
+    source = _make_source_tree(tmp_path / "repo")
+    codex_home = tmp_path / "codex home"
+    database = tmp_path / "agy db" / "usage.db"
+    result = installer.install_codex_usage_hooks(
+        source_root=source,
+        codex_home=codex_home,
+        database_path=database,
+        python_interpreter=sys.executable,
+    )
+    install_dir = result.install_directory
+    launcher = install_dir / installer.LAUNCHER_NAME
+    current_link = install_dir / "current"
+
+    outside_dir = tmp_path / "outside"
+    (outside_dir / "scripts").mkdir(parents=True)
+    (outside_dir / "scripts" / "codex_usage_writer.py").write_text(
+        "raise RuntimeError('should never execute')\n", encoding="utf-8"
+    )
+    bad_named = install_dir / "releases" / "not-a-digest"
+    (bad_named / "scripts").mkdir(parents=True)
+    (bad_named / "scripts" / "codex_usage_writer.py").write_text(
+        "raise RuntimeError('should never execute')\n", encoding="utf-8"
+    )
+    two_hop = install_dir / "releases" / ("c" * 64)
+    two_hop.symlink_to(result.artifact_directory)
+
+    for target in (outside_dir, "releases/not-a-digest", f"releases/{'c' * 64}"):
+        current_link.unlink()
+        current_link.symlink_to(target)
+        proc = subprocess.run(
+            [sys.executable, str(launcher), "--db", str(database)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert proc.returncode != 0
+        assert "should never execute" not in proc.stderr
+
+    # Installer rejects non-symlink current path.
+    current_link.unlink()
+    current_link.mkdir()
+    with pytest.raises(installer.InstallError, match="non-symlink"):
+        installer.install_codex_usage_hooks(
+            source_root=source,
+            codex_home=codex_home,
+            database_path=database,
+            python_interpreter=sys.executable,
+        )

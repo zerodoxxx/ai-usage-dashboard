@@ -18,11 +18,11 @@ From the repository root, run the interactive setup and start the dashboard. Pyt
 ./launch.sh
 ```
 
-Setup creates `.venv` and installs the required packages. It offers to configure the Model Simulator using a free Artificial Analysis API key, then asks separately about installing hooks and importing local history for Codex, Claude Code, and AGY. Each prompt defaults to no. AGY hook installation replaces the existing `agy-token-tracker` entry and saves a backup. After installing Codex hooks, open `/hooks` in Codex and approve the installed definitions, then start a fresh session or reopen Codex Desktop.
+Setup creates `.venv` and installs the required packages. It offers to configure the Model Simulator using a free Artificial Analysis API key, then asks separately about installing hooks and importing local history for Codex, Claude Code, and AGY. Each prompt defaults to no. AGY hook installation replaces the existing `agy-token-tracker` entry and saves a backup. When Codex hook definitions are added or changed, review and approve the exact definitions in `/hooks` in Codex, then start a fresh session or reopen Codex Desktop.
 
 The launchers find the environment automatically, so activation and Conda are not required. On macOS, use `./launch_background.sh` to run the dashboard in the background. Both launchers synchronize dependencies when requirements change. Pass `--setup` to force a sync. For an already-running background instance, use `--restart --setup`.
 
-For manual installation or additional options, follow the steps below. Hook installers pin the interpreter and database path, so keep the environment available and re-run installers after changing either path or the writer code. Set `AI_USAGE_DB_PATH` before installation to override `~/.local/share/ai-usage/usage.db`.
+For manual installation or additional options, follow the steps below. Hook installers pin the interpreter and database path, so keep the environment available and re-run installers after changing either path (with `--python` for Codex) or the writer code. Set `AI_USAGE_DB_PATH` before installation to override `~/.local/share/ai-usage/usage.db`.
 
 ### Manual setup
 
@@ -40,7 +40,7 @@ For manual installation or additional options, follow the steps below. Hook inst
    python scripts/install_codex_usage_hooks.py
    ```
 
-   In Codex CLI, open `/hooks` and approve the exact installed definitions **after every install**. Start a fresh Codex session or reopen Codex Desktop before relying on capture. `Stop` and `SubagentStop` have a 25-second deadline. `Interrupt` and `SessionEnd` have 2.5 seconds.
+   The installer deploys frozen releases behind an atomic `current` symlink and points the hooks at the fixed `~/.codex/usage-publisher/launch.py` launcher, retaining any previously pinned Python unless you pass `--python`. One-time trust covers future installed updates when hook definitions stay the same; when hook definitions change (including first install and old-to-new migration), review and approve the exact definitions via `/hooks` in Codex CLI, then start a fresh Codex session or reopen Codex Desktop before relying on capture. `Stop` and `SubagentStop` have a 25-second deadline. `Interrupt` and `SessionEnd` have 2.5 seconds.
 
 3. Install the asynchronous Claude Code `Stop`, `SubagentStop`, and `SessionEnd` hooks:
 

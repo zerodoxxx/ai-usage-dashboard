@@ -4,6 +4,7 @@ import json
 import os
 import plistlib
 from pathlib import Path
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -47,7 +48,13 @@ def healthy(tmp_path, monkeypatch):
         stage.rename(release)
         script = release / installer.PUBLISHER_RELATIVE_PATH
         if name == "codex":
-            command = installer._hook_command(Path(sys.executable), script, db, digest)
+            publisher_dir = home / ".codex/usage-publisher"
+            launcher = publisher_dir / installer.LAUNCHER_NAME
+            launcher.write_text("import sys\n")
+            (publisher_dir / "current").symlink_to(Path("releases") / digest)
+            command = "PYTHONDONTWRITEBYTECODE=1 " + shlex.join([
+                sys.executable, str(launcher), "--db", str(db), "--deadline-seconds", "25",
+            ])
         else:
             command = installer._hook_command(Path(sys.executable), script, db)
         document = {"hooks": {event: [{"hooks": [{"type": "command", "command": command,
@@ -177,6 +184,131 @@ def test_doctor_outdated_release(healthy, monkeypatch):
     report = doctor.diagnose(home)
     assert report["exit_code"] == 2
     assert _rows(report)["codex.Stop.digest"]["status"] == "WARN"
+
+
+def test_doctor_legacy_codex_command_preserved(healthy):
+    home, db = healthy
+    digest = doctor.expected_digest(doctor.codex_installer)
+    script = home / ".codex/usage-publisher/releases" / digest / doctor.codex_installer.PUBLISHER_RELATIVE_PATH
+    legacy_cmd = (
+        f"PYTHONDONTWRITEBYTECODE=1 CODEX_USAGE_PUBLISHER_SHA256={digest} "
+        + shlex.join([sys.executable, str(script), "--db", str(db), "--deadline-seconds", "25"])
+    )
+    for event in doctor.codex_installer.HOOK_EVENTS:
+        _change_hook(home, "codex", event, "command", legacy_cmd)
+    report = doctor.diagnose(home)
+    rows = _rows(report)
+    assert report["exit_code"] == 0
+    assert rows["codex.Stop.release"]["status"] == "OK"
+    assert rows["codex.Stop.pinned_digest"]["status"] == "OK"
+    assert "codex.Stop.launcher" not in rows
+    assert "codex.Stop.current" not in rows
+
+    _change_hook(home, "codex", "Stop", "command", shlex.join([sys.executable, str(script), "--db", str(db)]))
+    broken = _rows(doctor.diagnose(home))
+    assert broken["codex.Stop.pinned_digest"]["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("mode", ["missing", "not_symlink", "dangling", "outside", "releases_root", "too_deep"])
+def test_doctor_bad_current_pointer(healthy, tmp_path, mode):
+    home, _ = healthy
+    publisher_dir = home / ".codex/usage-publisher"
+    current = publisher_dir / "current"
+    target = current.resolve()
+    current.unlink()
+    if mode == "not_symlink":
+        current.mkdir()
+    elif mode == "dangling":
+        current.symlink_to(Path("releases/does-not-exist"))
+    elif mode == "outside":
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        current.symlink_to(outside)
+    elif mode == "releases_root":
+        current.symlink_to("releases")
+    elif mode == "too_deep":
+        current.symlink_to(target / "scripts")
+    report = doctor.diagnose(home)
+    rows = _rows(report)
+    assert report["exit_code"] == 1
+    assert rows["codex.Stop.current"]["status"] == "FAIL"
+    assert rows["codex.Stop.release"]["status"] == "FAIL"
+    assert rows["codex.Stop.digest"]["status"] == "FAIL"
+
+
+def test_doctor_ignores_unrelated_launch_py_hooks_and_accepts_normalized_launcher(healthy, monkeypatch):
+    home, db = healthy
+    publisher_dir = home / ".codex/usage-publisher"
+    path = home / ".codex/hooks.json"
+    config = json.loads(path.read_text())
+    config["hooks"]["Stop"][0]["hooks"].extend([
+        {"type": "command", "command": f"{sys.executable} /other/{doctor.codex_installer.LAUNCHER_NAME}", "async": True},
+        {"type": "command", "command": f"{sys.executable} ~/other/{doctor.codex_installer.LAUNCHER_NAME}", "async": True},
+    ])
+    config["hooks"]["Stop"].append(
+        {"hooks": [{"type": "command", "command": f"{sys.executable} {doctor.codex_installer.LAUNCHER_NAME}", "async": True}]},
+    )
+    path.write_text(json.dumps(config))
+
+    monkeypatch.chdir(publisher_dir)
+    report = doctor.diagnose(home)
+    rows = _rows(report)
+    assert report["exit_code"] == 0
+    assert rows["codex.Stop.present"]["detail"] == "1 usage hooks"
+    assert rows["codex.Stop.launcher"]["status"] == "OK"
+    assert not any(key.startswith("codex.Stop.0.") for key in rows)
+
+    normalized = f"~/.codex/usage-publisher/../usage-publisher/{doctor.codex_installer.LAUNCHER_NAME}"
+    _change_hook(home, "codex", "Stop", "command", shlex.join([sys.executable, normalized, "--db", str(db)]))
+    report = doctor.diagnose(home)
+    rows = _rows(report)
+    assert report["exit_code"] == 0
+    assert rows["codex.Stop.launcher"]["status"] == "OK"
+
+
+def test_doctor_bad_launcher_and_release_hash(healthy):
+    home, db = healthy
+    publisher_dir = home / ".codex/usage-publisher"
+    launcher = publisher_dir / doctor.codex_installer.LAUNCHER_NAME
+
+    wrong = home / ".codex/other" / launcher.name
+    wrong.parent.mkdir()
+    wrong.write_text("import sys\n")
+    _change_hook(home, "codex", "Stop", "command", shlex.join([sys.executable, str(wrong), "--db", str(db)]))
+    only_wrong = _rows(doctor.diagnose(home))
+    assert only_wrong["codex.Stop.present"]["status"] == "FAIL"
+    assert "codex.Stop.launcher" not in only_wrong
+
+    _change_hook(home, "codex", "Stop", "command", shlex.join([sys.executable, str(launcher), "--db", str(db)]))
+    launcher.write_text("def broken(:\n")
+    assert _rows(doctor.diagnose(home))["codex.Stop.launcher"]["status"] == "FAIL"
+
+    launcher.write_text("   \n")
+    assert _rows(doctor.diagnose(home))["codex.Stop.launcher"]["status"] == "FAIL"
+
+    launcher.unlink()
+    assert _rows(doctor.diagnose(home))["codex.Stop.launcher"]["status"] == "FAIL"
+
+    launcher.symlink_to(wrong)
+    assert _rows(doctor.diagnose(home))["codex.Stop.launcher"]["status"] == "FAIL"
+
+    launcher.unlink()
+    launcher.write_text("import sys\n")
+    current = publisher_dir / "current"
+    bad_release = publisher_dir / "releases/bad-digest-dir"
+    current.resolve().rename(bad_release)
+    current.unlink()
+    current.symlink_to(Path("releases") / bad_release.name)
+    rows = _rows(doctor.diagnose(home))
+    assert rows["codex.Stop.current"]["status"] == "OK"
+    assert rows["codex.Stop.release"]["status"] == "FAIL"
+
+    real_publisher = home / ".codex/real-usage-publisher"
+    publisher_dir.rename(real_publisher)
+    publisher_dir.symlink_to(real_publisher)
+    symlinked_dir = _rows(doctor.diagnose(home))
+    assert symlinked_dir["codex.Stop.launcher"]["status"] == "FAIL"
+    assert symlinked_dir["codex.Stop.current"]["status"] == "FAIL"
 
 
 def test_doctor_agy_environment_override(healthy, monkeypatch):
