@@ -161,6 +161,45 @@ def _option(parts: list[str], name: str) -> str | None:
     return None
 
 
+def _check_interpreter(
+    label: str,
+    interpreter: str,
+    home: Path,
+    verify_codex_python: bool,
+    add,
+    ok,
+) -> None:
+    """Verify the hook interpreter exists, is executable, and matches pinned Python for Codex."""
+    try:
+        located = shutil.which(interpreter) if "/" not in interpreter else interpreter
+        executable = _path(located, home) if located else None
+        is_executable = bool(executable and executable.is_file() and os.access(executable, os.X_OK))
+    except (OSError, RuntimeError, ValueError):
+        executable = None
+        is_executable = False
+    if not is_executable or not verify_codex_python:
+        ok(label + ".interpreter", is_executable, interpreter)
+        return
+    try:
+        same_python = bool(sys.executable) and os.path.samefile(executable, sys.executable)
+    except OSError as exc:
+        add(
+            label + ".interpreter",
+            "WARN",
+            f"unverified ({exc}): {interpreter}; run doctor with the trusted pinned Python",
+        )
+        return
+    if same_python:
+        add(label + ".interpreter", "OK", interpreter)
+        return
+    pinned = sys.executable or "current Python"
+    add(
+        label + ".interpreter",
+        "WARN",
+        f"unverified ({interpreter} differs from {pinned}); run doctor with the trusted pinned Python",
+    )
+
+
 def diagnose(home: Path | None = None) -> dict:
     home = (home or Path.home()).expanduser().resolve()
     configured = os.environ.get("AI_USAGE_DB_PATH")
@@ -249,11 +288,13 @@ def diagnose(home: Path | None = None) -> dict:
         except OSError as exc:
             add(f"{name}.repo_digest", "FAIL", str(exc))
             wanted_digest = None
-        expected_launcher = (
-            _expand(config.parent / "usage-publisher" / codex_installer.LAUNCHER_NAME, home)
-            if name == "codex"
-            else None
-        )
+        expected_launcher = None
+        if name == "codex":
+            try:
+                codex_home = config.parent.resolve()
+            except (OSError, RuntimeError):
+                codex_home = _expand(config.parent, home)
+            expected_launcher = codex_home / "usage-publisher" / codex_installer.LAUNCHER_NAME
         hooks = document.get("hooks", {}) if document else {}
         if not isinstance(hooks, dict):
             add(f"{name}.hooks", "FAIL", "hooks must be an object")
@@ -298,9 +339,7 @@ def diagnose(home: Path | None = None) -> dict:
                 # Codex kills async hook children; Claude Code runs them to completion.
                 is_async = handler.get("async", False)
                 ok(label + ".sync", name != "codex" or is_async is False, f"async={is_async}")
-                located = shutil.which(interpreter) if "/" not in interpreter else interpreter
-                executable = _path(located, home) if located else None
-                ok(label + ".interpreter", bool(executable and executable.is_file() and os.access(executable, os.X_OK)), interpreter)
+                _check_interpreter(label, interpreter, home, name == "codex", add, ok)
                 if is_launcher:
                     release = _check_stable_launcher(label, script_part, expected_launcher, ok)
                     script = (release / installer.PUBLISHER_RELATIVE_PATH) if release is not None else None

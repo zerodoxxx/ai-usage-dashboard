@@ -513,3 +513,141 @@ def test_doctor_uses_actual_codex_interpreter_position(healthy):
     rows = _rows(report)
     assert report["exit_code"] == 0
     assert rows["codex.Stop.interpreter"]["status"] == "OK"
+
+
+def test_doctor_symlinked_codex_dir_accepts_canonical_and_rejects_symlinked_publisher(healthy, tmp_path):
+    home, db = healthy
+    real_home = tmp_path / "real-home"
+    real_home.mkdir()
+    real_codex = real_home / ".codex"
+    (home / ".codex").rename(real_codex)
+    (home / ".codex").symlink_to(real_codex)
+
+    canonical_launcher = real_codex / "usage-publisher" / doctor.codex_installer.LAUNCHER_NAME
+    cmd = "PYTHONDONTWRITEBYTECODE=1 " + shlex.join([
+        sys.executable, str(canonical_launcher), "--db", str(db), "--deadline-seconds", "25",
+    ])
+    for event in doctor.codex_installer.HOOK_EVENTS:
+        _change_hook(home, "codex", event, "command", cmd)
+
+    report = doctor.diagnose(home)
+    rows = _rows(report)
+    assert report["exit_code"] == 0
+    assert rows["codex.Stop.launcher"]["status"] == "OK"
+    assert rows["codex.Stop.current"]["status"] == "OK"
+    assert rows["codex.Stop.release"]["status"] == "OK"
+    assert rows["codex.Stop.digest"]["status"] == "OK"
+    assert rows["codex.Stop.interpreter"]["status"] == "OK"
+
+    publisher_dir = real_codex / "usage-publisher"
+    real_publisher = real_codex / "real-usage-publisher"
+    publisher_dir.rename(real_publisher)
+    publisher_dir.symlink_to(real_publisher)
+    bad_rows = _rows(doctor.diagnose(home))
+    assert bad_rows["codex.Stop.launcher"]["status"] == "FAIL"
+    assert bad_rows["codex.Stop.current"]["status"] == "FAIL"
+
+
+def test_doctor_unverified_codex_interpreter_warns_without_executing(healthy, tmp_path):
+    home, db = healthy
+    launcher = home / ".codex/usage-publisher" / doctor.codex_installer.LAUNCHER_NAME
+    marker = tmp_path / "executed.marker"
+    fake_exec = tmp_path / "fake-python"
+    fake_exec.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\n", encoding="utf-8")
+    fake_exec.chmod(0o755)
+
+    candidates = [fake_exec]
+    if Path("/usr/bin/true").exists():
+        candidates.append(Path("/usr/bin/true"))
+    for candidate in candidates:
+        cmd = "PYTHONDONTWRITEBYTECODE=1 " + shlex.join([
+            str(candidate), str(launcher), "--db", str(db), "--deadline-seconds", "25",
+        ])
+        _change_hook(home, "codex", "Stop", "command", cmd)
+        report = doctor.diagnose(home)
+        row = _rows(report)["codex.Stop.interpreter"]
+        assert report["exit_code"] == 2
+        assert row["status"] == "WARN"
+        assert "unverified" in row["detail"].lower()
+        assert "trusted pinned python" in row["detail"].lower()
+    assert not marker.exists()
+
+    # Non-executable Codex interpreter remains FAIL.
+    fake_exec.chmod(0o644)
+    _change_hook(
+        home,
+        "codex",
+        "Stop",
+        "command",
+        "PYTHONDONTWRITEBYTECODE=1 " + shlex.join([
+            str(fake_exec), str(launcher), "--db", str(db), "--deadline-seconds", "25",
+        ]),
+    )
+    failed = doctor.diagnose(home)
+    assert failed["exit_code"] == 1
+    assert _rows(failed)["codex.Stop.interpreter"]["status"] == "FAIL"
+
+    # Other providers keep executable-only interpreter checks.
+    fake_exec.chmod(0o755)
+    _change_hook(home, "codex", "Stop", "command", "PYTHONDONTWRITEBYTECODE=1 " + shlex.join([
+        sys.executable, str(launcher), "--db", str(db), "--deadline-seconds", "25",
+    ]))
+    claude_cfg = home / ".claude/settings.json"
+    claude_doc = json.loads(claude_cfg.read_text())
+    claude_cmd = claude_doc["hooks"]["Stop"][0]["hooks"][0]["command"].replace(sys.executable, str(fake_exec))
+    _change_hook(home, "claude", "Stop", "command", claude_cmd)
+    claude_report = doctor.diagnose(home)
+    assert claude_report["exit_code"] == 0
+    assert _rows(claude_report)["claude.Stop.interpreter"]["status"] == "OK"
+    assert not marker.exists()
+
+
+def test_doctor_codex_interpreter_aliases_and_fs_errors(healthy, tmp_path, monkeypatch):
+    home, db = healthy
+    launcher = home / ".codex/usage-publisher" / doctor.codex_installer.LAUNCHER_NAME
+
+    custom_alias = tmp_path / "custom-runner"
+    custom_alias.symlink_to(sys.executable)
+    _change_hook(
+        home,
+        "codex",
+        "Stop",
+        "command",
+        "PYTHONDONTWRITEBYTECODE=1 " + shlex.join([
+            str(custom_alias), str(launcher), "--db", str(db), "--deadline-seconds", "25",
+        ]),
+    )
+    report = doctor.diagnose(home)
+    assert report["exit_code"] == 0
+    assert _rows(report)["codex.Stop.interpreter"]["status"] == "OK"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python").symlink_to(sys.executable)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    _change_hook(home, "codex", "Stop", "command", shlex.join(["python", str(launcher), "--db", str(db)]))
+    report = doctor.diagnose(home)
+    assert report["exit_code"] == 0
+    assert _rows(report)["codex.Stop.interpreter"]["status"] == "OK"
+
+    pinned = tmp_path / "pinned-python"
+    pinned.write_text("#!/bin/sh\n", encoding="utf-8")
+    pinned.chmod(0o755)
+    hardlink = tmp_path / "hardlink-alias"
+    os.link(pinned, hardlink)
+    monkeypatch.setattr(sys, "executable", str(pinned))
+    hardlink_cmd = "PYTHONDONTWRITEBYTECODE=1 " + shlex.join([
+        str(hardlink), str(launcher), "--db", str(db), "--deadline-seconds", "25",
+    ])
+    for event in doctor.codex_installer.HOOK_EVENTS:
+        _change_hook(home, "codex", event, "command", hardlink_cmd)
+    report = doctor.diagnose(home)
+    assert report["exit_code"] == 0
+    assert _rows(report)["codex.Stop.interpreter"]["status"] == "OK"
+
+    monkeypatch.setattr(doctor.os.path, "samefile", lambda *a, **kw: (_ for _ in ()).throw(OSError("stat failed")))
+    report = doctor.diagnose(home)
+    row = _rows(report)["codex.Stop.interpreter"]
+    assert report["exit_code"] == 2
+    assert row["status"] == "WARN"
+    assert "unverified" in row["detail"].lower()

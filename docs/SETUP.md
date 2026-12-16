@@ -81,7 +81,7 @@ For manual installation or additional options, follow the steps below. Hook inst
    python scripts/doctor.py
    ```
 
-   Review failures and warnings, including stale captures or deployed writers that differ from this checkout. Doctor cannot approve Codex hooks; use `/hooks` for that.
+   Review failures and warnings, including stale captures or deployed writers that differ from this checkout. If the Codex interpreter is marked unverified, confirm the path independently and run `scripts/doctor.py` with the trusted Python you selected for the hooks. Doctor checks file identity without running the configured executable. Use `/hooks` in Codex to approve hook definitions.
 
 8. Optionally enable 15-day Codex retention on macOS. **This deletes transcripts and removes the ability to resume those conversations.** Usage rows remain in SQLite. Deletion requires Codex to be closed, independently verified capture, and a fresh verified backup (install with `--no-backup` to skip the backup). Preview first:
 
