@@ -50,7 +50,7 @@ def healthy(tmp_path, monkeypatch):
         if name == "codex":
             publisher_dir = home / ".codex/usage-publisher"
             launcher = publisher_dir / installer.LAUNCHER_NAME
-            launcher.write_text("import sys\n")
+            launcher.write_bytes(installer._LAUNCHER_SOURCE.encode("utf-8"))
             (publisher_dir / "current").symlink_to(Path("releases") / digest)
             command = "PYTHONDONTWRITEBYTECODE=1 " + shlex.join([
                 sys.executable, str(launcher), "--db", str(db), "--deadline-seconds", "25",
@@ -209,7 +209,21 @@ def test_doctor_legacy_codex_command_preserved(healthy):
     assert broken["codex.Stop.pinned_digest"]["status"] == "FAIL"
 
 
-@pytest.mark.parametrize("mode", ["missing", "not_symlink", "dangling", "outside", "releases_root", "too_deep"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "missing",
+        "not_symlink",
+        "dangling",
+        "outside",
+        "releases_root",
+        "too_deep",
+        "absolute",
+        "dot_relative",
+        "indirect",
+        "non_hex",
+    ],
+)
 def test_doctor_bad_current_pointer(healthy, tmp_path, mode):
     home, _ = healthy
     publisher_dir = home / ".codex/usage-publisher"
@@ -228,6 +242,19 @@ def test_doctor_bad_current_pointer(healthy, tmp_path, mode):
         current.symlink_to("releases")
     elif mode == "too_deep":
         current.symlink_to(target / "scripts")
+    elif mode == "absolute":
+        current.symlink_to(target)
+    elif mode == "dot_relative":
+        current.symlink_to(f"./releases/{target.name}")
+    elif mode == "indirect":
+        alias_name = "a" * 64 if target.name != "a" * 64 else "b" * 64
+        alias = publisher_dir / "releases" / alias_name
+        alias.symlink_to(target)
+        current.symlink_to(Path("releases") / alias_name)
+    elif mode == "non_hex":
+        bad_dir = publisher_dir / "releases/not-a-digest"
+        target.rename(bad_dir)
+        current.symlink_to(Path("releases") / bad_dir.name)
     report = doctor.diagnose(home)
     rows = _rows(report)
     assert report["exit_code"] == 1
@@ -294,8 +321,12 @@ def test_doctor_bad_launcher_and_release_hash(healthy):
 
     launcher.unlink()
     launcher.write_text("import sys\n")
+    assert _rows(doctor.diagnose(home))["codex.Stop.launcher"]["status"] == "FAIL"
+
+    launcher.write_bytes(doctor.codex_installer._LAUNCHER_SOURCE.encode("utf-8"))
     current = publisher_dir / "current"
-    bad_release = publisher_dir / "releases/bad-digest-dir"
+    bad_name = "0" * 64 if current.resolve().name != "0" * 64 else "1" * 64
+    bad_release = publisher_dir / "releases" / bad_name
     current.resolve().rename(bad_release)
     current.unlink()
     current.symlink_to(Path("releases") / bad_release.name)
@@ -389,3 +420,96 @@ def test_doctor_nonzero_launchctl_means_not_loaded(healthy, monkeypatch):
     report = doctor.diagnose(home)
     assert report["exit_code"] == 2
     assert _rows(report)["retention.loaded"]["detail"] == "not loaded"
+
+
+def test_doctor_healthy_launcher_executes_stub_writer(healthy, tmp_path):
+    home, db = healthy
+    publisher_dir = home / ".codex/usage-publisher"
+    stage = tmp_path / "stub-release"
+    writer = stage / doctor.codex_installer.PUBLISHER_RELATIVE_PATH
+    writer.parent.mkdir(parents=True)
+    writer.write_text(
+        "import json, sys\n"
+        "print(json.dumps({'stub': True, 'argv': sys.argv[1:]}))\n",
+        encoding="utf-8",
+    )
+    stub_digest = doctor.codex_installer._artifact_digest(stage)
+    stub_release = publisher_dir / "releases" / stub_digest
+    stage.rename(stub_release)
+    current = publisher_dir / "current"
+    current.unlink()
+    current.symlink_to(Path("releases") / stub_digest)
+
+    rows = _rows(doctor.diagnose(home))
+    assert rows["codex.Stop.launcher"]["status"] == "OK"
+    assert rows["codex.Stop.current"]["status"] == "OK"
+    assert rows["codex.Stop.release"]["status"] == "OK"
+
+    hooks_doc = json.loads((home / ".codex/hooks.json").read_text())
+    stop_command = hooks_doc["hooks"]["Stop"][0]["hooks"][0]["command"]
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", stop_command],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    stdout, stderr = proc.communicate(timeout=10)
+    assert proc.returncode == 0, stderr
+    assert json.loads(stdout) == {
+        "stub": True,
+        "argv": ["--db", str(db), "--deadline-seconds", "25"],
+    }
+
+
+@pytest.mark.parametrize(
+    "build_command",
+    [
+        lambda launcher, writer, db: shlex.join([sys.executable, "-c", "pass", str(launcher), "--db", str(db)]),
+        lambda launcher, writer, db: shlex.join([sys.executable, "-c", "pass", str(writer), "--db", str(db)]),
+        lambda launcher, writer, db: f"sh -c 'true {shlex.quote(str(launcher))} --db {shlex.quote(str(db))}'",
+        lambda launcher, writer, db: shlex.join(["sh", "-c", "true", str(launcher), "--db", str(db)]),
+        lambda launcher, writer, db: shlex.join([sys.executable, "-u", str(launcher), "--db", str(db)]),
+    ],
+)
+def test_doctor_rejects_masquerading_codex_hooks(healthy, build_command):
+    home, db = healthy
+    publisher_dir = home / ".codex/usage-publisher"
+    launcher = publisher_dir / doctor.codex_installer.LAUNCHER_NAME
+    writer = (publisher_dir / "current").resolve() / doctor.codex_installer.PUBLISHER_RELATIVE_PATH
+    _change_hook(home, "codex", "Stop", "command", build_command(launcher, writer, db))
+    report = doctor.diagnose(home)
+    rows = _rows(report)
+    assert report["exit_code"] == 1
+    assert rows["codex.Stop.present"]["status"] == "FAIL"
+    assert "codex.Stop.launcher" not in rows
+
+
+def test_doctor_uses_actual_codex_interpreter_position(healthy):
+    home, db = healthy
+    launcher = home / ".codex/usage-publisher" / doctor.codex_installer.LAUNCHER_NAME
+    missing = home / "python-missing"
+
+    _change_hook(
+        home,
+        "codex",
+        "Stop",
+        "command",
+        "env FOO=bar " + shlex.join([str(missing), str(launcher), "--db", str(db)]),
+    )
+    rows = _rows(doctor.diagnose(home))
+    assert rows["codex.Stop.present"]["status"] == "OK"
+    assert rows["codex.Stop.interpreter"]["status"] == "FAIL"
+    assert rows["codex.Stop.interpreter"]["detail"] == str(missing)
+
+    _change_hook(
+        home,
+        "codex",
+        "Stop",
+        "command",
+        "env FOO=bar " + shlex.join([sys.executable, str(launcher), "--db", str(db)]),
+    )
+    report = doctor.diagnose(home)
+    rows = _rows(report)
+    assert report["exit_code"] == 0
+    assert rows["codex.Stop.interpreter"]["status"] == "OK"
