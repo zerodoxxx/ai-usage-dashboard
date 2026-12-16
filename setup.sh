@@ -35,7 +35,6 @@ echo
 echo "Hook installation changes the configuration of each selected tool."
 if ask_yes_no "Install Codex usage hooks?"; then
   "$PYTHON" scripts/install_codex_usage_hooks.py
-  echo "In Codex CLI, open /hooks and approve the installed definitions. Start a fresh Codex session or reopen Codex Desktop before relying on capture."
 fi
 if ask_yes_no "Install Claude Code usage hooks?"; then
   "$PYTHON" scripts/install_claude_usage_hooks.py

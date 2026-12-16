@@ -92,7 +92,7 @@ Use Python 3.12 or newer and run these from the repository root.
 
 Setup creates a local `.venv`, installs the required packages, and offers to configure the Model Simulator with a free Artificial Analysis API key. It also asks separately whether to install hooks and import local history for Codex, Claude Code, and AGY. Each choice defaults to no.
 
-After every Codex hook install, open `/hooks` in Codex and approve the new definitions. Then start a fresh session or reopen Codex Desktop. On macOS, `./launch_background.sh` starts the dashboard in the background.
+When Codex hook definitions change (including first install and old-to-new migration), review and approve the exact definitions via `/hooks` in Codex, then start a fresh session or reopen Codex Desktop. One-time trust covers future installed updates to the fixed `~/.codex/usage-publisher/launch.py` launcher unless the hook definitions themselves change. On macOS, `./launch_background.sh` starts the dashboard in the background.
 
 The dashboard runs at http://127.0.0.1:8765.
 

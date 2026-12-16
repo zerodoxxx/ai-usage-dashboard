@@ -27,9 +27,9 @@ Provider keys are `codex`, `claude-code`, and `antigravity`. Codex and Claude da
 
 ### Codex
 
-`scripts/codex_usage_writer.py` imports the Codex parser to read the transcript named by a hook payload and matching thread metadata. `SubagentStop` uses the agent's ID and transcript. The installer configures synchronous hooks with a 25-second deadline for `Stop` and `SubagentStop`, and a 2.5-second deadline for `Interrupt` and `SessionEnd`. `SessionEnd` gives Codex another chance to publish usage when a root session closes gracefully after a failed turn.
+`scripts/codex_usage_writer.py` imports the Codex parser to read the transcript named by a hook payload and matching thread metadata. `SubagentStop` uses the agent's ID and transcript. The installer deploys frozen releases under `~/.codex/usage-publisher/`, updates an atomic `current` symlink, and points synchronous hooks (`Stop` and `SubagentStop` with a 25-second deadline; `Interrupt` and `SessionEnd` with 2.5 seconds) at the fixed `~/.codex/usage-publisher/launch.py` entrypoint, retaining the pinned Python unless `--python` is explicitly passed. `SessionEnd` gives Codex another chance to publish usage when a root session closes gracefully after a failed turn.
 
-Approve the exact definitions through `/hooks` in Codex after every installation. Start a fresh session or reopen Desktop to use them. A deadline expiry can leave capture incomplete; a later stop can capture the updated transcript. Hook failures are nonfatal and diagnostics go to stderr.
+Because the hook command stays fixed across code updates, one-time trust covers future installed updates unless the hook definitions change. Review and approve the exact definitions through `/hooks` in Codex whenever definitions are added or changed (including first install and old-to-new migration), then start a fresh session or reopen Desktop to use them. A deadline expiry can leave capture incomplete; a later stop can capture the updated transcript. Hook failures are nonfatal and diagnostics go to stderr.
 
 ```bash
 python scripts/codex_usage_writer.py --backfill

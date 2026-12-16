@@ -18,11 +18,11 @@ From the repository root, run the interactive setup and start the dashboard. Pyt
 ./launch.sh
 ```
 
-Setup creates `.venv` and installs the required packages. It offers to configure the Model Simulator using a free Artificial Analysis API key, then asks separately about installing hooks and importing local history for Codex, Claude Code, and AGY. Each prompt defaults to no. AGY hook installation replaces the existing `agy-token-tracker` entry and saves a backup. After installing Codex hooks, open `/hooks` in Codex and approve the installed definitions, then start a fresh session or reopen Codex Desktop.
+Setup creates `.venv` and installs the required packages. It offers to configure the Model Simulator using a free Artificial Analysis API key, then asks separately about installing hooks and importing local history for Codex, Claude Code, and AGY. Each prompt defaults to no. AGY hook installation replaces the existing `agy-token-tracker` entry and saves a backup. When Codex hook definitions are added or changed, review and approve the exact definitions in `/hooks` in Codex, then start a fresh session or reopen Codex Desktop.
 
 The launchers find the environment automatically, so activation and Conda are not required. On macOS, use `./launch_background.sh` to run the dashboard in the background. Both launchers synchronize dependencies when requirements change. Pass `--setup` to force a sync. For an already-running background instance, use `--restart --setup`.
 
-For manual installation or additional options, follow the steps below. Hook installers pin the interpreter and database path, so keep the environment available and re-run installers after changing either path or the writer code. Set `AI_USAGE_DB_PATH` before installation to override `~/.local/share/ai-usage/usage.db`.
+For manual installation or additional options, follow the steps below. Hook installers pin the interpreter and database path, so keep the environment available and re-run installers after changing either path (with `--python` for Codex) or the writer code. Set `AI_USAGE_DB_PATH` before installation to override `~/.local/share/ai-usage/usage.db`.
 
 ### Manual setup
 
@@ -40,7 +40,9 @@ For manual installation or additional options, follow the steps below. Hook inst
    python scripts/install_codex_usage_hooks.py
    ```
 
-   In Codex CLI, open `/hooks` and approve the exact installed definitions **after every install**. Start a fresh Codex session or reopen Codex Desktop before relying on capture. `Stop` and `SubagentStop` have a 25-second deadline. `Interrupt` and `SessionEnd` have 2.5 seconds.
+   The installer points the hooks at a fixed `~/.codex/usage-publisher/launch.py` launcher and switches frozen releases through an atomic `current` symlink. If the pinned Python is missing or points to a different executable from the one running the installer, the installer stops. Rerun it with `--python /path/to/trusted/python` to confirm the interpreter you want.
+
+   Review the hooks in `/hooks` on first install, when migrating from versioned commands, or whenever the definitions change. Then start a fresh Codex session or reopen Codex Desktop. Approval covers future installed updates while the definitions stay the same. `Stop` and `SubagentStop` have a 25-second deadline. `Interrupt` and `SessionEnd` have 2.5 seconds.
 
 3. Install the asynchronous Claude Code `Stop`, `SubagentStop`, and `SessionEnd` hooks:
 
@@ -79,7 +81,7 @@ For manual installation or additional options, follow the steps below. Hook inst
    python scripts/doctor.py
    ```
 
-   Review failures and warnings, including stale captures or deployed writers that differ from this checkout. Doctor cannot approve Codex hooks; use `/hooks` for that.
+   Review failures and warnings, including stale captures or deployed writers that differ from this checkout. If the Codex interpreter is marked unverified, confirm the path independently and run `scripts/doctor.py` with the trusted Python you selected for the hooks. Doctor checks file identity without running the configured executable. Use `/hooks` in Codex to approve hook definitions.
 
 8. Optionally enable 15-day Codex retention on macOS. **This deletes transcripts and removes the ability to resume those conversations.** Usage rows remain in SQLite. Deletion requires Codex to be closed, independently verified capture, and a fresh verified backup (install with `--no-backup` to skip the backup). Preview first:
 
