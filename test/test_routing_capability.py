@@ -232,3 +232,22 @@ def test_empty_route_reports_the_sources_own_exclusion_reason(snapshot):
     assert result["status"] == "partial"
     assert assessment["coverage"] == {"partial": True, "excluded": True, "routed": False}
     assert assessment["reason"] == "unknown_lineage"
+
+
+def test_codex_fast_capability_uses_fast_api_baseline(tmp_path):
+    path = tmp_path / 'capabilities.json'
+    rows = [dict(provider='openai', model=model, effort='high', intelligence=50,
+                 frontiercode=40, terminalbench=60, cost_per_task=cost)
+            for model, cost in [('gpt-6-luna', 1), ('gpt-6-astra', 2)]]
+    path.write_text(json.dumps(dict(date='2026-12-01', source='synthetic',
+        versions=dict(intelligence='5.0.2', frontiercode='2.0', terminalbench='4.1'),
+        units='percentage_points', rows=rows)))
+    path.chmod(0o600)
+    capability = CapabilityRequest(load_snapshot(path), 'high', 'high', 0.6)
+    event = dict(model='gpt-6-luna', input_tokens=1_000_000, output_tokens=0,
+                 metadata={'service_tier': 'priority'})
+    row = dict(id='fast', tool='codex', model='gpt-6-luna', uncached_input=1_000_000,
+               total_tokens=1_000_000, call_count=1, usage_events=[event])
+    result = simulate_model_routing([row], source_model='gpt-6-luna',
+                                    destination_model='gpt-6-astra', capability=capability)
+    assert result['assessment']['baseline_cost_usd'] == pytest.approx(0.2)

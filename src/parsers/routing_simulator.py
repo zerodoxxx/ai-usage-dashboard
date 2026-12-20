@@ -259,6 +259,7 @@ class _Contribution:
     cost_available: bool | None
     pricing_status: str | None
     cost_source: str | None
+    service_tier: str | None = None
     explicit_session_count: int = 0
     assessment_raw_model: str | None = None
 
@@ -279,6 +280,7 @@ def _make_contribution(
     cost_available: bool | None,
     pricing_status: str | None,
     cost_source: str | None,
+    service_tier: str | None = None,
     explicit_session_count: int = 0,
     assessment_raw_model: str | None = None,
 ) -> _Contribution:
@@ -304,6 +306,7 @@ def _make_contribution(
         cost_available=cost_available,
         pricing_status=pricing_status,
         cost_source=cost_source,
+        service_tier=service_tier,
         explicit_session_count=explicit_session_count,
         assessment_raw_model=assessment_raw_model,
     )
@@ -539,6 +542,9 @@ def _extract_session_contributions(
 
             ev_raw_model = _opt_str(event.get("model"))
             ev_has_model = bool(ev_raw_model and ev_raw_model.strip())
+            metadata = event.get("metadata")
+            tier = metadata.get("service_tier") if isinstance(metadata, Mapping) else None
+            is_codex = str(session.get("tool") or session.get("provider") or "").strip().lower() == "codex"
 
             contributions.append(_make_contribution(
                 index,
@@ -560,6 +566,7 @@ def _extract_session_contributions(
                 cost_available=_opt_bool(event.get("cost_available")),
                 pricing_status=ev_pricing_status,
                 cost_source=ev_cost_source,
+                service_tier=tier if is_codex and tier in ("priority", "fast", "default") else None,
             ))
 
         residual_tokens: TokenTuple = tuple(  # type: ignore[assignment]
@@ -761,12 +768,13 @@ def _price_contribution(
         item.uncached_input,
         item.cached_input,
         item.output,
-        provider=target.provider,
+        provider="codex" if item.service_tier and target.provider in ("openai", "codex") else target.provider,
         cache_write=item.cache_write,
         cache_write_5m=item.cache_write_5m,
         cache_write_1h=item.cache_write_1h,
         timestamp=item.timestamp,
         catalog=active_catalog,
+        service_tier=item.service_tier,
     )
     if priced.get("status") != "known" or priced.get("cost_cached_usd") is None:
         return False, 0.0, 0.0, 0.0

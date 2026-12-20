@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import json
 
 import pytest
 
@@ -42,3 +43,66 @@ def test_unsupported_tier_is_not_persisted(tmp_path, provider, tier):
     path = tmp_path / "usage.db"
     write_usage_sessions(provider, [_session(provider, tier)], path)
     assert "service_tier" not in read_usage_sessions(provider, path)[0].events[0].metadata
+
+
+@pytest.mark.parametrize("field", ["input_tokens", "cached_input_tokens", "output_tokens",
+                                   "cache_write_tokens", "cache_write_5m_tokens",
+                                   "cache_write_1h_tokens", "reasoning_output_tokens", "total_tokens", "model"])
+def test_unknown_replay_does_not_inherit_tier_after_event_changes(tmp_path, field):
+    path = tmp_path / "usage.db"
+    write_usage_sessions("codex", [_session("codex", "priority", revision=1)], path)
+    updated = _session("codex", revision=2)
+    event = updated.events[0]
+    if field == "model":
+        event.model = "gpt-6.1-terra"
+    else:
+        setattr(event.usage, field, getattr(event.usage, field) + 1)
+    write_usage_sessions("codex", [updated], path)
+    assert "service_tier" not in read_usage_sessions("codex", path)[0].events[0].metadata
+
+
+def test_explicit_tier_invalidation_survives_unchanged_tokens(tmp_path):
+    path = tmp_path / "usage.db"
+    write_usage_sessions("codex", [_session("codex", "priority", revision=1)], path)
+    updated = _session("codex", revision=2)
+    updated.events[0].metadata["_clear_service_tier"] = True
+    write_usage_sessions("codex", [updated], path)
+    metadata = read_usage_sessions("codex", path)[0].events[0].metadata
+    assert "service_tier" not in metadata
+    assert "_clear_service_tier" not in metadata
+
+
+def test_explicit_invalidation_overrides_an_incoming_tier(tmp_path):
+    path = tmp_path / "usage.db"
+    updated = _session("codex", "priority")
+    updated.events[0].metadata["_clear_service_tier"] = True
+    write_usage_sessions("codex", [updated], path)
+    assert "service_tier" not in read_usage_sessions("codex", path)[0].events[0].metadata
+
+
+def test_reconciled_rollout_does_not_restore_prior_tier(tmp_path):
+    from src.parsers.codex import _capture_codex_session_for_capture
+
+    path = tmp_path / "usage.db"
+    rollout = tmp_path / "rollout.jsonl"
+    def rec(kind, payload):
+        return {"timestamp": "2026-12-20T12:00:00Z", "type": kind, "payload": payload}
+    records = [
+        rec("session_meta", {"id": "child"}),
+        rec("event_msg", {"type": "thread_settings_applied", "thread_id": "child", "thread_settings": {"service_tier": "priority"}}),
+        rec("turn_context", {"turn_id": "a", "model": "gpt-6.3-astra"}),
+        rec("token_usage_record", {"thread_id": "child", "turn_id": "a", "response_id": "r1", "model": "gpt-6.3-astra", "usage": {"input_tokens": 10, "total_tokens": 10}}),
+    ]
+    rollout.write_text("".join(json.dumps(record) + "\n" for record in records))
+    first, status = _capture_codex_session_for_capture(rollout, "child", codex_dir=tmp_path)
+    assert status == "ok"
+    write_usage_sessions("codex", [first], path)
+    assert read_usage_sessions("codex", path)[0].events[0].metadata["service_tier"] == "priority"
+    records.append(rec("token_usage_record", {"thread_id": "child", "turn_id": "a", "response_id": "r2", "model": "gpt-6.3-astra", "usage": {"input_tokens": 10, "total_tokens": 10}, "thread_token_usage": {"input_tokens": 100, "total_tokens": 100}}))
+    rollout.write_text("".join(json.dumps(record) + "\n" for record in records))
+    second, status = _capture_codex_session_for_capture(rollout, "child", codex_dir=tmp_path)
+    assert status == "ok"
+    write_usage_sessions("codex", [second], path)
+    events = read_usage_sessions("codex", path)[0].events
+    assert [event.usage.input_tokens for event in events] == [50, 50]
+    assert all("service_tier" not in event.metadata for event in events)

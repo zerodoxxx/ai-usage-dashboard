@@ -62,3 +62,24 @@ def test_unverified_model_retains_standard_rate():
     standard = calculate_cost_strict('gpt-5.5', 1000000, 0, 0, provider='codex')
     fast = calculate_cost_strict('gpt-5.5', 1000000, 0, 0, provider='codex', service_tier='priority')
     assert fast['cost_cached_usd'] == standard['cost_cached_usd']
+
+
+@pytest.mark.parametrize(('model', 'rates'), [
+    ('gpt-6.3-astra', (8, .4, 40)), ('gpt-6.1-terra', (1, .05, 5)),
+    ('gpt-6-astra', (10, 1, 50)), ('gpt-6-sol', (2, .2, 10)),
+    ('gpt-6.1-sol', (2, .1, 10)), ('gpt-6.2-sol', (2, .1, 10)),
+    ('gpt-6-luna', (.1, .01, .5)),
+])
+def test_supported_fast_model_rates(model, rates):
+    from src.pricing import MODEL_PRICING, PricingCatalog, PricingRates
+
+    assert tuple(MODEL_PRICING[model][key] for key in ('uncached_input', 'cached_input', 'output')) == rates
+    catalog = PricingCatalog()
+    catalog.register('openai', model, PricingRates(*rates))
+    for index, rate in enumerate(rates):
+        tokens = [0, 0, 0]
+        tokens[index] = 1000000
+        standard = calculate_cost_strict(model, *tokens, provider='codex', catalog=catalog)
+        fast = calculate_cost_strict(model, *tokens, provider='codex', catalog=catalog, service_tier='fast')
+        assert standard['cost_cached_usd'] == pytest.approx(rate)
+        assert fast['cost_cached_usd'] == pytest.approx(2 * rate)

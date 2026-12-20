@@ -1925,15 +1925,20 @@ def _upsert_session(connection: sqlite3.Connection, provider: str, session: Usag
     )
 
     stored_id = values[0]
-    stored_tiers: dict[str, str] = {}
+    stored_tiers: dict[str, tuple[str, tuple[Any, ...]]] = {}
+    tier_identity_fields = (
+        "model", "input_tokens", "cached_input_tokens", "output_tokens", "cache_write_tokens",
+        "reasoning_output_tokens", "total_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens",
+    )
     if provider == "codex":
         for row in connection.execute(
-            "SELECT event_id, metadata_json FROM token_events WHERE provider = ? AND session_id = ?",
+            f"SELECT event_id, metadata_json, {', '.join(tier_identity_fields)} "
+            "FROM token_events WHERE provider = ? AND session_id = ?",
             (provider, stored_id),
         ):
             tier = _decode_metadata(row["metadata_json"]).get("service_tier")
             if row["event_id"] and isinstance(tier, str) and tier in {"priority", "fast", "default"}:
-                stored_tiers[row["event_id"]] = tier
+                stored_tiers[row["event_id"]] = (tier, tuple(row[field] for field in tier_identity_fields))
     connection.execute(
         "DELETE FROM token_events WHERE provider = ? AND session_id = ?",
         (provider, stored_id),
@@ -1953,11 +1958,14 @@ def _upsert_session(connection: sqlite3.Connection, provider: str, session: Usag
         usage = event.usage
         event_id = _event_id(provider, stored_id, index, event)
         event_metadata = dict(event.metadata or {})
+        clear_tier = event_metadata.pop("_clear_service_tier", False) is True
         tier = event_metadata.get("service_tier")
-        if provider != "codex" or not isinstance(tier, str) or tier not in {"priority", "fast", "default"}:
+        if clear_tier or provider != "codex" or not isinstance(tier, str) or tier not in {"priority", "fast", "default"}:
             event_metadata.pop("service_tier", None)
-            if provider == "codex" and event_id in stored_tiers:
-                event_metadata["service_tier"] = stored_tiers[event_id]
+            prior = stored_tiers.get(event_id) if provider == "codex" else None
+            identity = (event_model, *(getattr(usage, field) for field in tier_identity_fields[1:]))
+            if not clear_tier and tier is None and prior is not None and prior[1] == identity:
+                event_metadata["service_tier"] = prior[0]
         connection.execute(
             """INSERT INTO token_events (
                 session_id, step_index, timestamp, timestamp_missing, model, input_tokens,

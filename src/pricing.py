@@ -50,6 +50,8 @@ MODEL_PRICING: dict[str, dict[str, float]] = {
     # Codex / OpenAI
     "gpt-6.3-astra": {"uncached_input": 8.0, "cached_input": 0.4, "output": 40.0},
     "gpt-6.1-terra": {"uncached_input": 1.0, "cached_input": 0.05, "output": 5.0},
+    "gpt-6.1-sol": {"uncached_input": 2.0, "cached_input": 0.1, "output": 10.0},
+    "gpt-6.2-sol": {"uncached_input": 2.0, "cached_input": 0.1, "output": 10.0},
     "gpt-6-astra": {"uncached_input": 10.0, "cached_input": 1.0, "output": 50.0},
     "gpt-6-sol": {"uncached_input": 2.00, "cached_input": 0.20, "output": 10.00},
     "gpt-6-luna": {"uncached_input": 0.10, "cached_input": 0.01, "output": 0.50},
@@ -1387,6 +1389,17 @@ def calculate_cost(
     )
 
 
+# Fast rates are twice the applicable standard rates for these models.
+# https://developers.openai.com/api/docs/pricing
+# https://developers.openai.com/api/docs/models/gpt-6-sol
+# https://developers.openai.com/api/docs/models/gpt-6.1-sol
+# https://developers.openai.com/api/docs/models/gpt-6-astra
+_CODEX_FAST_MODELS = frozenset({
+    "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-luna",
+    "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol",
+})
+
+
 def calculate_cost_strict(
     model_name: str | None, uncached_input: int | None, cached_input: int | None, output: int | None, *,
     provider: str | None = None, cache_write: int | None = None, cache_creation: int | None = None,
@@ -1414,10 +1427,9 @@ def calculate_cost_strict(
         ))
         if cost_split is not None:
             result["_cost_split_usd"] = tuple(cost_split)
-        fast_models = {"gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-luna", "gpt-6.2-sol"}
         if (str(provider or "").strip().lower() == "codex"
                 and str(service_tier or "").strip().lower() in {"fast", "priority"}
-                and resolution.canonical_model in fast_models):
+                and resolution.canonical_model in _CODEX_FAST_MODELS):
             for key in ("cost_cached_usd", "cost_uncached_usd", "savings_usd"):
                 result[key] *= 2
             if cost_split is not None:

@@ -52,6 +52,38 @@ def test_reconciled_usage_does_not_claim_tier(tmp_path):
     events = capture(tmp_path, [record("session_meta", {"id": "child"}), setting("child", "priority"),
                                 usage("one", "a", thread_token_usage=total)])
     assert events[0].metadata.get("service_tier") is None
+    assert events[0].metadata["_clear_service_tier"] is True
+
+
+def test_first_setting_after_context_only_applies_to_subsequent_responses(tmp_path):
+    events = capture(tmp_path, [record("session_meta", {"id": "child"}),
+        record("turn_context", {"turn_id": "a"}), usage("before", "a"),
+        setting("child", "priority"), usage("after", "a")])
+    assert [event.metadata.get("service_tier") for event in events] == [None, "priority"]
+    assert "_clear_service_tier" not in events[0].metadata
+
+
+def test_conflicting_settings_remain_ambiguous_until_next_turn(tmp_path):
+    events = capture(tmp_path, [record("session_meta", {"id": "child"}),
+        setting("child", "default"), record("turn_context", {"turn_id": "a"}),
+        usage("before", "a"), setting("child", "priority"), usage("after", "a"),
+        setting("child", None), setting("child", "priority"), usage("still-ambiguous", "a"),
+        usage("explicit", "a", service_tier="fast"),
+        record("turn_context", {"turn_id": "b"}), usage("next", "b")])
+    assert [e.metadata.get("service_tier") for e in events] == ["default", None, None, "fast", "priority"]
+    assert [e.metadata.get("_clear_service_tier") for e in events] == [None, True, True, None, None]
+
+
+def test_legacy_late_setting_and_conflicting_switch(tmp_path):
+    def status(total):
+        return record("event_msg", {"type": "token_count", "info": {
+            "last_token_usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+            "total_token_usage": {"input_tokens": total * 10, "output_tokens": total * 2, "total_tokens": total * 12}}})
+    events = capture(tmp_path, [record("session_meta", {"id": "child"}),
+        record("turn_context", {"turn_id": "a"}), setting("child", "priority"), status(1),
+        setting("child", "default"), status(2)])
+    assert [e.metadata.get("service_tier") for e in events] == ["priority", None]
+    assert events[1].metadata["_clear_service_tier"] is True
 
 
 def test_mixed_stream_prefers_response_and_ambiguous_late_turn_is_unknown(tmp_path):

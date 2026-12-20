@@ -237,6 +237,7 @@ def _reconcile_usage_events(
         metadata.pop("ttft_seconds", None)
         metadata.pop("ttft_kind", None)
         metadata.pop("service_tier", None)
+        metadata["_clear_service_tier"] = True
         reconciled.append({
             **event,
             "timestamp": str(event.get("timestamp") or ""),
@@ -309,6 +310,7 @@ def _parse_rollout_file_uncached(
     triggering_message = False
     active_tier: str | None = None
     turn_tiers: dict[str, str | None] = {}
+    ambiguous_tier_turns: set[str] = set()
     turn_models: dict[str, str] = {}
     modern_timing = _ResponseTiming()
     legacy_timing = _ResponseTiming()
@@ -372,6 +374,7 @@ def _parse_rollout_file_uncached(
                             active_model = active_turn = None
                             turn_models.clear()
                             turn_tiers.clear()
+                            ambiguous_tier_turns.clear()
                             modern_timing = _ResponseTiming()
                             legacy_timing = _ResponseTiming()
                             turn_timing = None
@@ -382,7 +385,11 @@ def _parse_rollout_file_uncached(
                         tier = settings.get("service_tier") if isinstance(settings, dict) else None
                         new_tier = tier if tier in ("default", "priority", "fast") else None
                         if active_turn and new_tier != active_tier:
-                            turn_tiers[active_turn] = None
+                            if active_tier is not None:
+                                ambiguous_tier_turns.add(active_turn)
+                                turn_tiers[active_turn] = None
+                            elif new_tier is not None and active_turn not in ambiguous_tier_turns:
+                                turn_tiers[active_turn] = new_tier
                         active_tier = new_tier
                     if event_type == "task_started":
                         turn_timing = _TurnTiming(payload.get("turn_id"))
@@ -406,6 +413,7 @@ def _parse_rollout_file_uncached(
                 if rec_type == "turn_context":
                     active_turn = str(payload["turn_id"]) if payload.get("turn_id") else None
                     if active_turn:
+                        ambiguous_tier_turns.discard(active_turn)
                         turn_tiers[active_turn] = active_tier
                     active_model = str(payload.get("model") or "").strip() or None
                     if active_turn and active_model:
@@ -471,7 +479,9 @@ def _parse_rollout_file_uncached(
                             event_turn = str(payload.get("turn_id") or "")
                             tier = payload.get("service_tier")
                             if tier not in ("default", "priority", "fast"):
-                                tier = turn_tiers.get(event_turn or active_turn) if active_turn else active_tier
+                                tier = turn_tiers.get(event_turn or active_turn) if event_turn or active_turn else active_tier
+                                if (event_turn or active_turn) in ambiguous_tier_turns:
+                                    usage_event["metadata"]["_clear_service_tier"] = True
                             if tier:
                                 usage_event["metadata"]["service_tier"] = tier
 
@@ -536,6 +546,10 @@ def _parse_rollout_file_uncached(
                             legacy_tier = turn_tiers.get(active_turn) if active_turn else active_tier
                             if legacy_tier and not has_inherited_history and event_delta == _normalize_usage(last_u):
                                 usage_event["metadata"]["service_tier"] = legacy_tier
+                            elif active_turn in ambiguous_tier_turns or (
+                                not has_inherited_history and event_delta != _normalize_usage(last_u)
+                            ):
+                                usage_event["metadata"]["_clear_service_tier"] = True
                             event_msg_events.append(usage_event)
                     else:
                         usage_event = _build_usage_event(ts, last_u)
@@ -546,6 +560,8 @@ def _parse_rollout_file_uncached(
                             legacy_tier = turn_tiers.get(active_turn) if active_turn else active_tier
                             if legacy_tier and not has_inherited_history:
                                 usage_event["metadata"]["service_tier"] = legacy_tier
+                            elif active_turn in ambiguous_tier_turns:
+                                usage_event["metadata"]["_clear_service_tier"] = True
                             event_msg_fallback_events.append(usage_event)
     except Exception as e:
         read_succeeded = False
