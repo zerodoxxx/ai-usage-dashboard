@@ -25,7 +25,7 @@ def _session(provider, tier=None, response_id="response-1", revision=None):
     )
 
 
-@pytest.mark.parametrize("tier", ["priority", "fast", "default"])
+@pytest.mark.parametrize("tier", ["priority", "fast", "default", "ultrafast", "unknown"])
 def test_codex_tier_roundtrips_and_survives_unknown_replay(tmp_path, tier):
     path = tmp_path / "usage.db"
     write_usage_sessions("codex", [_session("codex", tier, revision=1)], path)
@@ -38,7 +38,10 @@ def test_codex_tier_roundtrips_and_survives_unknown_replay(tmp_path, tier):
     assert "service_tier" not in read_usage_sessions("codex", path)[0].events[0].metadata
 
 
-@pytest.mark.parametrize("provider,tier", [("codex", "bogus"), ("claude-code", "priority")])
+@pytest.mark.parametrize("provider,tier", [
+    ("codex", "bogus"), ("claude-code", "priority"),
+    ("claude-code", "ultrafast"), ("claude-code", "unknown"),
+])
 def test_unsupported_tier_is_not_persisted(tmp_path, provider, tier):
     path = tmp_path / "usage.db"
     write_usage_sessions(provider, [_session(provider, tier)], path)

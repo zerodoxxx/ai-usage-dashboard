@@ -98,6 +98,7 @@ _EVENT_METADATA_KEYS = frozenset({
     "synthetic",
     "call_count",
 })
+_CODEX_SERVICE_TIERS = frozenset({"default", "priority", "fast", "ultrafast", "unknown"})
 
 
 def resolve_db_path(db_path: str | Path | None = None) -> Path:
@@ -1937,7 +1938,7 @@ def _upsert_session(connection: sqlite3.Connection, provider: str, session: Usag
             (provider, stored_id),
         ):
             tier = _decode_metadata(row["metadata_json"]).get("service_tier")
-            if row["event_id"] and isinstance(tier, str) and tier in {"priority", "fast", "default"}:
+            if row["event_id"] and isinstance(tier, str) and tier in _CODEX_SERVICE_TIERS:
                 stored_tiers[row["event_id"]] = (tier, tuple(row[field] for field in tier_identity_fields))
     connection.execute(
         "DELETE FROM token_events WHERE provider = ? AND session_id = ?",
@@ -1960,7 +1961,7 @@ def _upsert_session(connection: sqlite3.Connection, provider: str, session: Usag
         event_metadata = dict(event.metadata or {})
         clear_tier = event_metadata.pop("_clear_service_tier", False) is True
         tier = event_metadata.get("service_tier")
-        if clear_tier or provider != "codex" or not isinstance(tier, str) or tier not in {"priority", "fast", "default"}:
+        if clear_tier or provider != "codex" or not isinstance(tier, str) or tier not in _CODEX_SERVICE_TIERS:
             event_metadata.pop("service_tier", None)
             prior = stored_tiers.get(event_id) if provider == "codex" else None
             identity = (event_model, *(getattr(usage, field) for field in tier_identity_fields[1:]))

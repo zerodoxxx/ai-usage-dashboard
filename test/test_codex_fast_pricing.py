@@ -59,8 +59,8 @@ def test_fast_models_have_offline_rates(model, rate):
 
 
 def test_unverified_model_retains_standard_rate():
-    standard = calculate_cost_strict('gpt-5.5', 1000000, 0, 0, provider='codex')
-    fast = calculate_cost_strict('gpt-5.5', 1000000, 0, 0, provider='codex', service_tier='priority')
+    standard = calculate_cost_strict('gpt-4o-mini', 1000000, 0, 0, provider='codex')
+    fast = calculate_cost_strict('gpt-4o-mini', 1000000, 0, 0, provider='codex', service_tier='priority')
     assert fast['cost_cached_usd'] == standard['cost_cached_usd']
 
 
@@ -83,3 +83,49 @@ def test_supported_fast_model_rates(model, rates):
         fast = calculate_cost_strict(model, *tokens, provider='codex', catalog=catalog, service_tier='fast')
         assert standard['cost_cached_usd'] == pytest.approx(rate)
         assert fast['cost_cached_usd'] == pytest.approx(2 * rate)
+
+@pytest.mark.parametrize(('model', 'timestamp', 'factor'), [
+    ('gpt-6.2-sol', '2027-03-01T07:59:59Z', 3),
+    ('gpt-6.2-sol', '2027-03-01T08:00:00Z', 6),
+    ('gpt-6.2-astra', '2027-03-01T07:59:59Z', 3),
+    ('gpt-6.2-astra', '2027-03-01T08:00:00Z', 6),
+    ('gpt-6-astra', '2026-12-01T00:00:00Z', 6),
+    ('gpt-6.1-sol', '2026-12-01T00:00:00Z', 6),
+])
+def test_ultrafast_rate_and_pacific_cutover(model, timestamp, factor):
+    from src.pricing import PricingCatalog, PricingRates
+    catalog = PricingCatalog()
+    catalog.register('openai', model, PricingRates(2, .1, 10))
+    standard = calculate_cost_strict(model, 1000000, 1000000, 1000000, provider='codex', catalog=catalog)
+    ultra = calculate_cost_strict(model, 1000000, 1000000, 1000000, provider='codex', catalog=catalog, service_tier='ultrafast', timestamp=timestamp, include_cost_breakdown=True)
+    assert ultra['cost_cached_usd'] == pytest.approx(standard['cost_cached_usd'] * factor)
+    assert sum(ultra['_cost_split_usd']) == pytest.approx(ultra['cost_cached_usd'])
+
+@pytest.mark.parametrize('tier', ['unknown', 'ultrafast'])
+def test_unpriced_unknown_or_unsupported_ultrafast(tier):
+    result = calculate_cost_strict('gpt-6-luna', 100, 50, 10, provider='codex', service_tier=tier)
+    assert result['status'] == 'unpriced'
+    assert result['cost_cached_usd'] is None
+    assert result['priced'] is False
+    assert calculate_cost_strict('gpt-6-luna', 100, 50, 10, provider='openai', service_tier=tier)['status'] == 'known'
+
+
+def test_current_flagship_fallback_and_tier_rates():
+    from src.pricing import MODEL_PRICING, codex_tier_multiplier
+    assert MODEL_PRICING['gpt-5.6-sol'] == {'uncached_input': 5., 'cached_input': .5, 'output': 30.}
+    assert MODEL_PRICING['gpt-6.2-astra'] == {'uncached_input': 8., 'cached_input': .4, 'output': 40.}
+    assert codex_tier_multiplier('gpt-5.6-sol', 'priority') == 2
+    assert codex_tier_multiplier('gpt-6.2-astra', 'fast') == 2
+    assert codex_tier_multiplier('gpt-6.2-sol', 'ultrafast', 'invalid') is None
+
+
+@pytest.mark.parametrize(('model', 'factor'), [
+    ('gpt-5.5', 2.5), ('gpt-5.6-sol', 2), ('gpt-5.6-terra', 2), ('gpt-5.6-luna', 2),
+])
+def test_prior_generation_fast_pricing(model, factor):
+    from src.pricing import PricingCatalog, PricingRates
+    catalog = PricingCatalog()
+    catalog.register('openai', model, PricingRates(4, .4, 20))
+    standard = calculate_cost_strict(model, 1_000_000, 1_000_000, 1_000_000, provider='codex', catalog=catalog)
+    fast = calculate_cost_strict(model, 1_000_000, 1_000_000, 1_000_000, provider='codex', catalog=catalog, service_tier='priority')
+    assert fast['cost_cached_usd'] == pytest.approx(standard['cost_cached_usd'] * factor)

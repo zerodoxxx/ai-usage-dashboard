@@ -190,6 +190,20 @@ class _TurnTiming:
             )
 
 
+def _codex_service_tier(value: Any) -> str | None:
+    """Normalize known tiers and retain unsupported strings as unknown."""
+    if value is None or value == "auto":
+        return None
+    if value == "standard":
+        return "default"
+    if isinstance(value, str):
+        if value in ("default", "priority", "fast", "ultrafast"):
+            return value
+        logger.warning("Unrecognized Codex service tier")
+        return "unknown"
+    return None
+
+
 def _reconcile_usage_events(
     events: list[dict[str, Any]],
     target: dict[str, int],
@@ -236,8 +250,11 @@ def _reconcile_usage_events(
         # Reallocated totals can include usage from requests absent from the rollout.
         metadata.pop("ttft_seconds", None)
         metadata.pop("ttft_kind", None)
-        metadata.pop("service_tier", None)
-        metadata["_clear_service_tier"] = True
+        if metadata.get("service_tier") == "unknown":
+            metadata.pop("_clear_service_tier", None)
+        else:
+            metadata.pop("service_tier", None)
+            metadata["_clear_service_tier"] = True
         reconciled.append({
             **event,
             "timestamp": str(event.get("timestamp") or ""),
@@ -370,24 +387,39 @@ def _parse_rollout_file_uncached(
                     event_type = payload.get("type")
                     if event_type == "thread_settings_applied" and thread_id and str(payload.get("thread_id") or "") == thread_id:
                         if has_inherited_history and not child_timing_started:
-                            # The preceding context belongs to the replayed parent.
-                            active_model = active_turn = None
+                            # A context can precede the child's settings. Its
+                            # turn-scoped evidence is only used for a matching
+                            # child usage record, never for inherited timing.
+                            candidate_turn = active_turn
+                            candidate_model = turn_models.get(candidate_turn) if candidate_turn else None
+                            has_unambiguous_turn = bool(
+                                candidate_turn and turn_timing
+                                and turn_timing.turn_id == candidate_turn
+                                and not turn_timing.has_output
+                            )
+                            active_model, active_turn, active_tier = None, candidate_turn, None
                             turn_models.clear()
+                            if candidate_turn and candidate_model:
+                                turn_models[candidate_turn] = candidate_model
                             turn_tiers.clear()
                             ambiguous_tier_turns.clear()
                             modern_timing = _ResponseTiming()
                             legacy_timing = _ResponseTiming()
-                            turn_timing = None
+                            turn_timing = _TurnTiming(candidate_turn) if has_unambiguous_turn else None
                             child_timing_started = True
                         settings = payload.get("thread_settings")
                         if isinstance(settings, dict) and isinstance(settings.get("model"), str):
                             extracted_model = settings["model"].strip() or extracted_model
                         tier = settings.get("service_tier") if isinstance(settings, dict) else None
-                        new_tier = tier if tier in ("default", "priority", "fast") else None
+                        new_tier = _codex_service_tier(tier)
                         if active_turn and new_tier != active_tier:
-                            if active_tier is not None:
+                            if new_tier == "unknown":
                                 ambiguous_tier_turns.add(active_turn)
-                                turn_tiers[active_turn] = None
+                                turn_tiers[active_turn] = "unknown"
+                            elif active_tier is not None:
+                                ambiguous_tier_turns.add(active_turn)
+                                if turn_tiers.get(active_turn) != "unknown":
+                                    turn_tiers[active_turn] = None
                             elif new_tier is not None and active_turn not in ambiguous_tier_turns:
                                 turn_tiers[active_turn] = new_tier
                         active_tier = new_tier
@@ -477,10 +509,13 @@ def _parse_rollout_file_uncached(
                         )
                         if own_record:
                             event_turn = str(payload.get("turn_id") or "")
-                            tier = payload.get("service_tier")
-                            if tier not in ("default", "priority", "fast"):
+                            raw_tier = payload.get("service_tier")
+                            tier = _codex_service_tier(raw_tier)
+                            if raw_tier is not None and tier is None:
+                                usage_event["metadata"]["_clear_service_tier"] = True
+                            elif raw_tier is None:
                                 tier = turn_tiers.get(event_turn or active_turn) if event_turn or active_turn else active_tier
-                                if (event_turn or active_turn) in ambiguous_tier_turns:
+                                if (event_turn or active_turn) in ambiguous_tier_turns and tier != "unknown":
                                     usage_event["metadata"]["_clear_service_tier"] = True
                             if tier:
                                 usage_event["metadata"]["service_tier"] = tier
@@ -544,7 +579,9 @@ def _parse_rollout_file_uncached(
                             if not has_inherited_history or child_timing_started:
                                 usage_event["model"] = active_model or extracted_model
                             legacy_tier = turn_tiers.get(active_turn) if active_turn else active_tier
-                            if legacy_tier and not has_inherited_history and event_delta == _normalize_usage(last_u):
+                            if legacy_tier and not has_inherited_history and (
+                                legacy_tier == "unknown" or event_delta == _normalize_usage(last_u)
+                            ):
                                 usage_event["metadata"]["service_tier"] = legacy_tier
                             elif active_turn in ambiguous_tier_turns or (
                                 not has_inherited_history and event_delta != _normalize_usage(last_u)

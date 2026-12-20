@@ -794,3 +794,74 @@ def test_terra_low_and_unknown_to_sonnet_uses_high_to_high_despite_conflicting_d
     assert res["simulated_cost_usd"] == pytest.approx(3.40)
     assert res["cache_preservation"]["simulated_cost_uncached_usd"] is None
     assert res["cache_preservation"]["simulated_cache_savings_usd"] is None
+
+
+def test_task_cost_does_not_carry_fast_to_unsupported_destination(catalog: PricingCatalog):
+    catalog.register('codex', 'gpt-6.1-terra', {'uncached_input': 1.0, 'cached_input': 0.05, 'output': 5.0})
+    session = _session('codex', 'fast', 'gpt-6.1-terra', uncached_input=M,
+                       usage_events=[_event('gpt-6.1-terra', uncached_input=M,
+                                            metadata={'service_tier': 'priority'})])
+    rows = (_aa_row('GPT-6.1 Terra (High)', 1.0), _aa_row('Claude Opus 5.5 (High)', 4.0))
+    result = simulate_model_routing([session], source_model='gpt-6.1-terra', role='all',
+                                    destination_model='Claude Opus 5.5', catalog=catalog,
+                                    task_cost_rows=rows)
+    assert result['estimate']['method'] == 'task'
+    assert result['baseline_cost_usd'] == pytest.approx(2.0)
+    assert result['simulated_cost_usd'] == pytest.approx(4.0)
+    assert result['estimate']['estimated_tasks'] == pytest.approx(1.0)
+
+
+def test_task_cost_preserves_mixed_tiers_for_supported_destination(catalog: PricingCatalog):
+    catalog.register('codex', 'gpt-6.1-terra', {'uncached_input': 1.0, 'cached_input': 0.05, 'output': 5.0})
+    events = [_event('gpt-6.1-terra', uncached_input=M, metadata={'service_tier': tier})
+              for tier in ('default', 'priority')]
+    session = _session('codex', 'mixed', 'gpt-6.1-terra', uncached_input=2 * M, usage_events=events)
+    rows = (_aa_row('GPT-6.1 Terra (High)', 1.0), _aa_row('GPT-6.2 Sol (High)', 3.0))
+    result = simulate_model_routing([session], source_model='gpt-6.1-terra', role='all',
+                                    destination_model='gpt-6.2-sol', catalog=catalog,
+                                    task_cost_rows=rows)
+    assert result['estimate']['method'] == 'task'
+    assert result['baseline_cost_usd'] == pytest.approx(3.0)
+    assert result['simulated_cost_usd'] == pytest.approx(9.0)
+    assert result['estimate']['estimated_tasks'] == pytest.approx(2.0)
+
+
+def test_task_cost_ultrafast_unsupported_destination_uses_standard(catalog: PricingCatalog):
+    catalog.register('codex', 'gpt-6.1-sol', {'uncached_input': 2.0, 'cached_input': 0.10, 'output': 10.0})
+    event = _event('gpt-6.1-sol', uncached_input=M, metadata={'service_tier': 'ultrafast'})
+    session = _session('codex', 'ultra', 'gpt-6.1-sol', uncached_input=M, usage_events=[event])
+    rows = (_aa_row('GPT-6.1 Sol (High)', 2.0), _aa_row('Claude Opus 5.5 (High)', 4.0))
+    result = simulate_model_routing([session], source_model='gpt-6.1-sol', role='all',
+                                    destination_model='Claude Opus 5.5', catalog=catalog,
+                                    task_cost_rows=rows)
+    assert result['estimate']['method'] == 'task'
+    assert result['baseline_cost_usd'] == pytest.approx(12.0)
+    assert result['simulated_cost_usd'] == pytest.approx(4.0)
+    assert result['estimate']['estimated_tasks'] == pytest.approx(1.0)
+
+
+def test_task_cost_ultrafast_uses_destination_promotion(catalog: PricingCatalog):
+    catalog.register('codex', 'gpt-6.1-sol', {'uncached_input': 2.0, 'cached_input': 0.10, 'output': 10.0})
+    event = _event('gpt-6.1-sol', uncached_input=M, timestamp='2026-12-20T00:00:00Z',
+                   metadata={'service_tier': 'ultrafast'})
+    session = _session('codex', 'ultra', 'gpt-6.1-sol', uncached_input=M, usage_events=[event])
+    rows = (_aa_row('GPT-6.1 Sol (High)', 2.0), _aa_row('GPT-6.2 Sol (High)', 3.0))
+    result = simulate_model_routing([session], source_model='gpt-6.1-sol', role='all',
+                                    destination_model='gpt-6.2-sol', catalog=catalog,
+                                    task_cost_rows=rows)
+    assert result['estimate']['method'] == 'task'
+    assert result['baseline_cost_usd'] == pytest.approx(12.0)
+    assert result['simulated_cost_usd'] == pytest.approx(9.0)
+    assert result['estimate']['estimated_tasks'] == pytest.approx(1.0)
+
+
+def test_unknown_source_tier_is_excluded_from_routing(catalog: PricingCatalog):
+    catalog.register('codex', 'gpt-6.1-terra', {'uncached_input': 1.0, 'cached_input': 0.05, 'output': 5.0})
+    event = _event('gpt-6.1-terra', uncached_input=M, metadata={'service_tier': 'unknown'})
+    session = _session('codex', 'unknown-tier', 'gpt-6.1-terra', uncached_input=M, usage_events=[event])
+    result = simulate_model_routing([session], source_model='gpt-6.1-terra', role='all',
+                                    destination_model='Claude Opus 5.5', catalog=catalog,
+                                    task_cost_rows=(_aa_row('GPT-6.1 Terra (High)', 1.0),
+                                                    _aa_row('Claude Opus 5.5 (High)', 4.0)))
+    assert result['ok'] is False
+    assert 'unknown_source_price' in result['reasons']

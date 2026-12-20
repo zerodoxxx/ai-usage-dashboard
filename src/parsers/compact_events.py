@@ -33,8 +33,8 @@ _MEMO_SPLIT = 128
 _PROVENANCE_SHIFT = 8
 _PROVENANCE_MASK = 3 << _PROVENANCE_SHIFT
 _TIER_SHIFT = 10
-_TIER_MASK = 3 << _TIER_SHIFT
-_TIERS = (None, "default", "priority", "fast")
+_TIER_MASK = 7 << _TIER_SHIFT
+_TIERS = (None, "default", "priority", "fast", "ultrafast", "unknown")
 
 _PROVENANCE_NONE = 0
 _PROVENANCE_REPORTED = 1
@@ -396,6 +396,7 @@ class CompactUsageEvents(Sequence):
             if (
                 flags & ~_EVENT_FLAG_MASK
                 or ((flags & _KIND_MASK) >> _KIND_SHIFT) >= len(_TTFT_KINDS)
+                or ((flags & _TIER_MASK) >> _TIER_SHIFT) >= len(_TIERS)
                 or (flags & _MEMO_FLAG_MASK and not flags & _MEMO)
             ):
                 raise ValueError("CompactUsageEvents cache contains invalid event flags")

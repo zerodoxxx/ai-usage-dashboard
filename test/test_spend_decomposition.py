@@ -637,3 +637,70 @@ def test_sparse_missing_models_and_summary_residual_are_zero_safe():
     expected_delta = round(float(c_multi_tool["est_cost_cached_usd"]) - float(p_multi_tool["est_cost_cached_usd"]), 6)
     assert res_multi_tool["components"]["token_composition"] == pytest.approx(expected_delta, abs=1e-6)
     assert res_multi_tool["components"]["other"] == 0.0
+
+
+def test_codex_fast_cache_improvement_uses_fast_schedule():
+    previous = _known_model_row('gpt-6.1-terra', 'codex', uncached_input=800_000, output=200_000)
+    current = _known_model_row('gpt-6.1-terra', 'codex', uncached_input=200_000, cached_input=600_000, output=200_000)
+    for row in (previous, current):
+        row['est_cost_cached_usd'] *= 2
+        row['est_cost_uncached_usd'] *= 2
+    result = _assert_reconciles_and_reversible(
+        _summary(1, 1, 1_000_000, previous['est_cost_cached_usd']),
+        _summary(1, 1, 1_000_000, current['est_cost_cached_usd']), [previous], [current])
+    assert result['components']['caching'] == pytest.approx(-1.14)
+    assert result['components']['other'] == 0
+
+
+def _codex_tier_session(event_specs, *, model='gpt-6.1-terra', timestamp='2026-12-20T12:00:00Z'):
+    events = [UsageEvent(timestamp=timestamp, model=model, event_id=str(i),
+                         usage=TokenUsage(input_tokens=uncached + cached, cached_input_tokens=cached,
+                                          total_tokens=uncached + cached), metadata={'service_tier': tier})
+              for i, (uncached, cached, tier) in enumerate(event_specs)]
+    session = UsageSession(id='mixed', tool='codex', model=model, created_at=timestamp,
+                           call_count=len(events), usage=TokenUsage(input_tokens=sum(e.usage.input_tokens for e in events),
+                           cached_input_tokens=sum(e.usage.cached_input_tokens for e in events),
+                           total_tokens=sum(e.usage.total_tokens for e in events)), events=events, cost=CostEstimate())
+    _refresh_estimated_session_cost(session)
+    return session.to_legacy_dict()
+
+
+def test_mixed_codex_tier_decomposition_uses_each_bucket_rate():
+    previous = _codex_tier_session([(500_000, 0, 'priority'), (0, 500_000, 'default')])
+    current = _codex_tier_session([(500_000, 0, 'default'), (0, 500_000, 'priority')])
+    prev_models = _aggregate_models([previous], 'codex', include_tier_details=True)
+    curr_models = _aggregate_models([current], 'codex', include_tier_details=True)
+    result = _assert_reconciles_and_reversible(_sum_comparison_metrics([previous]), _sum_comparison_metrics([current]), prev_models, curr_models)
+    assert result['components']['rate_tier'] == pytest.approx(-0.475)
+    assert result['components']['caching'] == 0
+    assert result['components']['other'] == 0
+
+
+def test_codex_ultrafast_promotion_change_is_rate_tier():
+    previous = _codex_tier_session([(1_000_000, 0, 'ultrafast')], model='gpt-6.2-sol', timestamp='2027-02-28T23:59:00Z')
+    current = _codex_tier_session([(1_000_000, 0, 'ultrafast')], model='gpt-6.2-sol', timestamp='2027-03-01T08:00:00Z')
+    prev_models = _aggregate_models([previous], 'codex', include_tier_details=True)
+    curr_models = _aggregate_models([current], 'codex', include_tier_details=True)
+    result = _assert_reconciles_and_reversible(_sum_comparison_metrics([previous]), _sum_comparison_metrics([current]), prev_models, curr_models)
+    assert result['components']['rate_tier'] == pytest.approx(6.0)
+    assert result['components']['other'] == 0
+
+
+def test_ordinary_model_rows_do_not_expose_internal_tier_details():
+    session = _codex_tier_session([(500_000, 500_000, 'priority')])
+    row, = _aggregate_models([session], 'codex')
+    assert '_codex_rate_details' not in row
+
+
+def test_public_comparison_uses_recorded_tiers_without_leaking_details():
+    from datetime import datetime, timezone
+    from src.parsers.aggregator import _filter_usage_data
+
+    previous = _codex_tier_session([(500_000, 0, 'priority'), (0, 500_000, 'default')], timestamp='2026-12-20T12:00:00Z')
+    current = _codex_tier_session([(500_000, 0, 'default'), (0, 500_000, 'priority')], timestamp='2026-12-21T12:00:00Z')
+    previous['id'], current['id'] = 'previous', 'current'
+    result = _filter_usage_data({'tool': 'codex', 'sessions': [previous, current]}, '24h', now=datetime(2026, 12, 22, tzinfo=timezone.utc))
+    decomposition = result['analytics']['comparison']['decomposition']['components']
+    assert decomposition['rate_tier'] == pytest.approx(-0.475)
+    assert decomposition['other'] == 0
+    assert all('_codex_rate_details' not in row for row in result['models'])

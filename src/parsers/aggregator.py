@@ -26,6 +26,7 @@ from ..pricing import (
     PRICING_CATALOG,
     apply_used_model_rates,
     calculate_cost_strict,
+    codex_tier_multiplier,
 )
 from ..timezones import local_timezone, timezone_name
 from .compact_events import CompactUsageEvents
@@ -389,6 +390,9 @@ def _event_cost(
         "savings_usd": float(result.get("savings_usd") or 0.0),
         "reported": False,
     }
+    tier = (event.get("metadata") or {}).get("service_tier")
+    if tier in ("unknown", "ultrafast") and str(session.get("tool") or session.get("provider") or "").lower() == "codex":
+        cost["pricing_status"] = result.get("status")
     if "_cost_split_usd" in result:
         cost["_cost_split_usd"] = result["_cost_split_usd"]
     return cost
@@ -656,6 +660,10 @@ def _refresh_estimated_session_cost(session: UsageSession) -> tuple[_CostSplit |
         if not event_costs and reported_session_cost is not None:
             session.cost = reported_session_cost
             return None, event_cost_splits
+        if not event_costs and str(session.tool or session.provider or "").lower() == "codex" and any(
+            event.metadata.get("service_tier") in ("unknown", "ultrafast") for event in session.events
+        ):
+            session.cost = None
         if event_costs:
             all_reported = (
                 len(event_costs) == len(session.events)
@@ -1251,6 +1259,8 @@ def _session_model_contributions(
             "total_tokens": total,
             "call_count": _event_call_count(event),
             "cost": _event_cost(session, event, uncached, cached, output, cache_write),
+            "_tier": (event.get("metadata") or {}).get("service_tier"),
+            "_timestamp": event.get("timestamp") or session.get("created_at") or session.get("start_time"),
             "timing": _event_timing(session, event),
             "ttft": _event_ttft(session, event),
         })
@@ -1473,7 +1483,7 @@ def _blank_model_row(model_key: tuple[str, str], tool: str, provider: str) -> di
     }
 
 
-def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[str, Any]]:
+def _aggregate_models(sessions: list[dict[str, Any]], tool: str, *, include_tier_details: bool = False) -> list[dict[str, Any]]:
     """Build canonical model rows using the model contributions from each session."""
     models_map: dict[tuple[str, str], dict[str, Any]] = {}
     model_tools: dict[tuple[str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
@@ -1509,7 +1519,7 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[st
             cost = contribution["cost"]
             if cost.get("reported"):
                 contribution_cost_source = "reported"
-            elif resolved.status == "known":
+            elif cost.get("pricing_status", resolved.status) == "known":
                 contribution_cost_source = "estimated"
             else:
                 contribution_cost_source = "unavailable"
@@ -1518,11 +1528,37 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[st
                 model = models_map[model_key] = _blank_model_row(
                     model_key, tool_value, contribution_provider or tool_value,
                 )
+                if include_tier_details and tool_value == "codex":
+                    model["_codex_rate_details"] = {"weighted": [0.0] * 4, "neutral": [0.0] * 4, "weight": 0, "uncached": 0.0, "valid": True}
             if model["tool"] != tool_value:
                 model["tool"] = "all"
             calls = int(contribution["call_count"])
             tokens = int(contribution["total_tokens"])
             cached_cost = float(cost["cost_cached_usd"])
+            if include_tier_details and "_codex_rate_details" in model:
+                details = model["_codex_rate_details"]
+                buckets = (uncached_input, cached_input, cache_write, int(contribution["output"]))
+                weight = sum(buckets)
+                tier = contribution.get("_tier")
+                timestamp = contribution.get("_timestamp")
+                multiplier = codex_tier_multiplier(model_key[1], tier, timestamp)
+                resolved_at_time = PRICING_CATALOG.resolve(raw_model, contribution_provider, timestamp=timestamp)
+                rates = resolved_at_time.rates
+                split = cost.get("_cost_split_usd")
+                if (tool_value != "codex" or cost.get("reported") or multiplier is None or rates is None
+                        or not isinstance(split, (tuple, list)) or len(split) != 4):
+                    details["valid"] = False
+                else:
+                    # Split order is cache read, cache write, input, output.
+                    for i, value in enumerate((split[2], split[0], split[1], split[3])):
+                        details["weighted"][i] += float(value)
+                    details["uncached"] += float(cost.get("cost_uncached_usd") or 0.0)
+                    write_rate = rates.cache_write if rates.cache_write is not None else (
+                        rates.cache_creation if rates.cache_creation is not None else rates.uncached_input
+                    )
+                    for i, rate in enumerate((rates.uncached_input, rates.cached_input, write_rate, rates.output)):
+                        details["neutral"][i] += rate * multiplier * weight / 1_000_000.0
+                    details["weight"] += weight
             share = model_tools[model_key].setdefault(tool_value, {
                 "tool": tool_value, "total_tokens": 0, "cost_cached_usd": 0.0, "call_count": 0,
             })
@@ -1542,7 +1578,7 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[st
             model["est_cost_uncached_usd"] += float(cost["cost_uncached_usd"])
             model["est_savings_usd"] += float(cost["savings_usd"])
             model_cost_sources[model_key].add(contribution_cost_source)
-            model_statuses[model_key].add(resolved.status)
+            model_statuses[model_key].add(cost.get("pricing_status", resolved.status))
             model_token_sources[model_key].add(session_token_source)
             timing = contribution.get("timing")
             if timing is not None:
@@ -1611,7 +1647,7 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[st
             share["cost_cached_usd"] = round(next_cost - rounded_cost, 6)
             rounded_cost = next_cost
         model["tools"] = tools
-        if has_reported and (has_estimated or has_unavailable):
+        if has_unavailable and (has_reported or has_estimated):
             pricing_status = "mixed"
         elif has_reported:
             pricing_status = "reported"
@@ -1627,7 +1663,7 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str) -> list[dict[st
             pricing_status = "unavailable"
         model["pricing_status"] = pricing_status
         model["cost_source"] = (
-            "mixed" if has_reported and (has_estimated or has_unavailable)
+            "mixed" if (has_reported and has_estimated) or (has_unavailable and (has_reported or has_estimated))
             else "reported" if has_reported
             else "estimated" if has_estimated
             else "unavailable"
@@ -2214,7 +2250,7 @@ def _previous_summary(
 ) -> dict[str, Any]:
     selected = _filter_sessions_between(sessions, start, end, include_end=False, membership=membership)
     selected.sort(key=_session_response_sort_key, reverse=True)
-    models = _aggregate_models(selected, tool)
+    models = _aggregate_models(selected, tool, include_tier_details=tool in ("all", "codex"))
     return {
         **_sum_comparison_metrics(selected),
         "_models": models,
@@ -2550,7 +2586,15 @@ def _build_analytics(
                 unit = "day" if inclusive_days == 1 else "days"
                 labels["custom"] = f"previous {inclusive_days} {unit}"
             local_tz = current.tzinfo or local_timezone()
-            current_models = data.get("models") if isinstance(data.get("models"), Sequence) else ()
+            current_models = (
+                _aggregate_models(
+                    _filter_sessions_between(source_sessions, cutoff, current, include_end=True),
+                    tool,
+                    include_tier_details=True,
+                )
+                if tool in ("all", "codex")
+                else data.get("models") if isinstance(data.get("models"), Sequence) else ()
+            )
             comparison = _build_comparison(
                 summary,
                 previous_summary,
@@ -3280,7 +3324,9 @@ def _memoize_serialized_costs(
         event_time = row.get("timestamp") or serialized.get("created_at") or serialized.get("start_time")
         priced_time = event.timestamp or session.created_at or session.start_time or session.end_time or session.activity_at
         priced_time = priced_time.isoformat() if priced_time is not None else None
-        time_dependent = time_dependent_models[model]
+        time_dependent = time_dependent_models[model] or (
+            (row.get("metadata") or {}).get("service_tier") == "ultrafast"
+        )
         if (row.get("reported_cost_usd") is None
                 and serialized.get("reported_cost_usd") is None
                 and event.cost is not None
@@ -3297,7 +3343,9 @@ def _memoize_serialized_costs(
             cost = _event_cost(serialized, row, uncached, cached, output, writes)
         # A session-only reported allocation depends on sliced session totals;
         # leave that rare context-dependent fallback uncached.
-        if row.get("reported_cost_usd") is not None or serialized.get("reported_cost_usd") is None:
+        if cost.get("pricing_status") != "unpriced" and (
+            row.get("reported_cost_usd") is not None or serialized.get("reported_cost_usd") is None
+        ):
             row["_priced_cost"] = (PRICING_CATALOG, PRICING_CATALOG.version,
                                    (event_time,) if time_dependent else None, cost)
         timestamp = _event_timestamp(row, local_tz) or fallback
@@ -3355,10 +3403,26 @@ def _serialize_extracted_session(session: UsageSession) -> dict[str, Any]:
     token_source = str(session.metadata.get("token_source") or ("estimated" if estimated else "reported"))
     serialized["estimated"] = estimated
     serialized["token_source"] = token_source
-    serialized["cost_available"] = session.cost is not None
-    serialized["cost_source"] = session.cost.source if session.cost is not None else "unavailable"
+    partial_cost = (
+        session.cost is not None and session.cost.reported_usd is None
+        and str(session.tool or session.provider or "").lower() == "codex"
+        and any(event.cost is None and event.metadata.get("service_tier") in ("unknown", "ultrafast")
+                for event in session.events)
+    )
+    serialized["cost_available"] = session.cost is not None and not partial_cost
+    serialized["cost_source"] = "mixed" if partial_cost else session.cost.source if session.cost is not None else "unavailable"
     if session.cost is not None:
-        serialized["pricing_status"] = session.cost.source
+        serialized["pricing_status"] = "mixed" if partial_cost else session.cost.source
+        _finalize_serialized_events(session, serialized, event_cost_splits)
+        return serialized
+
+    if str(session.tool or session.provider or "").lower() == "codex" and any(
+        event.metadata.get("service_tier") in ("unknown", "ultrafast") and event.cost is None
+        for event in session.events
+    ):
+        serialized["pricing_status"] = "unpriced"
+        serialized["cost_cached_usd"] = serialized["cost_uncached_usd"] = 0.0
+        serialized["savings_usd"] = serialized["total_cost_usd"] = 0.0
         _finalize_serialized_events(session, serialized, event_cost_splits)
         return serialized
 

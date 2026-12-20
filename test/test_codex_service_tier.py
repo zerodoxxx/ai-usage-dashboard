@@ -55,12 +55,149 @@ def test_reconciled_usage_does_not_claim_tier(tmp_path):
     assert events[0].metadata["_clear_service_tier"] is True
 
 
+def test_reconciled_unknown_tier_is_preserved(tmp_path):
+    total = {"input_tokens": 20, "output_tokens": 4, "total_tokens": 24}
+    for source in ("settings", "response"):
+        records = [record("session_meta", {"id": "child"}), setting("child", "future-tier" if source == "settings" else "priority"),
+            record("turn_context", {"turn_id": "a"})]
+        fields = {"service_tier": "future-tier"} if source == "response" else {}
+        records.append(usage("one", "a", thread_token_usage=total, **fields))
+        event = capture(tmp_path, records)[0]
+        assert event.metadata["service_tier"] == "unknown"
+        assert "_clear_service_tier" not in event.metadata
+
+
+def test_unknown_tier_transition_marks_same_turn_unpriced(tmp_path):
+    events = capture(tmp_path, [record("session_meta", {"id": "child"}),
+        setting("child", "priority"), record("turn_context", {"turn_id": "a"}),
+        usage("before", "a"), setting("child", "future-tier"), usage("unknown", "a"),
+        usage("explicit", "a", service_tier="default")])
+    assert [e.metadata.get("service_tier") for e in events] == ["priority", "unknown", "default"]
+    assert "_clear_service_tier" not in events[1].metadata
+
+
+def test_unknown_then_known_remains_unknown_until_new_turn(tmp_path):
+    events = capture(tmp_path, [record("session_meta", {"id": "child"}),
+        setting("child", "future-tier"), record("turn_context", {"turn_id": "a"}),
+        setting("child", "priority"), usage("ambiguous", "a"),
+        record("turn_context", {"turn_id": "b"}), usage("confirmed", "b")])
+    assert [e.metadata.get("service_tier") for e in events] == ["unknown", "priority"]
+
+
+def test_legacy_unknown_tier_transition_and_reconciliation(tmp_path):
+    status = record("event_msg", {"type": "token_count", "info": {
+        "last_token_usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+        "total_token_usage": {"input_tokens": 20, "output_tokens": 4, "total_tokens": 24}}})
+    events = capture(tmp_path, [record("session_meta", {"id": "child"}),
+        setting("child", "priority"), record("turn_context", {"turn_id": "a"}),
+        setting("child", "future-tier"), status])
+    assert events[0].metadata["service_tier"] == "unknown"
+    assert "_clear_service_tier" not in events[0].metadata
+
+
 def test_first_setting_after_context_only_applies_to_subsequent_responses(tmp_path):
     events = capture(tmp_path, [record("session_meta", {"id": "child"}),
         record("turn_context", {"turn_id": "a"}), usage("before", "a"),
         setting("child", "priority"), usage("after", "a")])
     assert [event.metadata.get("service_tier") for event in events] == [None, "priority"]
     assert "_clear_service_tier" not in events[0].metadata
+
+
+def test_child_settings_after_own_context_resolves_matching_response(tmp_path):
+    events = capture(tmp_path, [
+        record("session_meta", {"id": "child", "forked_from_id": "parent"}),
+        record("turn_context", {"turn_id": "parent-turn", "model": "gpt-6.3-astra"}),
+        record("response_item", {"type": "message", "role": "assistant"}),
+        record("event_msg", {"type": "task_started", "turn_id": "child-turn"}),
+        record("turn_context", {"turn_id": "child-turn", "model": "gpt-6.1-terra"}),
+        setting("child", "priority"),
+        usage("own", "child-turn", model="gpt-6.1-terra"),
+        usage("different", "other-turn", model="gpt-6.1-terra"),
+    ])
+    assert [e.metadata.get("service_tier") for e in events] == ["priority", None]
+    assert [e.model for e in events] == ["gpt-6.1-terra", "gpt-6.1-terra"]
+    assert events[0].metadata["tps_trustworthy"] is False
+
+
+def test_child_context_before_settings_without_task_started(tmp_path):
+    events = capture(tmp_path, [
+        record("session_meta", {"id": "child", "forked_from_id": "parent"}),
+        record("turn_context", {"turn_id": "parent-turn", "model": "gpt-6.3-astra"}),
+        record("response_item", {"type": "message", "role": "assistant"}),
+        record("turn_context", {"turn_id": "child-turn", "model": "gpt-6.1-terra"}),
+        setting("child", "priority"),
+        usage("foreign", "child-turn", "parent"),
+        usage("mismatched", "other-turn"),
+        usage("child", "child-turn"),
+    ], model=None)
+    assert [e.metadata.get("service_tier") for e in events] == [None, None, "priority"]
+    assert [e.model for e in events] == ["unknown", "unknown", "gpt-6.1-terra"]
+    assert events[2].metadata["tps_trustworthy"] is False
+
+
+def test_ultrafast_setting_and_explicit_response_tier(tmp_path):
+    events = capture(tmp_path, [record("session_meta", {"id": "child"}),
+        setting("child", "ultrafast"), record("turn_context", {"turn_id": "a"}),
+        usage("ultra", "a"), usage("fast", "a", service_tier="fast"),
+        usage("response-ultra", "a", service_tier="ultrafast")])
+    assert [e.metadata.get("service_tier") for e in events] == ["ultrafast", "fast", "ultrafast"]
+
+
+def test_unrecognised_explicit_tier_does_not_fall_back_to_priority(tmp_path, caplog):
+    events = capture(tmp_path, [record("session_meta", {"id": "child"}),
+        setting("child", "priority"), record("turn_context", {"turn_id": "a"}),
+        usage("bad", "a", service_tier="future-private-tier")])
+    assert events[0].metadata.get("service_tier") == "unknown"
+    assert "future-private-tier" not in caplog.text
+
+
+def test_unrecognised_setting_marks_usage_unknown(tmp_path, caplog):
+    events = capture(tmp_path, [record("session_meta", {"id": "child"}),
+        setting("child", "future-private-tier"), record("turn_context", {"turn_id": "a"}),
+        usage("one", "a"), usage("explicit", "a", service_tier="ultrafast")])
+    assert [e.metadata.get("service_tier") for e in events] == ["unknown", "ultrafast"]
+    assert "future-private-tier" not in caplog.text
+
+
+def test_standard_alias_and_auto_do_not_inherit_explicit_fast(tmp_path):
+    events = capture(tmp_path, [record("session_meta", {"id": "child"}),
+        setting("child", "priority"), record("turn_context", {"turn_id": "a"}),
+        usage("standard", "a", service_tier="standard"),
+        usage("auto", "a", service_tier="auto"),
+        usage("malformed", "a", service_tier={"not": "a string"})])
+    assert [e.metadata.get("service_tier") for e in events] == ["default", None, None]
+    assert [e.metadata.get("_clear_service_tier") for e in events] == [None, True, True]
+
+
+def test_child_late_settings_followed_by_switch_stays_ambiguous(tmp_path):
+    events = capture(tmp_path, [
+        record("session_meta", {"id": "child", "forked_from_id": "parent"}),
+        record("event_msg", {"type": "task_started", "turn_id": "child-turn"}),
+        record("turn_context", {"turn_id": "child-turn", "model": "gpt-6.1-terra"}),
+        setting("child", "priority"), usage("first", "child-turn"),
+        setting("child", "ultrafast"), usage("second", "child-turn"),
+        usage("served", "child-turn", service_tier="ultrafast"),
+    ])
+    assert [e.metadata.get("service_tier") for e in events] == ["priority", None, "ultrafast"]
+    assert events[1].metadata["_clear_service_tier"] is True
+
+
+def test_child_late_settings_preserve_matching_turn_ttft(tmp_path):
+    events = capture(tmp_path, [
+        record("session_meta", {"id": "child", "forked_from_id": "parent"}),
+        record("turn_context", {"turn_id": "parent", "model": "gpt-6.3-astra"}),
+        record("response_item", {"type": "message", "role": "assistant"}),
+        record("event_msg", {"type": "task_started", "turn_id": "child-turn"}),
+        record("turn_context", {"turn_id": "child-turn", "model": "gpt-6.1-terra"}),
+        setting("child", "priority"),
+        record("response_item", {"type": "message", "role": "user"}),
+        record("response_item", {"type": "message", "role": "assistant"}),
+        usage("own", "child-turn", model="gpt-6.1-terra"),
+        record("event_msg", {"type": "task_complete", "turn_id": "child-turn", "time_to_first_token_ms": 500}),
+    ])
+    assert events[0].model == "gpt-6.1-terra"
+    assert events[0].metadata["service_tier"] == "priority"
+    assert events[0].metadata["ttft_seconds"] == 0.5
 
 
 def test_conflicting_settings_remain_ambiguous_until_next_turn(tmp_path):
@@ -138,7 +275,7 @@ def test_standard_and_unknown_child_records_keep_their_model(tmp_path):
         setting("child", "default"), record("turn_context", {"turn_id": "a", "model": "gpt-6.3-astra"}),
         standard, setting("child", "invalid"), record("turn_context", {"turn_id": "b", "model": "gpt-6.3-astra"}),
         unknown, record("turn_context", {"turn_id": "c", "model": "gpt-6.3-astra"})])
-    assert [event.metadata.get("service_tier") for event in events] == ["default", None]
+    assert [event.metadata.get("service_tier") for event in events] == ["default", "unknown"]
     assert [event.model for event in events] == ["gpt-6.1-terra", "gpt-6.1-terra"]
 
 
