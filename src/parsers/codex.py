@@ -135,12 +135,10 @@ class _ResponseTiming:
         self.input_timestamp: Any = None
         self.start: Any = None
         self.end: Any = None
-        self.model: str | None = None
 
-    def observe_output(self, timestamp: Any, model: str | None) -> None:
+    def observe_output(self, timestamp: Any) -> None:
         if self.end is None:
             self.start = self.input_timestamp
-            self.model = model
         self.end = timestamp
 
     def finish(
@@ -152,15 +150,13 @@ class _ResponseTiming:
         if event is not None:
             if end is not None:
                 event["timestamp"] = _to_iso_string(end)
-            if self.model:
-                event["model"] = self.model
             event["metadata"] = {
                 "tps_duration_seconds": (
                     end_seconds - start_seconds
                     if end_seconds is not None and start_seconds is not None else None
                 ),
                 "tps_output_tokens": event["output_tokens"],
-                "tps_trustworthy": trustworthy and self.end is not None,
+                "tps_trustworthy": trustworthy and self.end is not None and start_seconds is not None,
             }
         # A legacy token_count can arrive after a tool result. Keep that input
         # for the next call, while consuming the input that started this one.
@@ -168,7 +164,6 @@ class _ResponseTiming:
         if input_seconds is None or end_seconds is None or input_seconds <= end_seconds:
             self.input_timestamp = None
         self.start = self.end = None
-        self.model = None
 
 
 class _TurnTiming:
@@ -241,6 +236,7 @@ def _reconcile_usage_events(
         # Reallocated totals can include usage from requests absent from the rollout.
         metadata.pop("ttft_seconds", None)
         metadata.pop("ttft_kind", None)
+        metadata.pop("service_tier", None)
         reconciled.append({
             **event,
             "timestamp": str(event.get("timestamp") or ""),
@@ -306,6 +302,14 @@ def _parse_rollout_file_uncached(
     has_inherited_history = False
     active_turn: str | None = None
     active_model: str | None = None
+    thread_id: str | None = None
+    seen_session_meta = False
+    child_timing_started = False
+    agent_path: str | None = None
+    triggering_message = False
+    active_tier: str | None = None
+    turn_tiers: dict[str, str | None] = {}
+    turn_models: dict[str, str] = {}
     modern_timing = _ResponseTiming()
     legacy_timing = _ResponseTiming()
     turn_timing: _TurnTiming | None = None
@@ -320,6 +324,8 @@ def _parse_rollout_file_uncached(
                 line_str = line.strip()
                 if not line_str:
                     continue
+                follows_trigger = triggering_message
+                triggering_message = False
                 tracks_usage = any(
                     key in line_str for key in ("token", "session_meta", "response_item", "turn_context")
                 )
@@ -337,7 +343,9 @@ def _parse_rollout_file_uncached(
                         malformed_record_seen = True
                         continue
                 else:
-                    if not tracks_usage and not any(kind in line_str for kind in _TURN_BOUNDARIES):
+                    if not tracks_usage and not any(
+                        kind in line_str for kind in (*_TURN_BOUNDARIES, "thread_settings_applied", "inter_agent_communication_metadata")
+                    ):
                         continue
                     try:
                         record = json.loads(line_str)
@@ -352,8 +360,30 @@ def _parse_rollout_file_uncached(
                 if not isinstance(payload, dict):
                     payload = {}
 
+                if rec_type == "inter_agent_communication_metadata":
+                    triggering_message = payload.get("trigger_turn") is True
+                    continue
+
                 if rec_type == "event_msg":
                     event_type = payload.get("type")
+                    if event_type == "thread_settings_applied" and thread_id and str(payload.get("thread_id") or "") == thread_id:
+                        if has_inherited_history and not child_timing_started:
+                            # The preceding context belongs to the replayed parent.
+                            active_model = active_turn = None
+                            turn_models.clear()
+                            turn_tiers.clear()
+                            modern_timing = _ResponseTiming()
+                            legacy_timing = _ResponseTiming()
+                            turn_timing = None
+                            child_timing_started = True
+                        settings = payload.get("thread_settings")
+                        if isinstance(settings, dict) and isinstance(settings.get("model"), str):
+                            extracted_model = settings["model"].strip() or extracted_model
+                        tier = settings.get("service_tier") if isinstance(settings, dict) else None
+                        new_tier = tier if tier in ("default", "priority", "fast") else None
+                        if active_turn and new_tier != active_tier:
+                            turn_tiers[active_turn] = None
+                        active_tier = new_tier
                     if event_type == "task_started":
                         turn_timing = _TurnTiming(payload.get("turn_id"))
                     elif turn_timing is not None and turn_timing.matches(payload.get("turn_id")):
@@ -375,12 +405,18 @@ def _parse_rollout_file_uncached(
 
                 if rec_type == "turn_context":
                     active_turn = str(payload["turn_id"]) if payload.get("turn_id") else None
-                    model_value = payload.get("model")
-                    if model_value:
-                        active_model = str(model_value).strip()
+                    if active_turn:
+                        turn_tiers[active_turn] = active_tier
+                    active_model = str(payload.get("model") or "").strip() or None
+                    if active_turn and active_model:
+                        turn_models[active_turn] = active_model
                 elif rec_type == "response_item":
                     item_type = payload.get("type")
-                    if item_type in ("function_call_output", "custom_tool_call_output") or (
+                    incoming_trigger = (
+                        item_type == "agent_message" and follows_trigger
+                        and (not agent_path or payload.get("recipient") == agent_path)
+                    )
+                    if incoming_trigger or item_type in ("function_call_output", "custom_tool_call_output") or (
                         item_type == "message" and payload.get("role") == "user"
                     ):
                         modern_timing.input_timestamp = legacy_timing.input_timestamp = ts
@@ -388,7 +424,7 @@ def _parse_rollout_file_uncached(
                         item_type == "message" and payload.get("role") == "assistant"
                     ):
                         for timing in (modern_timing, legacy_timing):
-                            timing.observe_output(ts, active_model or extracted_model)
+                            timing.observe_output(ts)
                         if turn_timing is not None:
                             turn_timing.has_output = True
 
@@ -399,6 +435,11 @@ def _parse_rollout_file_uncached(
                     has_inherited_history = has_inherited_history or bool(
                         payload.get("forked_from_id") or payload.get("history_base")
                     )
+                    if seen_session_meta:
+                        continue  # Forks can embed the parent's session metadata.
+                    seen_session_meta = True
+                    agent_path = payload.get("agent_path")
+                    thread_id = str(payload.get("id") or payload.get("session_id") or "") or None
                     prov = payload.get("provenance")
                     if isinstance(prov, dict):
                         extracted_model = prov.get("model")
@@ -421,6 +462,27 @@ def _parse_rollout_file_uncached(
                     usage_event = _build_usage_event(ts, u)
                     modern_timing.finish(usage_event, ts)
                     if usage_event:
+                        event_thread = payload.get("thread_id")
+                        own_record = (
+                            str(event_thread) == thread_id if event_thread and thread_id
+                            else not has_inherited_history
+                        )
+                        if own_record:
+                            event_turn = str(payload.get("turn_id") or "")
+                            tier = payload.get("service_tier")
+                            if tier not in ("default", "priority", "fast"):
+                                tier = turn_tiers.get(event_turn or active_turn) if active_turn else active_tier
+                            if tier:
+                                usage_event["metadata"]["service_tier"] = tier
+
+                            record_model = payload.get("model")
+                            context_model = turn_models.get(event_turn) if event_turn else active_model
+                            if isinstance(record_model, str) and record_model.strip():
+                                usage_event["model"] = record_model.strip()
+                            elif context_model or extracted_model:
+                                usage_event["model"] = context_model or extracted_model
+                        else:
+                            usage_event["model"] = "unknown"
                         if response_id:
                             usage_event["event_id"] = str(response_id)
                         token_record_events.append(usage_event)
@@ -469,11 +531,21 @@ def _parse_rollout_file_uncached(
                                 usage_event,
                                 trustworthy=event_delta == _normalize_usage(last_u),
                             )
+                            if not has_inherited_history or child_timing_started:
+                                usage_event["model"] = active_model or extracted_model
+                            legacy_tier = turn_tiers.get(active_turn) if active_turn else active_tier
+                            if legacy_tier and not has_inherited_history and event_delta == _normalize_usage(last_u):
+                                usage_event["metadata"]["service_tier"] = legacy_tier
                             event_msg_events.append(usage_event)
                     else:
                         usage_event = _build_usage_event(ts, last_u)
                         if usage_event:
                             legacy_timing.finish(usage_event)
+                            if not has_inherited_history or child_timing_started:
+                                usage_event["model"] = active_model or extracted_model
+                            legacy_tier = turn_tiers.get(active_turn) if active_turn else active_tier
+                            if legacy_tier and not has_inherited_history:
+                                usage_event["metadata"]["service_tier"] = legacy_tier
                             event_msg_fallback_events.append(usage_event)
     except Exception as e:
         read_succeeded = False
@@ -608,7 +680,13 @@ def _codex_thread_session(
         total_tokens = _as_int(parsed.get("total_tokens"))
         start_time = parsed.get("start_time")
         end_time = parsed.get("end_time")
-        usage_events = list(parsed.get("usage_events") or [])
+        # A display model from the last turn cannot price a different turn.
+        # Use only the caller's thread metadata for records lacking evidence.
+        thread_model = str(model or "").strip() or "unknown"
+        usage_events = [
+            event if event.get("model") else {**event, "model": thread_model}
+            for event in parsed.get("usage_events") or []
+        ]
     else:
         call_count = 1 if db_tokens > 0 else 0
         input_tokens = int(db_tokens * 0.8)

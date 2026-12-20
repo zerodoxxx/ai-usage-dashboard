@@ -48,6 +48,8 @@ from src.timezones import as_utc
 # API and frontend. Keep its keys and the three standard rate fields stable.
 MODEL_PRICING: dict[str, dict[str, float]] = {
     # Codex / OpenAI
+    "gpt-6.3-astra": {"uncached_input": 8.0, "cached_input": 0.4, "output": 40.0},
+    "gpt-6.1-terra": {"uncached_input": 1.0, "cached_input": 0.05, "output": 5.0},
     "gpt-6-astra": {"uncached_input": 10.0, "cached_input": 1.0, "output": 50.0},
     "gpt-6-sol": {"uncached_input": 2.00, "cached_input": 0.20, "output": 10.00},
     "gpt-6-luna": {"uncached_input": 0.10, "cached_input": 0.01, "output": 0.50},
@@ -1390,7 +1392,7 @@ def calculate_cost_strict(
     provider: str | None = None, cache_write: int | None = None, cache_creation: int | None = None,
     cache_write_5m: int | None = None, cache_write_1h: int | None = None,
     timestamp: Any = None, catalog: PricingCatalog | None = None,
-    include_cost_breakdown: bool = False,
+    include_cost_breakdown: bool = False, service_tier: str | None = None,
 ) -> dict[str, Any]:
     """Calculate cost without fallback and include model-resolution status."""
     resolution = resolve_pricing_strict(model_name, provider, timestamp=timestamp, catalog=catalog)
@@ -1412,6 +1414,14 @@ def calculate_cost_strict(
         ))
         if cost_split is not None:
             result["_cost_split_usd"] = tuple(cost_split)
+        fast_models = {"gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-luna", "gpt-6.2-sol"}
+        if (str(provider or "").strip().lower() == "codex"
+                and str(service_tier or "").strip().lower() in {"fast", "priority"}
+                and resolution.canonical_model in fast_models):
+            for key in ("cost_cached_usd", "cost_uncached_usd", "savings_usd"):
+                result[key] *= 2
+            if cost_split is not None:
+                result["_cost_split_usd"] = tuple(value * 2 for value in cost_split)
     return result
 
 

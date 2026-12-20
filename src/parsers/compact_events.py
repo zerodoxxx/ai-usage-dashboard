@@ -32,6 +32,9 @@ _KIND_SHIFT = 5
 _MEMO_SPLIT = 128
 _PROVENANCE_SHIFT = 8
 _PROVENANCE_MASK = 3 << _PROVENANCE_SHIFT
+_TIER_SHIFT = 10
+_TIER_MASK = 3 << _TIER_SHIFT
+_TIERS = (None, "default", "priority", "fast")
 
 _PROVENANCE_NONE = 0
 _PROVENANCE_REPORTED = 1
@@ -77,7 +80,7 @@ def _pack_provenance(row: Mapping[str, Any]) -> int:
 
 _MEMO_FLAG_MASK = _MEMO | _MEMO_REPORTED | _TIME_DEPENDENT | _MEMO_SPLIT
 _KIND_MASK = 3 << _KIND_SHIFT
-_EVENT_FLAG_MASK = _MEMO_FLAG_MASK | _TIMED | _TTFT | _KIND_MASK | _PROVENANCE_MASK
+_EVENT_FLAG_MASK = _MEMO_FLAG_MASK | _TIMED | _TTFT | _KIND_MASK | _PROVENANCE_MASK | _TIER_MASK
 
 
 def _clear_memo_columns(ints: array, floats: array, row_count: int) -> None:
@@ -166,6 +169,10 @@ class CompactUsageEvents(Sequence):
         nan = float("nan")
         for index, (row, call_count, timing, ttft) in enumerate(rows):
             flags = _pack_provenance(row) << _PROVENANCE_SHIFT
+            metadata = row.get("metadata")
+            tier = metadata.get("service_tier") if isinstance(metadata, Mapping) else None
+            if tier in _TIERS:
+                flags |= _TIERS.index(tier) << _TIER_SHIFT
             tps_output = 0
             duration = nan
             ttft_seconds = nan
@@ -292,7 +299,7 @@ class CompactUsageEvents(Sequence):
             "cache_write_5m_tokens": write_5m,
             "cache_write_1h_tokens": write_1h,
         }
-        if call_count != 1 or flags & (_TIMED | _TTFT):
+        if call_count != 1 or flags & (_TIMED | _TTFT | _TIER_MASK):
             metadata: dict[str, Any] = {"call_count": call_count}
             if flags & _TIMED:
                 metadata["tps_trustworthy"] = True
@@ -301,6 +308,9 @@ class CompactUsageEvents(Sequence):
             if flags & _TTFT:
                 metadata["ttft_seconds"] = ttft_seconds
                 metadata["ttft_kind"] = _TTFT_KINDS[(flags >> _KIND_SHIFT) & 3]
+            tier = _TIERS[(flags & _TIER_MASK) >> _TIER_SHIFT]
+            if tier:
+                metadata["service_tier"] = tier
             event["metadata"] = metadata
         if flags & _MEMO:
             cost: dict[str, Any] = {

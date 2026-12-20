@@ -85,6 +85,7 @@ _SESSION_METADATA_KEYS = frozenset({
     "t3_capture_fingerprint",
 })
 _EVENT_METADATA_KEYS = frozenset({
+    "service_tier",
     "capture_source_hash",
     "capture_source_hashes",
     "message_id",
@@ -1924,6 +1925,15 @@ def _upsert_session(connection: sqlite3.Connection, provider: str, session: Usag
     )
 
     stored_id = values[0]
+    stored_tiers: dict[str, str] = {}
+    if provider == "codex":
+        for row in connection.execute(
+            "SELECT event_id, metadata_json FROM token_events WHERE provider = ? AND session_id = ?",
+            (provider, stored_id),
+        ):
+            tier = _decode_metadata(row["metadata_json"]).get("service_tier")
+            if row["event_id"] and isinstance(tier, str) and tier in {"priority", "fast", "default"}:
+                stored_tiers[row["event_id"]] = tier
     connection.execute(
         "DELETE FROM token_events WHERE provider = ? AND session_id = ?",
         (provider, stored_id),
@@ -1941,6 +1951,13 @@ def _upsert_session(connection: sqlite3.Connection, provider: str, session: Usag
         event_model = str(event.model or session.model or "unknown").strip() or "unknown"
         event_timestamp = _timestamp_text(event.timestamp) or values[1]
         usage = event.usage
+        event_id = _event_id(provider, stored_id, index, event)
+        event_metadata = dict(event.metadata or {})
+        tier = event_metadata.get("service_tier")
+        if provider != "codex" or not isinstance(tier, str) or tier not in {"priority", "fast", "default"}:
+            event_metadata.pop("service_tier", None)
+            if provider == "codex" and event_id in stored_tiers:
+                event_metadata["service_tier"] = stored_tiers[event_id]
         connection.execute(
             """INSERT INTO token_events (
                 session_id, step_index, timestamp, timestamp_missing, model, input_tokens,
@@ -1969,14 +1986,14 @@ def _upsert_session(connection: sqlite3.Connection, provider: str, session: Usag
                 "additive",
                 usage.cache_write_5m_tokens,
                 usage.cache_write_1h_tokens,
-                _event_id(provider, stored_id, index, event),
+                event_id,
                 event_cached_estimate,
                 event_uncached_cost,
                 event_savings,
                 event_reported_cost,
                 source,
                 currency,
-                _metadata_json(event.metadata, _EVENT_METADATA_KEYS),
+                _metadata_json(event_metadata, _EVENT_METADATA_KEYS),
             ),
         )
     return True

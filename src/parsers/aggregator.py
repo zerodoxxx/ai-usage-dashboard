@@ -379,6 +379,8 @@ def _event_cost(
             or event.get("ephemeral_1h_input_tokens")
         ),
         timestamp=event_ts,
+        service_tier=(event.get("metadata") or {}).get("service_tier")
+        if str(session.get("tool") or session.get("provider") or "").lower() == "codex" else None,
         include_cost_breakdown=True,
     )
     cost: dict[str, Any] = {
@@ -527,6 +529,8 @@ def _refresh_estimated_session_cost(session: UsageSession) -> tuple[_CostSplit |
             cache_write_5m=event_usage.cache_write_5m_tokens,
             cache_write_1h=event_usage.cache_write_1h_tokens,
             timestamp=event.timestamp or event_fallback_time,
+            service_tier=event.metadata.get("service_tier")
+            if str(session.tool or session.provider or "").lower() == "codex" else None,
             include_cost_breakdown=True,
         )
         if "_cost_split_usd" in event_result:
