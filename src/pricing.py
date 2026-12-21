@@ -48,11 +48,16 @@ from src.timezones import as_utc
 # API and frontend. Keep its keys and the three standard rate fields stable.
 MODEL_PRICING: dict[str, dict[str, float]] = {
     # Codex / OpenAI
+    "gpt-6.3-astra": {"uncached_input": 8.0, "cached_input": 0.4, "output": 40.0},
+    "gpt-6.2-astra": {"uncached_input": 8.0, "cached_input": 0.4, "output": 40.0},
+    "gpt-6.1-terra": {"uncached_input": 1.0, "cached_input": 0.05, "output": 5.0},
+    "gpt-6.1-sol": {"uncached_input": 2.0, "cached_input": 0.1, "output": 10.0},
+    "gpt-6.2-sol": {"uncached_input": 2.0, "cached_input": 0.1, "output": 10.0},
     "gpt-6-astra": {"uncached_input": 10.0, "cached_input": 1.0, "output": 50.0},
     "gpt-6-sol": {"uncached_input": 2.00, "cached_input": 0.20, "output": 10.00},
     "gpt-6-luna": {"uncached_input": 0.10, "cached_input": 0.01, "output": 0.50},
     "gpt-5.6-luna": {"uncached_input": 0.20, "cached_input": 0.02, "output": 1.20},
-    "gpt-5.6-sol": {"uncached_input": 4.00, "cached_input": 0.40, "output": 20.00},
+    "gpt-5.6-sol": {"uncached_input": 5.00, "cached_input": 0.50, "output": 30.00},
     "gpt-5.6-terra": {"uncached_input": 2.00, "cached_input": 0.20, "output": 12.00},
     "gpt-5.5": {"uncached_input": 5.00, "cached_input": 0.50, "output": 30.00},
     "gpt-4o": {"uncached_input": 2.50, "cached_input": 1.25, "output": 10.00},
@@ -1385,22 +1390,111 @@ def calculate_cost(
     )
 
 
-def calculate_cost_strict(
+# Fast and Ultrafast rates are multiples of applicable standard rates.
+# https://developers.openai.com/api/docs/pricing
+# https://developers.openai.com/api/docs/pricing.md (full model tables)
+# https://developers.openai.com/api/docs/models/gpt-6-sol
+# https://developers.openai.com/api/docs/models/gpt-6.1-sol
+# https://developers.openai.com/api/docs/models/gpt-6-astra
+_CODEX_FAST_MODELS = frozenset({
+    "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-luna",
+    "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol",
+    "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
+})
+
+# https://developers.openai.com/api/docs/guides/ultrafast-mode
+# Promotional rates for the 6.2 models end on Feb 28, 2027 Pacific time.
+_ULTRA_PROMO_END_UTC = datetime(2027, 3, 1, 8, tzinfo=timezone.utc)
+
+# Long rates apply to all tokens when request input exceeds 272,000,
+# including cached input. https://developers.openai.com/api/docs/pricing.md
+_CODEX_LONG_MODELS = frozenset({
+    "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol",
+    "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
+    "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
+    "gpt-5.5", "gpt-5.5-pro", "gpt-5.4", "gpt-5.4-pro",
+})
+_CODEX_LONG_THRESHOLD = 272_000
+
+
+def codex_context_rates(
+    model: str | None, rates: PricingRates, request_input_tokens: int | None,
+) -> PricingRates:
+    """Return rates for a known request size without changing the catalog."""
+    if (request_input_tokens is None or request_input_tokens <= _CODEX_LONG_THRESHOLD
+            or _normalize(model) not in _CODEX_LONG_MODELS):
+        return rates
+
+    def double_optional(value: float | None) -> float | None:
+        return value * 2 if value is not None else None
+
+    return replace(
+        rates,
+        uncached_input=rates.uncached_input * 2,
+        cached_input=rates.cached_input * 2,
+        output=rates.output * 1.5,
+        cache_write=double_optional(rates.cache_write),
+        cache_creation=double_optional(rates.cache_creation),
+        cache_write_5m=double_optional(rates.cache_write_5m),
+        cache_write_1h=double_optional(rates.cache_write_1h),
+    )
+
+
+def codex_tier_multiplier(model: str | None, service_tier: str | None, timestamp: Any = None) -> float | None:
+    """Return the Codex API tier multiplier, or None when the tier is unpriced."""
+    model_name = _normalize(model)
+    tier = _normalize(service_tier)
+    if tier in ("", "default", "standard", "auto"):
+        return 1.0
+    if tier in ("priority", "fast"):
+        if model_name == "gpt-5.5":
+            return 2.5
+        return 2.0 if model_name in _CODEX_FAST_MODELS else 1.0
+    if tier == "ultrafast":
+        if model_name in ("gpt-6-astra", "gpt-6.1-sol"):
+            return 6.0
+        if model_name in ("gpt-6.2-astra", "gpt-6.2-sol"):
+            when = to_utc_datetime(timestamp) if timestamp is not None else datetime.now(timezone.utc)
+            if when is None:
+                return None
+            return 3.0 if when < _ULTRA_PROMO_END_UTC else 6.0
+    return None
+
+
+def calculate_event_cost_strict(
     model_name: str | None, uncached_input: int | None, cached_input: int | None, output: int | None, *,
     provider: str | None = None, cache_write: int | None = None, cache_creation: int | None = None,
     cache_write_5m: int | None = None, cache_write_1h: int | None = None,
     timestamp: Any = None, catalog: PricingCatalog | None = None,
-    include_cost_breakdown: bool = False,
+    include_cost_breakdown: bool = False, service_tier: str | None = None,
+    request_input_tokens: int | None = None,
 ) -> dict[str, Any]:
-    """Calculate cost without fallback and include model-resolution status."""
+    """Calculate cost for one request, when its original input size is known."""
     resolution = resolve_pricing_strict(model_name, provider, timestamp=timestamp, catalog=catalog)
     result: dict[str, Any] = resolution.as_dict()
+    is_codex = str(provider or "").strip().lower() == "codex"
+    multiplier = (
+        codex_tier_multiplier(resolution.canonical_model, service_tier, timestamp)
+        if is_codex else 1.0
+    )
+    if (is_codex
+            and request_input_tokens is not None and request_input_tokens > _CODEX_LONG_THRESHOLD
+            and _normalize(resolution.canonical_model) in {"gpt-5.5", "gpt-5.4"}
+            and _normalize(service_tier) in {"fast", "priority"}):
+        # The official Fast table lists no long rates for these models.
+        multiplier = None
+    if multiplier is None and resolution.rates is not None:
+        result.update({"status": "unpriced", "priced": False, "cost_cached_usd": None,
+                       "cost_uncached_usd": None, "savings_usd": None})
+        return result
     if resolution.rates is None:
         result.update({"cost_cached_usd": None, "cost_uncached_usd": None, "savings_usd": None})
     else:
         cost_split: list[float] | None = [] if include_cost_breakdown else None
+        rates = (codex_context_rates(resolution.canonical_model, resolution.rates, request_input_tokens)
+                 if is_codex else resolution.rates)
         result.update(_calculate_with_rates(
-            resolution.rates,
+            rates,
             uncached_input,
             cached_input,
             output,
@@ -1412,9 +1506,28 @@ def calculate_cost_strict(
         ))
         if cost_split is not None:
             result["_cost_split_usd"] = tuple(cost_split)
+        if multiplier != 1.0:
+            for key in ("cost_cached_usd", "cost_uncached_usd", "savings_usd"):
+                result[key] *= multiplier
+            if cost_split is not None:
+                result["_cost_split_usd"] = tuple(value * multiplier for value in cost_split)
     return result
 
 
+def calculate_cost_strict(
+    model_name: str | None, uncached_input: int | None, cached_input: int | None, output: int | None, *,
+    provider: str | None = None, cache_write: int | None = None, cache_creation: int | None = None,
+    cache_write_5m: int | None = None, cache_write_1h: int | None = None,
+    timestamp: Any = None, catalog: PricingCatalog | None = None,
+    include_cost_breakdown: bool = False, service_tier: str | None = None,
+) -> dict[str, Any]:
+    """Calculate aggregate cost without assuming a request context size."""
+    return calculate_event_cost_strict(
+        model_name, uncached_input, cached_input, output, provider=provider,
+        cache_write=cache_write, cache_creation=cache_creation, cache_write_5m=cache_write_5m,
+        cache_write_1h=cache_write_1h, timestamp=timestamp, catalog=catalog,
+        include_cost_breakdown=include_cost_breakdown, service_tier=service_tier,
+    )
 resolve_cost_strict = calculate_cost_strict
 
 

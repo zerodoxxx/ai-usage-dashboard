@@ -85,6 +85,8 @@ _SESSION_METADATA_KEYS = frozenset({
     "t3_capture_fingerprint",
 })
 _EVENT_METADATA_KEYS = frozenset({
+    "service_tier",
+    "request_input_tokens",
     "capture_source_hash",
     "capture_source_hashes",
     "message_id",
@@ -97,6 +99,16 @@ _EVENT_METADATA_KEYS = frozenset({
     "synthetic",
     "call_count",
 })
+_CODEX_SERVICE_TIERS = frozenset({"default", "priority", "fast", "ultrafast", "unknown"})
+
+
+def _request_size_eligible(provider: str, metadata: dict[str, Any], session_metadata: dict[str, Any]) -> bool:
+    return (
+        provider == "codex"
+        and not metadata.get("synthetic")
+        and metadata.get("call_count", 1) == 1
+        and session_metadata.get("capture_quality") != "state-summary"
+    )
 
 
 def resolve_db_path(db_path: str | Path | None = None) -> Path:
@@ -740,12 +752,25 @@ def read_usage_sessions(
         sessions: list[UsageSession] = []
         for row in session_rows:
             stored_id = str(row["session_id"] or "")
+            session_metadata = _read_session_metadata(
+                row["metadata_json"] if "metadata_json" in row_keys else None, canonical,
+            )
             raw_events: list[UsageEvent] = []
             for event_row in events_by_session.get(stored_id, []):
                 event_usage = TokenUsage(
                     **_usage_from_row_fields(event_row, keys),
                     preserve_total=True,
                 )
+                event_id = event_row["event_id"] if "event_id" in keys else None
+                metadata = _decode_metadata(event_row["metadata_json"] if "metadata_json" in keys else None)
+                size = metadata.get("request_input_tokens")
+                eligible = _request_size_eligible(canonical, metadata, session_metadata)
+                if type(size) is not int or size < 0 or not eligible:
+                    metadata.pop("request_input_tokens", None)
+                if (eligible and "request_input_tokens" not in metadata
+                        and isinstance(event_id, str) and event_id.startswith("resp_")
+                        ):
+                    metadata["request_input_tokens"] = event_usage.input_tokens
                 raw_events.append(UsageEvent(
                     timestamp=(
                         None
@@ -755,8 +780,8 @@ def read_usage_sessions(
                     usage=event_usage,
                     model=event_row["model"] if "model" in keys else row["model"],
                     cost=_cost_from_row(event_row, keys=keys),
-                    event_id=event_row["event_id"] if "event_id" in keys else None,
-                    metadata=_decode_metadata(event_row["metadata_json"] if "metadata_json" in keys else None),
+                    event_id=event_id,
+                    metadata=metadata,
                 ))
 
             usage = TokenUsage(
@@ -777,9 +802,7 @@ def read_usage_sessions(
                 usage=usage,
                 events=raw_events,
                 cost=_cost_from_row(row, keys=row_keys),
-                metadata=_read_session_metadata(
-                    row["metadata_json"] if "metadata_json" in row_keys else None, canonical,
-                ),
+                metadata=session_metadata,
                 call_count=row["call_count"] if "call_count" in row_keys else len(raw_events),
             ))
         return sessions
@@ -1924,6 +1947,26 @@ def _upsert_session(connection: sqlite3.Connection, provider: str, session: Usag
     )
 
     stored_id = values[0]
+    stored_tiers: dict[str, tuple[str, tuple[Any, ...]]] = {}
+    stored_request_sizes: dict[str, int] = {}
+    tier_identity_fields = (
+        "model", "input_tokens", "cached_input_tokens", "output_tokens", "cache_write_tokens",
+        "reasoning_output_tokens", "total_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens",
+    )
+    if provider == "codex":
+        for row in connection.execute(
+            f"SELECT event_id, metadata_json, {', '.join(tier_identity_fields)} "
+            "FROM token_events WHERE provider = ? AND session_id = ?",
+            (provider, stored_id),
+        ):
+            stored_metadata = _decode_metadata(row["metadata_json"])
+            tier = stored_metadata.get("service_tier")
+            size = stored_metadata.get("request_input_tokens")
+            if (row["event_id"] and type(size) is int and size >= 0
+                    and _request_size_eligible(provider, stored_metadata, session.metadata)):
+                stored_request_sizes[row["event_id"]] = size
+            if row["event_id"] and isinstance(tier, str) and tier in _CODEX_SERVICE_TIERS:
+                stored_tiers[row["event_id"]] = (tier, tuple(row[field] for field in tier_identity_fields))
     connection.execute(
         "DELETE FROM token_events WHERE provider = ? AND session_id = ?",
         (provider, stored_id),
@@ -1941,6 +1984,22 @@ def _upsert_session(connection: sqlite3.Connection, provider: str, session: Usag
         event_model = str(event.model or session.model or "unknown").strip() or "unknown"
         event_timestamp = _timestamp_text(event.timestamp) or values[1]
         usage = event.usage
+        event_id = _event_id(provider, stored_id, index, event)
+        event_metadata = dict(event.metadata or {})
+        size = event_metadata.get("request_input_tokens")
+        eligible = _request_size_eligible(provider, event_metadata, session.metadata)
+        if not eligible or type(size) is not int or size < 0:
+            event_metadata.pop("request_input_tokens", None)
+            if eligible and event_id in stored_request_sizes:
+                event_metadata["request_input_tokens"] = stored_request_sizes[event_id]
+        clear_tier = event_metadata.pop("_clear_service_tier", False) is True
+        tier = event_metadata.get("service_tier")
+        if clear_tier or provider != "codex" or not isinstance(tier, str) or tier not in _CODEX_SERVICE_TIERS:
+            event_metadata.pop("service_tier", None)
+            prior = stored_tiers.get(event_id) if provider == "codex" else None
+            identity = (event_model, *(getattr(usage, field) for field in tier_identity_fields[1:]))
+            if not clear_tier and tier is None and prior is not None and prior[1] == identity:
+                event_metadata["service_tier"] = prior[0]
         connection.execute(
             """INSERT INTO token_events (
                 session_id, step_index, timestamp, timestamp_missing, model, input_tokens,
@@ -1969,14 +2028,14 @@ def _upsert_session(connection: sqlite3.Connection, provider: str, session: Usag
                 "additive",
                 usage.cache_write_5m_tokens,
                 usage.cache_write_1h_tokens,
-                _event_id(provider, stored_id, index, event),
+                event_id,
                 event_cached_estimate,
                 event_uncached_cost,
                 event_savings,
                 event_reported_cost,
                 source,
                 currency,
-                _metadata_json(event.metadata, _EVENT_METADATA_KEYS),
+                _metadata_json(event_metadata, _EVENT_METADATA_KEYS),
             ),
         )
     return True

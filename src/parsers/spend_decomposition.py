@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from src.pricing import PRICING_CATALOG, PricingCatalog, PricingRates
+from src.pricing import PRICING_CATALOG, PricingCatalog, PricingRates, codex_tier_multiplier
 
 COMPONENT_KEYS: tuple[str, ...] = (
     "sessions",
@@ -45,6 +45,9 @@ class _ModelAggregate:
     has_uncached_cost: bool = True
     unpriced: bool = False
     reliable_source: bool = True
+    codex: bool = False
+    rate_details: dict[str, Any] | None = None
+    details_complete: bool = True
 
 
 def _as_nonneg_int(value: Any) -> int:
@@ -193,6 +196,18 @@ def _aggregate_period_models(
 
         agg.unpriced = agg.unpriced or unpriced
         agg.reliable_source = agg.reliable_source and reliable
+        agg.codex = agg.codex or str(row.get("tool") or "").lower() == "codex"
+        details = row.get("_codex_rate_details")
+        if isinstance(details, Mapping) and details.get("valid") and len(details.get("weighted", ())) == 4 and len(details.get("neutral", ())) == 4:
+            if agg.rate_details is None:
+                agg.rate_details = {"weighted": [0.0] * 4, "neutral": [0.0] * 4, "weight": 0, "uncached": 0.0}
+            for name in ("weighted", "neutral"):
+                for index, value in enumerate(details[name]):
+                    agg.rate_details[name][index] += float(value)
+            agg.rate_details["weight"] += int(details.get("weight") or 0)
+            agg.rate_details["uncached"] += float(details.get("uncached") or 0.0)
+        else:
+            agg.details_complete = False
 
     return merged, any_unpriced
 
@@ -253,6 +268,33 @@ def _infer_effective_schedule(
     has_tier_rates = off_peak_rates is not None and off_peak_rates != peak_rates
     actual_cached = agg.est_cost_cached_usd
     calls = max(1, agg.call_count)
+
+    if agg.codex and agg.details_complete and agg.rate_details and agg.rate_details["weight"]:
+        buckets = (agg.uncached_input, agg.cached_input, agg.cache_write, agg.output)
+        detail = agg.rate_details
+        observed = sum(detail["weighted"])
+        tol = max(1e-6 + 0.5e-6 * calls, 1e-4 * max(observed, abs(actual_cached)))
+        uncached_ok = not agg.has_uncached_cost or abs(detail["uncached"] - agg.est_cost_uncached_usd) <= tol
+        if abs(observed - actual_cached) <= tol and uncached_ok:
+            schedule = tuple(
+                detail["weighted"][i] / n if n else detail["neutral"][i] / detail["weight"]
+                for i, n in enumerate(buckets)
+            )
+            return schedule, True
+
+    # Bare model rows can establish an all-Fast schedule only when both
+    # cached and uncached totals match it. Mixed tiers need event details.
+    if agg.codex and agg.rate_details is None and agg.has_uncached_cost and off_peak_rates in (None, peak_rates):
+        multiplier = codex_tier_multiplier(agg.model_name, "fast")
+        # When Ultrafast exists, an aggregate averaging 2x can also be a mix
+        # of Standard and Ultrafast; the event tiers are needed to distinguish it.
+        if (multiplier is not None and multiplier != 1.0
+                and codex_tier_multiplier(agg.model_name, "ultrafast") is None):
+            rw = _default_write_rate(peak_rates)
+            cached, uncached = _cost_for_rates(agg, peak_rates.uncached_input, peak_rates.cached_input, rw, peak_rates.output)
+            tol = max(1e-6 + 0.5e-6 * calls, 1e-4 * max(abs(actual_cached), abs(uncached * multiplier)))
+            if abs(actual_cached - cached * multiplier) <= tol and abs(agg.est_cost_uncached_usd - uncached * multiplier) <= tol:
+                return tuple(rate * multiplier / 1_000_000.0 for rate in (peak_rates.uncached_input, peak_rates.cached_input, rw, peak_rates.output)), True
 
     if has_tier_rates:
         assert off_peak_rates is not None

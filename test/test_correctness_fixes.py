@@ -315,25 +315,17 @@ def test_merging_reported_cost_sessions_preserves_reported_total() -> None:
     assert float(merged[0].cost.reported_usd) == 1.0
 
 
-def test_mixed_reported_and_estimated_event_costs_are_not_dropped(monkeypatch) -> None:
+def test_mixed_reported_and_estimated_event_costs_are_not_dropped() -> None:
     import src.parsers.aggregator as aggregator
 
-    def fake_cost(*_args, **_kwargs):
-        return {
-            "status": "known",
-            "cost_cached_usd": 0.4,
-            "cost_uncached_usd": 0.4,
-            "savings_usd": 0.0,
-        }
-
-    monkeypatch.setattr(aggregator, "calculate_cost_strict", fake_cost)
-    usage = TokenUsage(input_tokens=1_000_000)
+    # At the bundled GPT-5.6 Sol input rate of $5/M, each estimate is $0.40.
+    usage = TokenUsage(input_tokens=80_000)
     session = UsageSession(
         id="mixed-cost",
         tool="codex",
         provider="codex",
         model="gpt-5.6-sol",
-        usage=TokenUsage(input_tokens=2_000_000),
+        usage=TokenUsage(input_tokens=160_000),
         events=[
             UsageEvent(
                 event_id="reported",
@@ -347,7 +339,7 @@ def test_mixed_reported_and_estimated_event_costs_are_not_dropped(monkeypatch) -
                 timestamp=datetime(2026, 9, 18, 10, 1, tzinfo=timezone.utc),
                 model="gpt-5.6-sol",
                 usage=usage,
-                cost=CostEstimate(cached_usd=0.4, source="estimated"),
+                cost=CostEstimate(cached_usd=0.1, source="estimated"),
             ),
         ],
         cost=CostEstimate(cached_usd=0.2, reported_usd=0.2, source="reported"),

@@ -18,6 +18,30 @@ START = datetime(2026, 9, 16, 1, tzinfo=timezone.utc)
 DAY = datetime(2026, 9, 16, tzinfo=timezone.utc)
 
 
+@pytest.mark.parametrize("tier", ["default", "priority", "fast", "ultrafast", "unknown"])
+def test_service_tier_survives_compaction_and_restart_cache(tier) -> None:
+    row = {"input_tokens": 10, "output_tokens": 5,
+           "token_source": "reported", "metadata": {"service_tier": tier}}
+    packed = CompactUsageEvents.pack([(row, 2, (5, 2.0), (0.5, "turn"))], fallback_time=None)
+    restored = CompactUsageEvents._from_cache_state(packed._cache_state(None, None), None, None)
+    for event in (packed[0], restored[0]):
+        assert event["metadata"]["service_tier"] == tier
+        assert event["metadata"]["call_count"] == 2
+        assert event["metadata"]["tps_duration_seconds"] == 2.0
+        assert event["metadata"]["ttft_kind"] == "turn"
+        assert event["token_source"] == "reported"
+
+
+def test_restart_cache_rejects_unknown_tier_flag() -> None:
+    packed = CompactUsageEvents.pack([({}, 1, None, None)], fallback_time=None)._cache_state(None, None)
+    ints = array("q")
+    ints.frombytes(b64decode(packed["ints"]))
+    ints[-1] |= 7 << 10
+    packed["ints"] = b64encode(ints.tobytes()).decode("ascii")
+    with pytest.raises(ValueError, match="invalid event flags"):
+        CompactUsageEvents._from_cache_state(packed, None, None)
+
+
 def _at(hour: int, minute: int = 0) -> datetime:
     return datetime(2026, 9, 16, hour, minute, tzinfo=timezone.utc)
 
@@ -212,7 +236,7 @@ def test_private_cache_rejects_inconsistent_columns(monkeypatch) -> None:
     packed = events._cache_state(catalog, catalog.version)
     ints = array("q")
     ints.frombytes(b64decode(packed["ints"]))
-    ints[11] |= 1 << 20
+    ints[12] |= 1 << 20
     for changes in (
         {"byteorder": "big" if sys.byteorder == "little" else "little"},
         {"count": len(events) + 1},

@@ -969,3 +969,38 @@ def test_event_reported_cost_without_cached_cost_is_not_double_counted_in_residu
     assert sum(c.reported_cost_usd or 0.0 for c in contribs) == pytest.approx(1.0)
     assert sum(c.cost_cached_usd or 0.0 for c in contribs) == pytest.approx(1.0)
     assert sum(c.cost_uncached_usd or 0.0 for c in contribs) == pytest.approx(1.0)
+
+
+def test_codex_fast_events_keep_tier_through_simulation_and_compaction():
+    fast = _event('gpt-6-luna', uncached_input=1_000_000, metadata={'service_tier': 'priority'})
+    standard = _event('gpt-6-luna', uncached_input=1_000_000, metadata={'service_tier': 'default'})
+    events = CompactUsageEvents.pack([(fast, 1, None, None), (standard, 1, None, None)], fallback_time=None)
+    session = _session('codex', 'tier-mix', 'gpt-6-luna', uncached_input=2_000_000,
+                       call_count=2, usage_events=events)
+    identity = simulate_model_routing([session], source_model='gpt-6-luna', role='all', destination_model='gpt-6-luna')
+    assert identity['baseline_cost_usd'] == pytest.approx(0.3)
+    assert identity['simulated_cost_usd'] == pytest.approx(0.3)
+    replacement = simulate_model_routing([session], source_model='gpt-6-luna', role='all', destination_model='gpt-6-astra')
+    assert replacement['baseline_cost_usd'] == pytest.approx(0.3)
+    assert replacement['simulated_cost_usd'] == pytest.approx(30.0)
+    cross_provider = simulate_model_routing([session], source_model='gpt-6-luna', role='all', destination_model='Claude Opus 4.6')
+    assert cross_provider['baseline_cost_usd'] == pytest.approx(0.3)
+    assert cross_provider['simulated_cost_usd'] == pytest.approx(10.0)
+
+
+def test_fast_pricing_is_limited_to_codex_events_and_preserves_reported_cost():
+    fast = _event('gpt-6-luna', uncached_input=1_000_000, cached_input=1_000_000,
+                  output=1_000_000, metadata={'service_tier': 'fast'})
+    codex = _session('codex', 'fast', 'gpt-6-luna', uncached_input=1_000_000,
+                     cached_input=1_000_000, output=1_000_000, usage_events=[fast])
+    non_codex = _session('openai', 'ordinary', 'gpt-6-luna', uncached_input=1_000_000,
+                         cached_input=1_000_000, output=1_000_000, usage_events=[fast])
+    result = simulate_model_routing([codex, non_codex], source_model='gpt-6-luna',
+                                    role='all', destination_model='gpt-6-luna')
+    assert result['baseline_cost_usd'] == pytest.approx(1.83)
+    reported = _event('gpt-6-luna', uncached_input=1_000_000, metadata={'service_tier': 'priority'},
+                      reported_cost_usd=7, cost_source='reported')
+    session = _session('codex', 'reported', 'gpt-6-luna', uncached_input=1_000_000, usage_events=[reported])
+    result = simulate_model_routing([session], source_model='gpt-6-luna', role='all', destination_model='gpt-6-luna')
+    assert result['baseline_cost_usd'] == pytest.approx(7)
+    assert result['simulated_cost_usd'] == pytest.approx(7)

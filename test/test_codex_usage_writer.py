@@ -111,6 +111,38 @@ def test_subagent_stop_targets_agent_transcript_and_never_parent_model(
     ]
 
 
+def test_forked_child_hook_stores_its_model_and_timing(tmp_path: Path) -> None:
+    child, parent, turn = 'child-thread', 'parent-thread', 'child-turn'
+    usage = {'input_tokens': 100, 'cached_input_tokens': 20, 'output_tokens': 10, 'total_tokens': 110}
+    records = [
+        ('00', 'session_meta', {'id': child, 'forked_from_id': parent}),
+        ('01', 'turn_context', {'turn_id': 'parent-turn', 'model': 'gpt-6.3-astra'}),
+        ('02', 'response_item', {'type': 'message', 'role': 'user'}),
+        ('03', 'response_item', {'type': 'message', 'role': 'assistant'}),
+        ('04', 'event_msg', {'type': 'thread_settings_applied', 'thread_id': child, 'thread_settings': {'model': 'gpt-6.1-terra', 'service_tier': 'priority'}}),
+        ('05', 'event_msg', {'type': 'task_started', 'turn_id': turn}),
+        ('06', 'turn_context', {'turn_id': turn, 'model': 'gpt-6.1-terra'}),
+        ('07', 'response_item', {'type': 'message', 'role': 'user'}),
+        ('08', 'response_item', {'type': 'message', 'role': 'assistant'}),
+        ('10', 'token_usage_record', {'thread_id': child, 'session_id': parent, 'turn_id': turn, 'response_id': 'resp-child', 'model': 'gpt-6.1-terra', 'usage': usage}),
+        ('11', 'event_msg', {'type': 'task_complete', 'turn_id': turn, 'time_to_first_token_ms': 1000}),
+    ]
+    rollout = tmp_path / 'rollout-child.jsonl'
+    rollout.write_text(''.join(json.dumps({'timestamp': f'2026-12-20T00:00:{second}Z', 'type': kind, 'payload': payload}) + '\n' for second, kind, payload in records))
+    db_path = tmp_path / 'usage.db'
+    assert writer.process_hook_payload({'hook_event_name': 'SubagentStop', 'session_id': parent, 'agent_id': child, 'agent_transcript_path': str(rollout)}, db_path=db_path, codex_dir=tmp_path / 'codex') == 110
+    (session,) = read_usage_sessions('codex', db_path)
+    (event,) = session.events
+    assert event.model == 'gpt-6.1-terra'
+    assert event.usage.input_tokens == 100
+    assert event.usage.cached_input_tokens == 20
+    assert event.usage.output_tokens == 10
+    assert event.metadata['service_tier'] == 'priority'
+    assert event.metadata['tps_duration_seconds'] == pytest.approx(3.0)
+    assert event.metadata['tps_trustworthy'] is True
+    assert event.metadata['ttft_seconds'] == pytest.approx(1.0)
+
+
 def test_no_usage_is_a_successful_skip_and_does_not_create_database(
     tmp_path: Path,
     monkeypatch,
