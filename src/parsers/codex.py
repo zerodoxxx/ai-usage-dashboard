@@ -16,7 +16,7 @@ from typing import Any
 
 from .contracts import UsageSession
 from .file_cache import ParsedFileCache
-from ..pricing import calculate_cost_strict
+from ..pricing import calculate_event_cost_strict
 
 logger = logging.getLogger(__name__)
 
@@ -508,6 +508,8 @@ def _parse_rollout_file_uncached(
                             else not has_inherited_history
                         )
                         if own_record:
+                            if type(u.get("input_tokens")) is int and u["input_tokens"] >= 0:
+                                usage_event["metadata"]["request_input_tokens"] = u["input_tokens"]
                             event_turn = str(payload.get("turn_id") or "")
                             raw_tier = payload.get("service_tier")
                             tier = _codex_service_tier(raw_tier)
@@ -576,10 +578,14 @@ def _parse_rollout_file_uncached(
                                 usage_event,
                                 trustworthy=event_delta == _normalize_usage(last_u),
                             )
+                            if (event_delta == _normalize_usage(last_u)
+                                    and type(last_u.get("input_tokens")) is int
+                                    and last_u["input_tokens"] >= 0):
+                                usage_event["metadata"]["request_input_tokens"] = last_u["input_tokens"]
                             if not has_inherited_history or child_timing_started:
                                 usage_event["model"] = active_model or extracted_model
                             legacy_tier = turn_tiers.get(active_turn) if active_turn else active_tier
-                            if legacy_tier and not has_inherited_history and (
+                            if legacy_tier and (not has_inherited_history or child_timing_started) and (
                                 legacy_tier == "unknown" or event_delta == _normalize_usage(last_u)
                             ):
                                 usage_event["metadata"]["service_tier"] = legacy_tier
@@ -592,10 +598,12 @@ def _parse_rollout_file_uncached(
                         usage_event = _build_usage_event(ts, last_u)
                         if usage_event:
                             legacy_timing.finish(usage_event)
+                            if type(last_u.get("input_tokens")) is int and last_u["input_tokens"] >= 0:
+                                usage_event["metadata"]["request_input_tokens"] = last_u["input_tokens"]
                             if not has_inherited_history or child_timing_started:
                                 usage_event["model"] = active_model or extracted_model
                             legacy_tier = turn_tiers.get(active_turn) if active_turn else active_tier
-                            if legacy_tier and not has_inherited_history:
+                            if legacy_tier and (not has_inherited_history or child_timing_started):
                                 usage_event["metadata"]["service_tier"] = legacy_tier
                             elif active_turn in ambiguous_tier_turns:
                                 usage_event["metadata"]["_clear_service_tier"] = True
@@ -639,6 +647,8 @@ def _parse_rollout_file_uncached(
             usage_events = token_record_events
         elif event_msg_events and message_totals == target_totals:
             usage_events = event_msg_events
+        elif event_msg_fallback_events and _event_totals(event_msg_fallback_events) == target_totals:
+            usage_events = event_msg_fallback_events
         else:
             # Preserve response identities when neither partial stream covers
             # the target; a shorter legacy stream must not collapse responses.
@@ -775,20 +785,25 @@ def _codex_thread_session(
             "total_tokens": total_tokens,
         }]
 
-    priced = calculate_cost_strict(
-        selected_model,
-        uncached_input,
-        cached_input,
-        output,
-        provider="codex",
-        cache_write=cache_write_tokens,
-        timestamp=created_at_iso or start_time,
-    )
-    cost = {
-        "cost_cached_usd": float(priced.get("cost_cached_usd") or 0.0),
-        "cost_uncached_usd": float(priced.get("cost_uncached_usd") or 0.0),
-        "savings_usd": float(priced.get("savings_usd") or 0.0),
-    }
+    cost = dict.fromkeys(("cost_cached_usd", "cost_uncached_usd", "savings_usd"), 0.0)
+    for event in usage_events:
+        event_input = _as_int(event.get("input_tokens"))
+        event_cached = min(event_input, _as_int(event.get("cached_input_tokens")))
+        metadata = event.get("metadata") or {}
+        priced = calculate_event_cost_strict(
+            event.get("model") or selected_model,
+            event_input - event_cached,
+            event_cached,
+            _as_int(event.get("output_tokens")),
+            provider="codex",
+            cache_write=_as_int(event.get("cache_write_input_tokens")),
+            timestamp=event.get("timestamp") or created_at_iso or start_time,
+            service_tier=metadata.get("service_tier"),
+            request_input_tokens=metadata.get("request_input_tokens"),
+        )
+        if priced.get("status") == "known":
+            for key in cost:
+                cost[key] += float(priced.get(key) or 0.0)
     total_input = uncached_input + cached_input + cache_write_tokens
     cache_hit_rate = (
         round(cached_input / (uncached_input + cached_input) * 100.0, 2)

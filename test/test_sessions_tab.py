@@ -654,6 +654,44 @@ process.stdout.write(JSON.stringify({ badge: badge.textContent, rows: tbody.inne
 """
 
 
+def test_model_table_distinguishes_partial_and_mixed_costs() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for the dashboard integration harness")
+    js_dir = Path(__file__).resolve().parents[1] / "src" / "static" / "js"
+    script = r"""
+const fs = require('node:fs'), vm = require('node:vm');
+const window = { DashboardApi: { getModelRates: () => null } };
+const document = { getElementById: () => null };
+const sandbox = { window, document, console, Intl };
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), sandbox);
+vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), sandbox);
+function render(row) {
+  const tbody = { innerHTML: '', closest: () => null }, banner = { textContent: '', hidden: true };
+  window.DashboardTables.renderModelTable([row], { tbody, unpricedBanner: banner });
+  const ledger = { innerHTML: '', setAttribute() {}, removeAttribute() {} };
+  window.DashboardTables.renderModelLedger([row], ledger);
+  return { html: tbody.innerHTML, banner: banner.textContent, ledger: ledger.innerHTML };
+}
+const base = { model: 'gpt-6-luna', tool: 'codex', total_tokens: 10, est_cost_cached_usd: 2.5 };
+process.stdout.write(JSON.stringify({
+  partial: render({ ...base, pricing_status: 'mixed', cost_available: false, unpriced: true }),
+  mixed: render({ ...base, pricing_status: 'mixed', cost_available: true }),
+  unknown: render({ ...base, pricing_status: 'unpriced', cost_available: false, unpriced: true }),
+}));
+"""
+    result = subprocess.run([node, "-e", script, str(js_dir / "utils.js"), str(js_dir / "tables.js")],
+                            check=True, capture_output=True, text=True, timeout=20)
+    rows = json.loads(result.stdout)
+    assert "$2.5000" in rows["partial"]["html"]
+    assert "Some costs are unavailable. The displayed amount is a partial total." in rows["partial"]["html"]
+    assert 'aria-label="Partial total $2.50. Some costs are unavailable."' in rows["partial"]["ledger"]
+    assert 'aria-label="Cost unavailable"' in rows["unknown"]["ledger"]
+    assert "$2.50" not in rows["unknown"]["ledger"]
+    assert "no catalog rate" not in rows["unknown"]["html"]
+    assert "reported and others are estimated" in rows["mixed"]["html"]
+
+
 def _render_sessions(page: dict, search_query: str = "") -> dict:
     node = shutil.which("node")
     if node is None:

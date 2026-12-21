@@ -42,8 +42,9 @@ _PROVENANCE_ESTIMATED = 2
 _PROVENANCE_UNKNOWN = 3
 
 # Integer columns: input, cached, uncached, output, reasoning, total,
-# cache_write, cache_write_5m, cache_write_1h, call_count, tps_output, flags.
-_INT_STRIDE = 12
+# cache_write, cache_write_5m, cache_write_1h, call_count, tps_output,
+# original request input tokens (-1 when unknown), flags.
+_INT_STRIDE = 13
 # Float columns: tps_duration, ttft_seconds, then the memoized cached,
 # uncached and savings cost, followed by the four cost split components.
 _FLOAT_STRIDE = 9
@@ -171,6 +172,10 @@ class CompactUsageEvents(Sequence):
             flags = _pack_provenance(row) << _PROVENANCE_SHIFT
             metadata = row.get("metadata")
             tier = metadata.get("service_tier") if isinstance(metadata, Mapping) else None
+            request_input = metadata.get("request_input_tokens") if isinstance(metadata, Mapping) else None
+            if (type(request_input) is not int or request_input < 0 or call_count != 1
+                    or (isinstance(metadata, Mapping) and metadata.get("synthetic"))):
+                request_input = -1
             if tier in _TIERS:
                 flags |= _TIERS.index(tier) << _TIER_SHIFT
             tps_output = 0
@@ -208,7 +213,7 @@ class CompactUsageEvents(Sequence):
                 _int(row.get("uncached_input_tokens")), _int(row.get("output_tokens")),
                 _int(row.get("reasoning_output_tokens")), _int(row.get("total_tokens")),
                 _int(row.get("cache_write_tokens")), _int(row.get("cache_write_5m_tokens")),
-                _int(row.get("cache_write_1h_tokens")), call_count, tps_output, flags,
+                _int(row.get("cache_write_1h_tokens")), call_count, tps_output, request_input, flags,
             ))
             floats.extend((duration, ttft_seconds, *memo_cost, *memo_split))
             timestamps.append(row.get("timestamp"))
@@ -236,7 +241,7 @@ class CompactUsageEvents(Sequence):
                 inputs = max(0, ints[offset + 1]) + max(0, ints[offset + 2])
             tokens = inputs + max(0, ints[offset + 3]) + max(0, ints[offset + 6])
             tokens = tokens or max(0, ints[offset + 5])
-            provenance = (ints[offset + 11] & _PROVENANCE_MASK) >> _PROVENANCE_SHIFT
+            provenance = (ints[offset + _INT_STRIDE - 1] & _PROVENANCE_MASK) >> _PROVENANCE_SHIFT
             if provenance == _PROVENANCE_ESTIMATED or (provenance == _PROVENANCE_NONE and fallback == "estimated"):
                 estimated += tokens
             elif provenance == _PROVENANCE_UNKNOWN or (provenance == _PROVENANCE_NONE and fallback == "unknown"):
@@ -285,7 +290,7 @@ class CompactUsageEvents(Sequence):
         self, index: int, ints: Iterable[int], floats: Iterable[float], timestamp: str | None, model: str | None,
     ) -> dict[str, Any]:
         (input_tokens, cached, uncached, output, reasoning, total,
-         cache_write, write_5m, write_1h, call_count, tps_output, flags) = ints
+         cache_write, write_5m, write_1h, call_count, tps_output, request_input, flags) = ints
         (duration, ttft_seconds, cost_cached, cost_uncached, savings,
          cache_read_cost, cache_write_cost, input_cost, output_cost) = floats
         event: dict[str, Any] = {
@@ -299,7 +304,7 @@ class CompactUsageEvents(Sequence):
             "cache_write_5m_tokens": write_5m,
             "cache_write_1h_tokens": write_1h,
         }
-        if call_count != 1 or flags & (_TIMED | _TTFT | _TIER_MASK):
+        if call_count != 1 or flags & (_TIMED | _TTFT | _TIER_MASK) or request_input >= 0:
             metadata: dict[str, Any] = {"call_count": call_count}
             if flags & _TIMED:
                 metadata["tps_trustworthy"] = True
@@ -311,6 +316,8 @@ class CompactUsageEvents(Sequence):
             tier = _TIERS[(flags & _TIER_MASK) >> _TIER_SHIFT]
             if tier:
                 metadata["service_tier"] = tier
+            if request_input >= 0:
+                metadata["request_input_tokens"] = request_input
             event["metadata"] = metadata
         if flags & _MEMO:
             cost: dict[str, Any] = {
@@ -485,6 +492,8 @@ class CompactUsageEvents(Sequence):
             raise ValueError(f"CompactUsageEvents numeric arrays invalid: {exc}") from exc
         if len(ints) != n_events * _INT_STRIDE:
             raise ValueError("CompactUsageEvents ints array length mismatch")
+        if any(value < -1 for value in ints[_INT_STRIDE - 2::_INT_STRIDE]):
+            raise ValueError("CompactUsageEvents request input tokens invalid")
         if len(floats) != n_events * _FLOAT_STRIDE:
             raise ValueError("CompactUsageEvents floats array length mismatch")
 

@@ -297,9 +297,12 @@
         : rate === null
           ? '<span class="ledger__rate-num">–</span>'
           : `<span class="ledger__rate-num">${escapeHtml(formatRate(rate))}</span><span class="ratebar" style="width:${maxRate > 0 ? Math.max(0, Math.min(100, (rate / maxRate) * 100)) : 0}%"></span>`;
-      const costHtml = unpriced
-        ? '<span aria-label="Unavailable; no catalog rate">–</span>'
-        : escapeHtml(formatUsd(cost, 2));
+      const partial = m.pricing_status === 'mixed' && m.cost_available === false;
+      const costHtml = unpriced && !partial
+        ? '<span aria-label="Cost unavailable">–</span>'
+        : partial
+          ? `<span title="Some costs are unavailable. The displayed amount is a partial total." aria-label="Partial total ${escapeHtml(formatUsd(cost, 2))}. Some costs are unavailable.">${escapeHtml(formatUsd(cost, 2))}</span>`
+          : escapeHtml(formatUsd(cost, 2));
 
       return `
         <div class="ledger__row" role="row" data-model-key="${escapeHtml(m.key || '')}" tabindex="0">
@@ -371,7 +374,7 @@
           .map((m) => `${m.model || 'unknown'} (${m.provider || m.tool || 'unknown provider'})`)
           .join(', ');
         const extra = unpricedRows.length > 3 ? ` +${unpricedRows.length - 3} more` : '';
-        unpricedBanner.textContent = `${unpricedRows.length} model${unpricedRows.length === 1 ? '' : 's'} unpriced: add rates in PricingCatalog (${names}${extra})`;
+        unpricedBanner.textContent = `${unpricedRows.length} model${unpricedRows.length === 1 ? '' : 's'} with unavailable cost estimates (${names}${extra})`;
         unpricedBanner.hidden = false;
       } else {
         unpricedBanner.textContent = '';
@@ -405,6 +408,8 @@
       const tokTitle = est ? ` title="${escapeHtml(EST_TOOLTIP)}"` : '';
       // Backend flags models with no catalog rate; never backfill fallback rates.
       const isUnpricedRow = m.unpriced === true || m.priced === false;
+      const isPartial = m.pricing_status === 'mixed' && m.cost_available === false;
+      const hideCost = isUnpricedRow && !isPartial;
 
       const rates = isUnpricedRow ? null : window.DashboardApi.getModelRates(
         ctx.pricingData,
@@ -417,21 +422,21 @@
       const hitRate = Number(m.cache_hit_rate) || 0;
 
       const providerLabel = String(m.provider || m.tool || '');
-      const unpricedTitle = `Unpriced model: no catalog rate for ${modelName}${providerLabel ? ` (${providerLabel})` : ''}`;
+      const unpricedTitle = `Cost unavailable for some or all usage of ${modelName}${providerLabel ? ` (${providerLabel})` : ''}`;
       const unpricedPill = isUnpricedRow
         ? `<span class="chip" title="${escapeHtml(unpricedTitle)}">unpriced</span>`
         : '';
       const mixedCostPill = m.pricing_status === 'mixed'
-        ? '<span class="chip" title="Some cost contributions are reported and others are estimated">mixed cost</span>'
+        ? `<span class="chip" title="${isPartial ? 'Some costs are unavailable. The displayed amount is a partial total.' : 'Some cost contributions are reported and others are estimated'}">mixed cost</span>`
         : '';
       const costTitle = isUnpricedRow ? ` title="${escapeHtml(unpricedTitle)}"` : tokTitle;
-      const unavailableCost = `<span class="cost-unavailable" title="${escapeHtml(unpricedTitle)}" aria-label="Unavailable; no catalog rate">–</span>`;
-      const cachedCost = isUnpricedRow ? unavailableCost : `<strong>${usd(m.est_cost_cached_usd)}</strong>`;
-      const uncachedCost = isUnpricedRow ? unavailableCost : usd(m.est_cost_uncached_usd);
+      const unavailableCost = `<span class="cost-unavailable" title="${escapeHtml(unpricedTitle)}" aria-label="Cost unavailable">–</span>`;
+      const cachedCost = hideCost ? unavailableCost : `<strong>${usd(m.est_cost_cached_usd)}</strong>`;
+      const uncachedCost = hideCost ? unavailableCost : usd(m.est_cost_uncached_usd);
       const savingsValue = Number(m.est_savings_usd || 0);
       const savingsPrefix = savingsValue > 0 ? '+' : '';
       const savingsClass = savingsValue < 0 ? 'cell-negative' : 'cell-muted';
-      const savingsCost = isUnpricedRow
+      const savingsCost = hideCost
         ? unavailableCost
         : `${savingsPrefix}${usd(savingsValue)}`;
 

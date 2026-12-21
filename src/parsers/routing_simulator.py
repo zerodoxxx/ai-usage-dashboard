@@ -11,7 +11,8 @@ from src.pricing import (
     PRICING_CATALOG,
     PricingCatalog,
     PricingResolution,
-    calculate_cost_strict,
+    calculate_event_cost_strict,
+    codex_context_rates,
     codex_tier_multiplier,
     normalize_provider,
 )
@@ -261,6 +262,8 @@ class _Contribution:
     pricing_status: str | None
     cost_source: str | None
     service_tier: str | None = None
+    request_input_tokens: int | None = None
+    codex_source: bool = False
     explicit_session_count: int = 0
     assessment_raw_model: str | None = None
 
@@ -282,6 +285,8 @@ def _make_contribution(
     pricing_status: str | None,
     cost_source: str | None,
     service_tier: str | None = None,
+    request_input_tokens: int | None = None,
+    codex_source: bool = False,
     explicit_session_count: int = 0,
     assessment_raw_model: str | None = None,
 ) -> _Contribution:
@@ -308,6 +313,8 @@ def _make_contribution(
         pricing_status=pricing_status,
         cost_source=cost_source,
         service_tier=service_tier,
+        request_input_tokens=request_input_tokens,
+        codex_source=codex_source,
         explicit_session_count=explicit_session_count,
         assessment_raw_model=assessment_raw_model,
     )
@@ -546,6 +553,10 @@ def _extract_session_contributions(
             metadata = event.get("metadata")
             tier = metadata.get("service_tier") if isinstance(metadata, Mapping) else None
             is_codex = str(session.get("tool") or session.get("provider") or "").strip().lower() == "codex"
+            request_size = metadata.get("request_input_tokens") if is_codex and isinstance(metadata, Mapping) else None
+            if (type(request_size) is not int or request_size < 0 or calls != 1
+                    or (isinstance(metadata, Mapping) and metadata.get("synthetic"))):
+                request_size = None
 
             contributions.append(_make_contribution(
                 index,
@@ -568,6 +579,8 @@ def _extract_session_contributions(
                 pricing_status=ev_pricing_status,
                 cost_source=ev_cost_source,
                 service_tier=tier if is_codex and tier in ("priority", "fast", "default", "ultrafast", "unknown") else None,
+                request_input_tokens=request_size,
+                codex_source=is_codex,
             ))
 
         residual_tokens: TokenTuple = tuple(  # type: ignore[assignment]
@@ -770,18 +783,19 @@ def _price_contribution(
     if hypothetical and tier == "ultrafast" and target.provider in ("openai", "codex"):
         if codex_tier_multiplier(target.canonical_model, tier, item.timestamp) is None:
             tier = None
-    priced = calculate_cost_strict(
+    priced = calculate_event_cost_strict(
         target.canonical_model,
         item.uncached_input,
         item.cached_input,
         item.output,
-        provider="codex" if tier and target.provider in ("openai", "codex") else target.provider,
+        provider="codex" if item.codex_source and target.provider in ("openai", "codex") else target.provider,
         cache_write=item.cache_write,
         cache_write_5m=item.cache_write_5m,
         cache_write_1h=item.cache_write_1h,
         timestamp=item.timestamp,
         catalog=active_catalog,
         service_tier=tier,
+        request_input_tokens=item.request_input_tokens if item.codex_source else None,
     )
     if priced.get("status") != "known" or priced.get("cost_cached_usd") is None:
         return False, 0.0, 0.0, 0.0
@@ -1210,6 +1224,7 @@ def simulate_model_routing(
     routed_destination_adjusted_cached = 0.0
     source_canonicals: set[str] = set()
     all_routed_api_known = True
+    target_price_unavailable = False
 
     # Match raw (uncataloged) models on the bare name; the provider prefix is enforced separately.
     source_raw, _, _ = _split_provider_model(str(source_model), source_provider, active_catalog)
@@ -1249,24 +1264,21 @@ def simulate_model_routing(
             untouched.add_costs(base_cached, base_uncached, base_cache_savings)
             continue
 
-        if capability is not None:
-            raw_model = item.assessment_raw_model or item.raw_model
-            raw_name, _, _ = _split_provider_model(raw_model, item_provider, active_catalog)
-            assessment_raw_models.append((item_res.provider or item_provider, raw_name))
-            api_known, api_cached, _, _ = _price_contribution(item, item_res, active_catalog)
-            if api_known:
-                assessment_baseline += api_cached
-            else:
-                assessment_baseline_known = False
-
         if is_identity:
             sim_cached, sim_uncached, sim_cache_savings = (
                 base_cached, base_uncached, base_cache_savings
             )
         else:
-            _, sim_cached, sim_uncached, sim_cache_savings = _price_contribution(
+            sim_known, sim_cached, sim_uncached, sim_cache_savings = _price_contribution(
                 item, dest_res, active_catalog, hypothetical=True
             )
+            if not sim_known:
+                target_price_unavailable = True
+                if capability is not None:
+                    assessment_excluded.add_contribution(item)
+                    assessment_excluded_reasons.add("unknown_price")
+                _record_excluded(excluded_by_reason, excluded_total, excluded_models, "unknown_price", item)
+                continue
             if has_task_rows and all_routed_api_known:
                 used_reported_or_mixed = (
                     item.reported_cost_usd is not None
@@ -1291,7 +1303,7 @@ def simulate_model_routing(
                     # Benchmarks use Standard rates. Normalize each source
                     # contribution before applying the destination tier.
                     standard_known, standard_cached, _, _ = _price_contribution(
-                        replace(item, service_tier=None), item_res, active_catalog
+                        replace(item, service_tier=None, request_input_tokens=None), item_res, active_catalog
                     )
                     if not standard_known:
                         all_routed_api_known = False
@@ -1301,6 +1313,18 @@ def simulate_model_routing(
                             destination_multiplier = codex_tier_multiplier(
                                 dest_res.canonical_model, item.service_tier, item.timestamp
                             ) or 1.0
+                        if (item.codex_source and dest_res.provider in ("openai", "codex")
+                                and dest_res.rates is not None
+                                and codex_context_rates(dest_res.canonical_model, dest_res.rates, item.request_input_tokens) != dest_res.rates):
+                            neutral_dest = replace(item, service_tier=None)
+                            long_known, long_cost, _, _ = _price_contribution(
+                                neutral_dest, dest_res, active_catalog, hypothetical=True
+                            )
+                            short_known, short_cost, _, _ = _price_contribution(
+                                replace(neutral_dest, request_input_tokens=None), dest_res, active_catalog, hypothetical=True
+                            )
+                            if long_known and short_known and short_cost:
+                                destination_multiplier *= long_cost / short_cost
                         routed_standard_cached += standard_cached
                         routed_destination_adjusted_cached += standard_cached * destination_multiplier
                     source_canonicals.add(
@@ -1309,6 +1333,16 @@ def simulate_model_routing(
                     routed_api_cached += api_cached
                     routed_api_uncached += api_uncached
                     routed_api_savings += api_savings
+
+        if capability is not None:
+            raw_model = item.assessment_raw_model or item.raw_model
+            raw_name, _, _ = _split_provider_model(raw_model, item_provider, active_catalog)
+            assessment_raw_models.append((item_res.provider or item_provider, raw_name))
+            api_known, api_cached, _, _ = _price_contribution(item, item_res, active_catalog)
+            if api_known:
+                assessment_baseline += api_cached
+            else:
+                assessment_baseline_known = False
 
         routed.add_contribution(item)
         routed.add_costs(
@@ -1328,7 +1362,7 @@ def simulate_model_routing(
     ]
 
     matched_comparable = routed.has_usage
-    if "unknown_source_price" in excluded_by_reason and not matched_comparable:
+    if ("unknown_source_price" in excluded_by_reason or target_price_unavailable) and not matched_comparable:
         return _result(
             ok=False,
             status="insufficient_input",

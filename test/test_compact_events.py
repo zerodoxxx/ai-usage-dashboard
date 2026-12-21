@@ -236,7 +236,7 @@ def test_private_cache_rejects_inconsistent_columns(monkeypatch) -> None:
     packed = events._cache_state(catalog, catalog.version)
     ints = array("q")
     ints.frombytes(b64decode(packed["ints"]))
-    ints[11] |= 1 << 20
+    ints[12] |= 1 << 20
     for changes in (
         {"byteorder": "big" if sys.byteorder == "little" else "little"},
         {"count": len(events) + 1},

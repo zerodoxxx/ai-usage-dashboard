@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from .aggregator import _SessionEntry
 
 # Bump when the field layout or the pricing and serialization semantics change.
-_FORMAT_VERSION = 5
+_FORMAT_VERSION = 6
 _CACHE_FILENAME = "priced-month.cache"
 _MAX_CACHE_BYTES = 16 * 1024 * 1024
 _HEADER_BYTES = 256

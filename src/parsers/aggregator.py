@@ -25,7 +25,9 @@ from ..pricing import (
     MODEL_PRICING,
     PRICING_CATALOG,
     apply_used_model_rates,
+    calculate_event_cost_strict,
     calculate_cost_strict,
+    codex_context_rates,
     codex_tier_multiplier,
 )
 from ..timezones import local_timezone, timezone_name
@@ -306,6 +308,14 @@ def _event_call_count(event: Mapping[str, Any]) -> int:
     return 1
 
 
+def _single_request_input_tokens(metadata: Any, call_count: int) -> int | None:
+    """Use context size only when this event represents one request."""
+    if not isinstance(metadata, Mapping) or metadata.get("synthetic") or call_count != 1:
+        return None
+    size = metadata.get("request_input_tokens")
+    return size if type(size) is int and size >= 0 else None
+
+
 def _event_timestamp(event: dict[str, Any], local_tz) -> datetime | None:
     """Parse the timestamp attached to a per-call usage event."""
     for key in ("timestamp", "created_at", "start_time"):
@@ -364,7 +374,10 @@ def _event_cost(
         str(session.get("provider") or session.get("tool") or "") or None,
     )
     event_ts = event.get("timestamp") or session.get("created_at") or session.get("start_time")
-    result = calculate_cost_strict(
+    metadata = event.get("metadata") or {}
+    codex = str(session.get("tool") or session.get("provider") or "").lower() == "codex"
+    request_size = _single_request_input_tokens(metadata, _event_call_count(event)) if codex else None
+    result = calculate_event_cost_strict(
         event_model,
         uncached_input,
         cached_input,
@@ -380,8 +393,8 @@ def _event_cost(
             or event.get("ephemeral_1h_input_tokens")
         ),
         timestamp=event_ts,
-        service_tier=(event.get("metadata") or {}).get("service_tier")
-        if str(session.get("tool") or session.get("provider") or "").lower() == "codex" else None,
+        service_tier=metadata.get("service_tier") if codex else None,
+        request_input_tokens=request_size,
         include_cost_breakdown=True,
     )
     cost: dict[str, Any] = {
@@ -391,7 +404,7 @@ def _event_cost(
         "reported": False,
     }
     tier = (event.get("metadata") or {}).get("service_tier")
-    if tier in ("unknown", "ultrafast") and str(session.get("tool") or session.get("provider") or "").lower() == "codex":
+    if codex and tier in ("unknown", "ultrafast", "fast", "priority") and result.get("status") == "unpriced":
         cost["pricing_status"] = result.get("status")
     if "_cost_split_usd" in result:
         cost["_cost_split_usd"] = result["_cost_split_usd"]
@@ -523,7 +536,12 @@ def _refresh_estimated_session_cost(session: UsageSession) -> tuple[_CostSplit |
             str(event_model or ""),
             provider,
         )
-        event_result = calculate_cost_strict(
+        event_call_count = _as_int(event.metadata.get("call_count")) if "call_count" in event.metadata else 1
+        event_request_size = (
+            _single_request_input_tokens(event.metadata, event_call_count)
+            if str(session.tool or session.provider or "").lower() == "codex" else None
+        )
+        event_result = calculate_event_cost_strict(
             event_model,
             event_usage.uncached_input_tokens,
             event_usage.cached_input_tokens,
@@ -535,6 +553,7 @@ def _refresh_estimated_session_cost(session: UsageSession) -> tuple[_CostSplit |
             timestamp=event.timestamp or event_fallback_time,
             service_tier=event.metadata.get("service_tier")
             if str(session.tool or session.provider or "").lower() == "codex" else None,
+            request_input_tokens=event_request_size,
             include_cost_breakdown=True,
         )
         if "_cost_split_usd" in event_result:
@@ -661,7 +680,7 @@ def _refresh_estimated_session_cost(session: UsageSession) -> tuple[_CostSplit |
             session.cost = reported_session_cost
             return None, event_cost_splits
         if not event_costs and str(session.tool or session.provider or "").lower() == "codex" and any(
-            event.metadata.get("service_tier") in ("unknown", "ultrafast") for event in session.events
+            event.metadata.get("service_tier") in ("unknown", "ultrafast", "fast", "priority") for event in session.events
         ):
             session.cost = None
         if event_costs:
@@ -1260,6 +1279,7 @@ def _session_model_contributions(
             "call_count": _event_call_count(event),
             "cost": _event_cost(session, event, uncached, cached, output, cache_write),
             "_tier": (event.get("metadata") or {}).get("service_tier"),
+            "_request_input_tokens": _single_request_input_tokens(event.get("metadata"), _event_call_count(event)),
             "_timestamp": event.get("timestamp") or session.get("created_at") or session.get("start_time"),
             "timing": _event_timing(session, event),
             "ttft": _event_ttft(session, event),
@@ -1544,6 +1564,10 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str, *, include_tier
                 multiplier = codex_tier_multiplier(model_key[1], tier, timestamp)
                 resolved_at_time = PRICING_CATALOG.resolve(raw_model, contribution_provider, timestamp=timestamp)
                 rates = resolved_at_time.rates
+                request_size = contribution.get("_request_input_tokens")
+                if (rates is not None and tool_value == "codex"
+                        and type(request_size) is int and request_size >= 0):
+                    rates = codex_context_rates(model_key[1], rates, request_size)
                 split = cost.get("_cost_split_usd")
                 if (tool_value != "codex" or cost.get("reported") or multiplier is None or rates is None
                         or not isinstance(split, (tuple, list)) or len(split) != 4):
@@ -1647,7 +1671,7 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str, *, include_tier
             share["cost_cached_usd"] = round(next_cost - rounded_cost, 6)
             rounded_cost = next_cost
         model["tools"] = tools
-        if has_unavailable and (has_reported or has_estimated):
+        if (has_reported and has_estimated) or (has_unavailable and (has_reported or has_estimated)):
             pricing_status = "mixed"
         elif has_reported:
             pricing_status = "reported"
@@ -3406,7 +3430,7 @@ def _serialize_extracted_session(session: UsageSession) -> dict[str, Any]:
     partial_cost = (
         session.cost is not None and session.cost.reported_usd is None
         and str(session.tool or session.provider or "").lower() == "codex"
-        and any(event.cost is None and event.metadata.get("service_tier") in ("unknown", "ultrafast")
+        and any(event.cost is None and event.metadata.get("service_tier") in ("unknown", "ultrafast", "fast", "priority")
                 for event in session.events)
     )
     serialized["cost_available"] = session.cost is not None and not partial_cost
@@ -3417,7 +3441,7 @@ def _serialize_extracted_session(session: UsageSession) -> dict[str, Any]:
         return serialized
 
     if str(session.tool or session.provider or "").lower() == "codex" and any(
-        event.metadata.get("service_tier") in ("unknown", "ultrafast") and event.cost is None
+        event.metadata.get("service_tier") in ("unknown", "ultrafast", "fast", "priority") and event.cost is None
         for event in session.events
     ):
         serialized["pricing_status"] = "unpriced"
