@@ -10,9 +10,9 @@ A local dashboard that prices your Codex, Claude Code, and Antigravity usage at 
 
 ## Where a session's money went
 
-A driver session that hands work to subagents shows up as one row, with its cost split underneath.
+In **Sessions**, the agent you talk to appears on the main row. Its totals include all linked work within the current filters. Up to three individual sub-sessions appear underneath, most recent first. Select **…** to see the rest.
 
-- One line covers the driver's own turns, and one line covers each subagent provider.
+- In **Insights**, the cost breakdown shows one line for the driver's own turns and one for each subagent provider.
 - The top session in the screenshot cost $41.51. The Opus driver spent $7.42 of it, Claude subagents $25.04, and Codex subagents $9.05.
 - The split works across tools. When Claude Code delegates to Codex or Antigravity through T3 Code's `delegate_task`, those runs appear under the Claude session that started them.
 - The dashboard reads parent links from Claude's `subagents/agent-*.jsonl` files, the `thread_spawn_edges` table in Codex's `state_5.sqlite`, Antigravity's `parent_conversation_id`, and T3 Code's `statev2.sqlite`.

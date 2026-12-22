@@ -631,9 +631,9 @@ def test_request_sessions_builds_the_paged_query() -> None:
     observed = json.loads(result.stdout)
 
     assert [call["url"] for call in observed["calls"]] == [
-        "/api/usage/sessions?tool=codex&time_range=custom&offset=100&limit=100&grouped=true"
+        "/api/usage/sessions?tool=codex&time_range=custom&offset=100&limit=100&grouped=true&include_children=true"
         "&start=2026-01-01&end=2026-02-01&q=Foo",
-        "/api/usage/sessions?tool=all&time_range=30d&offset=0&limit=100&grouped=true",
+        "/api/usage/sessions?tool=all&time_range=30d&offset=0&limit=100&grouped=true&include_children=true",
     ]
     assert observed["page"]["sessions"] == [{"id": "a"}]
     assert observed["page"]["total"] == 7
@@ -648,9 +648,18 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), sandbox, { filename
 vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), sandbox, { filename: 'tables.js' });
 const { page, searchQuery } = JSON.parse(fs.readFileSync(0, 'utf8'));
 const badge = { textContent: '' };
-const tbody = { innerHTML: '' };
+const tbody = { innerHTML: '', onclick: null, querySelector: () => null };
 window.DashboardTables.renderSessionsTable(page, { tbody, countBadge: badge, searchQuery });
-process.stdout.write(JSON.stringify({ badge: badge.textContent, rows: tbody.innerHTML }));
+const initial = tbody.innerHTML;
+let expanded = '', collapsed = '';
+if (tbody.onclick && initial.includes('data-session-toggle="0"')) {
+  const button = { dataset: { sessionToggle: '0' } };
+  tbody.onclick({ target: { closest: () => button } });
+  expanded = tbody.innerHTML;
+  tbody.onclick({ target: { closest: () => button } });
+  collapsed = tbody.innerHTML;
+}
+process.stdout.write(JSON.stringify({ badge: badge.textContent, rows: initial, expanded, collapsed }));
 """
 
 
@@ -713,6 +722,48 @@ def _render_sessions(page: dict, search_query: str = "") -> dict:
 def test_sessions_count_badge_formats_thousands() -> None:
     rendered = _render_sessions({"sessions": [], "total": 1234}, search_query="x")
     assert rendered["badge"] == "1,234 matching sessions"
+
+
+def test_individual_children_render_with_expandable_overflow() -> None:
+    children = [
+        {"id": f"child-{i}<x>", "title": f"Child {i}<x>", "tool": "codex",
+         "model": "terra", "total_tokens": i + 1}
+        for i in range(5)
+    ]
+    rendered = _render_sessions({"total": 1, "sessions": [{
+        "id": "root", "title": "Root", "tool": "codex", "total_tokens": 99,
+        "children": children, "breakdown": [{"title": "Driver"}, {"title": "Codex subagents"}],
+    }]})
+    rows = re.findall(r"<tr\b[^>]*>.*?</tr>", rendered["rows"], re.DOTALL)
+    assert len(rows) == 5
+    assert "<strong>99</strong>" in rows[0]
+    assert "Child 0&lt;x&gt;" in rows[1] and "child-0&lt;x&gt;" in rows[1]
+    assert "Codex" in rows[1] and "terra" in rows[1]
+    assert "Child 2" in rows[3] and "Child 3" not in rendered["rows"]
+    assert 'aria-expanded="false"' in rows[4] and "2 more" in rows[4]
+    assert "Driver" not in rendered["rows"] and "Codex subagents" not in rendered["rows"]
+    assert "Child 4" in rendered["expanded"] and 'aria-expanded="true"' in rendered["expanded"]
+    assert ">Show less</button>" in rendered["expanded"]
+    assert rendered["collapsed"] == rendered["rows"]
+
+
+@pytest.mark.parametrize("count", [0, 3])
+def test_three_or_fewer_children_have_no_overflow(count: int) -> None:
+    rendered = _render_sessions({"total": 1, "sessions": [{
+        "id": "root", "title": "Root", "children": [
+            {"id": str(i), "title": f"Child {i}"} for i in range(count)
+        ], "breakdown": [{"title": "Driver"}],
+    }]})
+    assert len(re.findall(r"<tr\b", rendered["rows"])) == count + 1
+    assert "data-session-toggle" not in rendered["rows"]
+    assert "Driver" not in rendered["rows"]
+
+
+def test_one_hidden_child_has_singular_accessible_label() -> None:
+    rendered = _render_sessions({"total": 1, "sessions": [{
+        "id": "root", "children": [{"id": str(i)} for i in range(4)],
+    }]})
+    assert 'aria-label="Show 1 more session"' in rendered["rows"]
 
 
 def test_sessions_table_renders_a_driver_and_subagent_rollup_below_the_main_session() -> None:

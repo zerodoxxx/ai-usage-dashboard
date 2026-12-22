@@ -500,7 +500,7 @@
       return;
     }
 
-    function renderSessionRow(s, rowClass = '', isDetail = false) {
+    function renderSessionRow(s, rowClass = '', isDetail = false, isChild = false) {
       const toolStr = String(s.tool || '');
       const provenance = tokenProvenance(s);
       const est = provenance !== 'reported';
@@ -534,7 +534,7 @@
         ? ' <span class="chip" title="Cost shown for the priced portion of this usage">partial</span>'
         : '';
       let toolCell = '';
-      if (!isDetail) {
+      if (!isDetail || isChild) {
         const badge = providerBadge(toolStr);
         const estBadge = est
           ? `<span class="chip" title="${escapeHtml(EST_TOOLTIP)}" aria-label="${escapeHtml(provenanceLabel(s))} token provenance">${escapeHtml(provenanceLabel(s))}</span>`
@@ -544,7 +544,7 @@
           : '<span class="chip" title="Cost unavailable: no catalog rate">unpriced</span>';
         toolCell = `<div class="model-cell__meta"><span class="${badge.className}">${badge.text}</span>${estBadge}${unpricedBadge}</div>`;
       }
-      const idLine = isDetail ? '' : `<span class="cell-sub">${escapeHtml(idStr)}</span>`;
+      const idLine = isDetail && !isChild ? '' : `<span class="cell-sub">${escapeHtml(idStr)}</span>`;
 
       return `
         <tr${rowClass ? ` class="${rowClass}"` : ''}>
@@ -562,18 +562,44 @@
       `;
     }
 
-    tbody.innerHTML = sessions.map((session) => {
-      const breakdown = Array.isArray(session.breakdown)
-        ? session.breakdown.filter((detail) => detail && typeof detail === 'object')
-        : [];
-      const main = renderSessionRow(session, breakdown.length ? 'session-row--parent' : '');
-      const details = breakdown.map((detail, index) => {
-        const last = index === breakdown.length - 1;
-        const rowClass = last ? 'session-row--detail session-row--last-detail' : 'session-row--detail';
-        return renderSessionRow(detail, rowClass, true);
-      });
-      return main + details.join('');
-    }).join('');
+    const expanded = new Set();
+    function renderRows() {
+      tbody.innerHTML = sessions.map((session, groupIndex) => {
+        const hasChildren = Array.isArray(session.children);
+        const breakdown = Array.isArray(session.breakdown)
+          ? session.breakdown.filter((detail) => detail && typeof detail === 'object')
+          : [];
+        const children = hasChildren
+          ? session.children.filter((child) => child && typeof child === 'object')
+          : breakdown;
+        const overflow = hasChildren && children.length > 3;
+        const visible = overflow && !expanded.has(groupIndex) ? children.slice(0, 3) : children;
+        const main = renderSessionRow(session, children.length ? 'session-row--parent' : '');
+        const details = visible.map((detail, index) => {
+          const last = index === visible.length - 1 && !overflow;
+          const rowClass = last ? 'session-row--detail session-row--last-detail' : 'session-row--detail';
+          return renderSessionRow(detail, rowClass, true, hasChildren);
+        });
+        const count = children.length - 3;
+        const label = expanded.has(groupIndex)
+          ? `Show less (${count} hidden when collapsed)`
+          : `Show ${count} more ${count === 1 ? 'session' : 'sessions'}`;
+        const toggleText = expanded.has(groupIndex) ? 'Show less' : '…';
+        const toggle = overflow ? `<tr class="session-row--detail session-row--last-detail"><td colspan="7"><button type="button" class="session-children-toggle" data-session-toggle="${groupIndex}" aria-expanded="${expanded.has(groupIndex)}" aria-label="${label}" title="${label}">${toggleText}</button></td></tr>` : '';
+        return main + details.join('') + toggle;
+      }).join('');
+    }
+    tbody.onclick = (event) => {
+      const button = event.target.closest('[data-session-toggle]');
+      if (!button) return;
+      const index = Number(button.dataset.sessionToggle);
+      if (expanded.has(index)) expanded.delete(index);
+      else expanded.add(index);
+      renderRows();
+      const nextButton = tbody.querySelector(`[data-session-toggle="${index}"]`);
+      if (nextButton) nextButton.focus({ preventScroll: true });
+    };
+    renderRows();
   }
 
   window.DashboardTables = {

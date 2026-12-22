@@ -121,6 +121,18 @@ def test_grouped_usage_sessions_search_and_paginate_drivers(monkeypatch, pinned_
         assert rows["unrelated"]["total_tokens"] == 6
         assert "usage_events" not in rows["driver"]
         assert client.get(f"{endpoint}&grouped=true&q=NEEDLE").json()["sessions"] == [rows["driver"]]
+        assert all("children" not in row for row in rows.values())
+        opt_first = client.get(f"{endpoint}&grouped=true&include_children=true&limit=1").json()
+        opt_second = client.get(f"{endpoint}&grouped=true&include_children=true&limit=1&offset=1").json()
+        assert opt_first["total"] == opt_second["total"] == 2
+        opt_rows = {row["id"]: row for row in opt_first["sessions"] + opt_second["sessions"]}
+        assert opt_rows["driver"]["total_tokens"] == 33
+        assert [(row["id"], row["title"]) for row in opt_rows["driver"]["children"]] == [
+            ("subagent", "Needle worker"),
+        ]
+        assert "usage_events" not in opt_rows["driver"]["children"][0]
+        assert client.get(f"{endpoint}&grouped=true&include_children=true&q=NEEDLE").json()["sessions"] == [opt_rows["driver"]]
+        assert client.get(f"{endpoint}&include_children=true").json() == flat
 
 
 def test_grouped_usage_sessions_find_inactive_cross_provider_driver(monkeypatch, pinned_usage) -> None:

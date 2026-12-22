@@ -1669,6 +1669,22 @@ th[aria-sort="ascending"] .model-sort__chevron {
   padding-inline-start: 42px;
 }
 
+.session-children-toggle {
+  padding: 0 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+
+.session-children-toggle:hover,
+.session-children-toggle:focus-visible {
+  background: var(--surface-2);
+  outline: 2px solid var(--line-strong);
+}
+
 .session-row--parent td:first-child::before,
 .session-row--detail td:first-child::before,
 .session-row--detail td:first-child::after {
