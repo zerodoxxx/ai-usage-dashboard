@@ -108,6 +108,98 @@ def _assert_same_events(compact: dict, plain: dict) -> None:
         )
 
 
+def _window_session(*, missing: bool = False, mixed_cost: bool = False,
+                    malformed: bool = False, negative: bool = False) -> dict:
+    catalog = aggregator.PRICING_CATALOG
+    rows = []
+    for hour, model, reported in ((2, "gpt-5.6-sol", False), (3, "deepseek-v4-flash", True)):
+        timestamp = _at(hour).isoformat()
+        cost = {"cost_cached_usd": 0.123456, "cost_uncached_usd": 0.234567,
+                "savings_usd": 0.111111, "reported": reported,
+                "_cost_split_usd": (0.01, 0.02, 0.03, 0.063456)}
+        row = {"model": model, "input_tokens": 100,
+               "cached_input_tokens": 20, "output_tokens": 10,
+               "total_tokens": 110}
+        if not (missing and hour == 3):
+            row["timestamp"] = "bad+00:00" if malformed and hour == 3 else timestamp
+        if negative and hour == 3:
+            row["input_tokens"] = -1
+        if not (mixed_cost and hour == 3):
+            row["_priced_cost"] = (catalog, catalog.version, (timestamp,), cost)
+        rows.append((row, 1, None, None))
+    return {"id": "window", "tool": "codex", "provider": "codex", "model": "mixed",
+            "created_at": _at(1).isoformat(), "_usage_bounds": (_at(1), _at(3)),
+            "usage_events": CompactUsageEvents.pack(rows, fallback_time=None)}
+
+
+def test_fully_covered_compact_slice_matches_generic_without_materializing(monkeypatch) -> None:
+    session = _window_session()
+    plain = {**session, "usage_events": list(session["usage_events"])}
+    expected_models = set()
+    expected_membership = aggregator._WindowMembership(_at(0), _at(4))
+    expected = aggregator._slice_session(plain, _at(0), _at(4), True,
+                                         membership=expected_membership, unreported_models=expected_models)
+    actual_models = set()
+    actual_membership = aggregator._WindowMembership(_at(0), _at(4))
+    with monkeypatch.context() as patch:
+        def refuse(*_args, **_kwargs):
+            raise AssertionError("the full-window slice materialized an event")
+        patch.setattr(CompactUsageEvents, "_event", refuse)
+        actual = aggregator._slice_session(session, _at(0), _at(4), True,
+                                           membership=actual_membership, unreported_models=actual_models)
+    assert aggregator._strip_usage_events(actual, keep_cost_split=True) == aggregator._strip_usage_events(expected, keep_cost_split=True)
+    assert list(actual["usage_events"]) == list(expected["usage_events"])
+    assert actual_membership == expected_membership
+    assert actual_models == expected_models
+
+
+@pytest.mark.parametrize("case", ["partial", "missing", "stale", "mixed_cost", "malformed", "negative", "view"])
+def test_compact_slice_falls_back_for_unsupported_inputs(monkeypatch, case) -> None:
+    session = _window_session(missing=case == "missing", mixed_cost=case == "mixed_cost",
+                              malformed=case == "malformed", negative=case == "negative")
+    events = session["usage_events"]
+    start, end = _at(0), _at(4)
+    if case == "partial":
+        end = _at(2)
+    elif case == "stale":
+        events._pricing_version -= 1
+    elif case == "view":
+        events = session["usage_events"] = events.select(range(len(events)))
+    plain = {**session, "usage_events": list(events)}
+    expected_models = set()
+    expected_membership = aggregator._WindowMembership(start, end)
+    expected = aggregator._slice_session(plain, start, end, True,
+                                         membership=expected_membership, unreported_models=expected_models)
+    calls = []
+    original = CompactUsageEvents._event
+    def count(self, *args):
+        calls.append(1)
+        return original(self, *args)
+    monkeypatch.setattr(CompactUsageEvents, "_event", count)
+    models = set()
+    membership = aggregator._WindowMembership(start, end)
+    result = aggregator._slice_session(session, start, end, True, membership=membership, unreported_models=models)
+    assert result is not None
+    assert calls
+    assert aggregator._strip_usage_events(result, keep_cost_split=True) == aggregator._strip_usage_events(expected, keep_cost_split=True)
+    assert membership == expected_membership
+    assert models == expected_models
+
+
+@pytest.mark.parametrize("include_end", [False, True])
+def test_compact_slice_end_boundary_matches_plain(monkeypatch, include_end) -> None:
+    session = _window_session()
+    plain = {**session, "usage_events": list(session["usage_events"])}
+    start, end = _at(0), _at(3)
+    expected_membership = aggregator._WindowMembership(start, end, include_end)
+    membership = aggregator._WindowMembership(start, end, include_end)
+    expected = aggregator._slice_session(plain, start, end, include_end, membership=expected_membership)
+    actual = aggregator._slice_session(session, start, end, include_end, membership=membership)
+    assert aggregator._strip_usage_events(actual, keep_cost_split=True) == aggregator._strip_usage_events(expected, keep_cost_split=True)
+    assert membership == expected_membership
+    assert len(actual["usage_events"]) == (2 if include_end else 1)
+
+
 @pytest.mark.parametrize("reported", [False, True])
 def test_compact_session_matches_plain_rows_in_every_aggregation(monkeypatch, reported) -> None:
     with monkeypatch.context() as patch:

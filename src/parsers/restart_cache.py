@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
 import os
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
 # Bump when the field layout or the pricing and serialization semantics change.
 _FORMAT_VERSION = 6
 _CACHE_FILENAME = "priced-month.cache"
-_MAX_CACHE_BYTES = 16 * 1024 * 1024
+_MAX_CACHE_BYTES = 48 * 1024 * 1024
 _HEADER_BYTES = 256
 _WRITE_BUSY_TIMEOUT = 0.1
 
@@ -271,8 +272,9 @@ class MonthCache:
             body = self._read_body()
             if body is None or not self._current():
                 return {}
+            lines = io.BytesIO(body)
             if self._store_revision is not None:
-                revision_line, _, body = body.partition(b"\n")
+                revision_line = lines.readline().removesuffix(b"\n")
                 prefix, _, saved_revision = revision_line.partition(b" ")
                 if prefix != b"revision" or len(saved_revision) != 64:
                     return {}
@@ -283,7 +285,8 @@ class MonthCache:
             session_count = 0
             history_count = 0
             history_data = b""
-            for line in body.splitlines():
+            for line in lines:
+                line = line.rstrip(b"\r\n")
                 key_hash, _, data = line.partition(b" ")
                 if key_hash == b"history":
                     history_count += 1

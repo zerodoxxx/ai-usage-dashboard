@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import os
 from calendar import monthrange
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -789,6 +790,36 @@ def _slice_session(
             provider = str(session.get("provider") or tool or "").strip() or None
             unreported_models.update((model, provider, tool) for model in models)
 
+    if has_events and isinstance(raw_events, CompactUsageEvents):
+        bounds = session.get("_usage_bounds")
+        if bounds is not None and bounds[0] >= start and (
+            bounds[1] < end or (include_end and bounds[1] == end)
+        ):
+            full = raw_events._full_window_totals(
+                start, end, include_end, PRICING_CATALOG, PRICING_CATALOG.version,
+                str(session.get("model") or ""), unreported_models is not None,
+            )
+            if full is not None:
+                if membership is not None:
+                    membership.includes(full.first)
+                    membership.includes(full.last)
+                record_models(full.unreported_models)
+                sliced = dict(session)
+                sliced.update({
+                    "call_count": full.calls, "uncached_input": full.uncached, "cached_input": full.cached,
+                    "total_input": full.uncached + full.cached + full.cache_write,
+                    "cache_write": full.cache_write, "cache_write_5m": full.cache_write_5m,
+                    "cache_write_1h": full.cache_write_1h, "output": full.output,
+                    "reasoning_output": full.reasoning, "total_tokens": full.total,
+                    "cache_hit_rate": cache_hit_rate(full.uncached, full.cached, full.cache_write),
+                    "cost_cached_usd": round(full.cost, 6), "cost_uncached_usd": round(full.baseline, 6),
+                    "savings_usd": round(full.savings, 6), "_cost_split_usd": full.split,
+                    "activity_at": full.last.isoformat(),
+                })
+                if session.get("reported_cost_usd") is not None:
+                    sliced["reported_cost_usd"] = round(full.cost, 6)
+                return sliced
+
     def includes(timestamp: datetime) -> bool:
         return membership.includes(timestamp) if membership is not None else _timestamp_in_bounds(
             timestamp, start, end, include_end,
@@ -1434,6 +1465,9 @@ class _PricedSessions:
     rolling_ranges: OrderedDict[tuple[str, str, str | None], _RollingUsage] = field(default_factory=OrderedDict)
     comparison_ranges: OrderedDict[
         tuple[str, str, str | None], tuple[_WindowMembership, dict[str, Any]]
+    ] = field(default_factory=OrderedDict)
+    comparison_models: OrderedDict[
+        tuple[str, str, str | None], tuple[_WindowMembership, list[dict[str, Any]]]
     ] = field(default_factory=OrderedDict)
     month_bill: tuple[_WindowMembership, dict[str, Any]] | None = None
     session_window: tuple[
@@ -2315,6 +2349,28 @@ def _get_rolling_comparison(
         return cached[1]
 
 
+def _get_current_comparison_models(
+    snapshot: _PricedSessions,
+    tool: str,
+    time_range: str,
+    start: str | None,
+    cutoff: datetime,
+    current: datetime,
+) -> list[dict[str, Any]]:
+    key = (tool, time_range, start)
+    with snapshot.history_lock:
+        cached = snapshot.comparison_models.get(key)
+        if cached is None or not cached[0].matches(cutoff, current):
+            membership = _WindowMembership(cutoff, current)
+            selected = _filter_sessions_between(snapshot.sessions, cutoff, current, membership=membership)
+            models = _aggregate_models(selected, tool, include_tier_details=True)
+            cached = snapshot.comparison_models[key] = (membership, models)
+        snapshot.comparison_models.move_to_end(key)
+        if len(snapshot.comparison_models) > _ROLLING_RANGE_CACHE_LIMIT:
+            snapshot.comparison_models.popitem(last=False)
+        return cached[1]
+
+
 def _percentage_change(current: float, previous: float) -> float | None:
     """Calculate a percentage delta, leaving zero baselines undefined."""
     if previous == 0:
@@ -2610,15 +2666,19 @@ def _build_analytics(
                 unit = "day" if inclusive_days == 1 else "days"
                 labels["custom"] = f"previous {inclusive_days} {unit}"
             local_tz = current.tzinfo or local_timezone()
-            current_models = (
-                _aggregate_models(
-                    _filter_sessions_between(source_sessions, cutoff, current, include_end=True),
-                    tool,
-                    include_tier_details=True,
+            if tool in ("all", "codex"):
+                current_models = (
+                    _aggregate_models(
+                        _filter_sessions_between(source_sessions, cutoff, current, include_end=True),
+                        tool,
+                        include_tier_details=True,
+                    )
+                    if snapshot is None else _get_current_comparison_models(
+                        snapshot, tool, normalized, start, cutoff, current,
+                    )
                 )
-                if tool in ("all", "codex")
-                else data.get("models") if isinstance(data.get("models"), Sequence) else ()
-            )
+            else:
+                current_models = data.get("models") if isinstance(data.get("models"), Sequence) else ()
             comparison = _build_comparison(
                 summary,
                 previous_summary,
@@ -3826,6 +3886,8 @@ def _fetch_stale_sessions(
 # Sessions fetched, priced and compacted per pass. Bounds the transient memory of a
 # cold load: full sessions are several times larger than their retained form.
 _STALE_FETCH_CHUNK = 200
+_PARALLEL_MIN_EVENTS = 10_000
+_PARALLEL_MIN_CHUNKS = 4
 _MAX_PRICING_PASSES = 4
 
 
@@ -3873,6 +3935,34 @@ def _restore_month_entries(
                 store_revision, cache.loaded_fingerprints[month_key],
             )
     return result
+
+
+def _parallel_price_chunks(tasks, context):
+    """Price independent stored chunks in isolated interpreters when available."""
+    try:
+        from concurrent.futures import InterpreterPoolExecutor
+        from functools import partial
+        from runpy import run_path
+        from ._pricing_worker import price_chunk
+
+        catalog_entries = PRICING_CATALOG.models
+        if _session_entry_context() != context:
+            return None
+        workers = min(4, os.cpu_count() or 1, len(tasks))
+        if workers < 2:
+            return None
+        worker_file = str(Path(__file__).with_name("_pricing_worker.py").resolve())
+        worker = partial(price_chunk, catalog_entries, context[1], context[2])
+        # run_path returns a module dictionary, which cannot cross interpreters.
+        # all() consumes it inside the worker and returns a shareable boolean.
+        with InterpreterPoolExecutor(
+            max_workers=workers, initializer=all,
+            initargs=(map(partial(run_path, run_name="_pricing_bootstrap"), (worker_file,)),),
+        ) as pool:
+            return [row for chunk in pool.map(worker, tasks, buffersize=workers) for row in chunk]
+    except Exception:
+        # Unsupported Python, worker failure, or a row that cannot be transferred.
+        return None
 
 
 def _read_priced_sessions_incremental(
@@ -4001,6 +4091,7 @@ def _read_priced_sessions_incremental(
     # Cached entries priced the models they hold; apply those rates up front.
     apply_used_model_rates({model for entry in entries.values() for model in entry.used_models})
 
+    all_models_loaded = False
     if (
         coverage_start is not None
         or len(stale) > _STALE_FETCH_CHUNK
@@ -4008,8 +4099,11 @@ def _read_priced_sessions_incremental(
     ):
         # On bounded reads, out-of-window sessions are not
         # fetched, so apply all-time model rates up front to finalize the catalog.
+        all_models_loaded = True
         for source in sources:
             models = source.extract_used_models()
+            if models is None:
+                all_models_loaded = False
             if models:
                 provider = str(source.provider or source.session_tool or "") or None
                 apply_used_model_rates({(_model_provider(model, provider), model) for model in models})
@@ -4076,10 +4170,38 @@ def _read_priced_sessions_incremental(
         for item in pending:
             source = sources_by_key[item[0]]
             by_source.setdefault(id(source), (source, []))[1].append(item)
+        tasks = []
         for source, targets in by_source.values():
             for offset in range(0, len(targets), _STALE_FETCH_CHUNK):
-                if not price_chunk(source, targets[offset:offset + _STALE_FETCH_CHUNK]):
-                    return False
+                chunk = targets[offset:offset + _STALE_FETCH_CHUNK]
+                pinned = StoreUsageSource(
+                    key=source.key, store_provider=source.store_provider,
+                    session_tool=source.session_tool, session_provider=source.provider,
+                    aliases=source.aliases, usage_db_path=chunk[0][0][0],
+                )
+                tasks.append((source, pinned, chunk))
+        context = _session_entry_context()
+        rows = None
+        if (all_models_loaded and len(tasks) >= _PARALLEL_MIN_CHUNKS
+                and all(source in _BUILTIN_STORE_SOURCES for source, _, _ in tasks)
+                and sum(markers[key][1] for key, _ in pending) >= _PARALLEL_MIN_EVENTS):
+            rows = _parallel_price_chunks([(pinned, chunk) for _, pinned, chunk in tasks], context)
+        if rows is not None and _session_entry_context() == context and _store_signature(sources) == signature:
+            apply_used_model_rates({model for _, _, used, _, _ in rows for model in used})
+            if _session_entry_context() == context:
+                for key, serialized, used, sort_key, fingerprint in rows:
+                    events = serialized.get("usage_events")
+                    if isinstance(events, CompactUsageEvents):
+                        events._pricing_catalog = PRICING_CATALOG
+                    entries[key] = _SessionEntry(
+                        markers[key], context, serialized, used, sort_key, identities[key[0]],
+                        revisions[key[0]], fingerprint,
+                    )
+                    fingerprints[key] = fingerprint
+                return True
+        for source, _, chunk in tasks:
+            if not price_chunk(source, chunk):
+                return False
         return True
 
     if not price_all(stale):
