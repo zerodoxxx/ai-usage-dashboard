@@ -657,3 +657,47 @@ def test_legacy_eventless_dict_without_provenance_or_end_time(monkeypatch: pytes
     assert comp["delta"]["session_count"] == 0
     assert comp["delta"]["cost_per_session_usd"] == 2.0
     assert comp["change_pct"]["cost_per_session_usd"] == 200.0
+
+
+@pytest.mark.parametrize("tool", ["all", "codex"])
+def test_current_comparison_models_reused_until_window_membership_changes(
+    monkeypatch: pytest.MonkeyPatch, tool: str,
+) -> None:
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
+    now = datetime(2026, 12, 12, 12, tzinfo=timezone.utc)
+    write_usage_sessions("codex", [
+        _session("codex", "previous", [(now - timedelta(days=10), 1.0, "reported", 50)]),
+        _session("codex", "current", [(now - timedelta(days=2), 2.0, "reported", 100)]),
+        _session("codex", "future", [(now + timedelta(minutes=2), 3.0, "reported", 150)]),
+    ])
+    original = aggregator._aggregate_models
+    comparisons = []
+
+    def count_comparison_models(sessions, selected_tool, *, include_tier_details=False):
+        if include_tier_details:
+            comparisons.append(tuple(session["id"] for session in sessions))
+        return original(sessions, selected_tool, include_tier_details=include_tier_details)
+
+    monkeypatch.setattr(aggregator, "_aggregate_models", count_comparison_models)
+    aggregator.get_tool_usage(tool, time_range="7d", now=now, defer=("comparison",))
+    assert comparisons == []
+    first = aggregator.get_tool_usage(tool, time_range="7d", now=now)
+    assert len(comparisons) == 2
+    later = aggregator.get_tool_usage(tool, time_range="7d", now=now + timedelta(minutes=1))
+    assert len(comparisons) == 2
+    assert later["analytics"]["comparison"] == first["analytics"]["comparison"]
+
+    changed = aggregator.get_tool_usage(tool, time_range="7d", now=now + timedelta(minutes=3))
+    assert len(comparisons) == 3
+    assert changed["analytics"]["comparison"]["current"]["total_tokens"] == 250
+    _assert_no_private_keys(changed)
+    aggregator._SESSION_CACHE.clear()
+    fresh = aggregator.get_tool_usage(tool, time_range="7d", now=now + timedelta(minutes=3))
+    assert changed == fresh
+
+    before = len(comparisons)
+    expired = aggregator.get_tool_usage(tool, time_range="7d", now=now + timedelta(days=6))
+    assert len(comparisons) > before
+    aggregator._SESSION_CACHE.clear()
+    fresh_expired = aggregator.get_tool_usage(tool, time_range="7d", now=now + timedelta(days=6))
+    assert expired == fresh_expired

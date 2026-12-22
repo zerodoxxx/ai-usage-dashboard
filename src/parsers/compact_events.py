@@ -17,8 +17,9 @@ import sys
 from array import array
 from base64 import b64decode, b64encode
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from datetime import datetime
 from math import isfinite
-from typing import Any, overload
+from typing import Any, NamedTuple, overload
 
 _TTFT_KINDS = ("recorded", "derived", "turn")
 
@@ -48,6 +49,25 @@ _INT_STRIDE = 13
 # Float columns: tps_duration, ttft_seconds, then the memoized cached,
 # uncached and savings cost, followed by the four cost split components.
 _FLOAT_STRIDE = 9
+
+
+class _FullWindowTotals(NamedTuple):
+    first: datetime
+    last: datetime
+    uncached: int
+    cached: int
+    cache_write: int
+    cache_write_5m: int
+    cache_write_1h: int
+    output: int
+    reasoning: int
+    total: int
+    calls: int
+    cost: float
+    baseline: float
+    savings: float
+    split: tuple[float, float, float, float]
+    unreported_models: set[str]
 
 
 def _int(value: Any) -> int:
@@ -229,6 +249,66 @@ class CompactUsageEvents(Sequence):
 
     def __len__(self) -> int:
         return self._count
+
+    def _full_window_totals(
+        self, start: datetime, end: datetime, include_end: bool, catalog: Any,
+        version: int, fallback_model: str, collect_models: bool,
+    ) -> _FullWindowTotals | None:
+        """Sum a complete, currently priced window without materializing events."""
+        if (self._selection is not None or self._placed or self._pricing_catalog is not catalog
+                or self._pricing_version != version or len(self._timestamps) != self._count
+                or len(self._models) != self._count or len(self._ints) != self._count * _INT_STRIDE
+                or len(self._floats) != self._count * _FLOAT_STRIDE):
+            return None
+        ints = zip(*[iter(self._ints)] * _INT_STRIDE)
+        floats = zip(*[iter(self._floats)] * _FLOAT_STRIDE)
+        uncached = cached = writes = writes5 = writes1 = output = reasoning = total = calls = 0
+        cost = baseline = savings = 0.0
+        split = [0.0] * 4
+        models: set[str] = set()
+        first = last = None
+        for row, dollars, timestamp, model in zip(ints, floats, self._timestamps, self._models, strict=True):
+            inputs, cache, fallback, out, reason, reported_total, write, write5, write1, count, _, _, flags = row
+            if (not flags & _MEMO or min(inputs, cache, fallback, out, reason, reported_total,
+                                         write, write5, write1, count) < 0
+                    or not isinstance(timestamp, str) or not timestamp.endswith('+00:00')):
+                return None
+            try:
+                parsed = datetime.fromisoformat(timestamp)
+                if parsed.tzinfo is None:
+                    return None
+                when = parsed.astimezone(start.tzinfo)
+            except (ValueError, TypeError, OverflowError):
+                return None
+            if when < start or when > end or (not include_end and when == end):
+                return None
+            first = when if first is None or when < first else first
+            last = when if last is None or when > last else last
+            if not inputs:
+                inputs = fallback + cache
+            cache = min(inputs, cache)
+            uncached += inputs - cache
+            cached += cache
+            writes += write
+            writes5 += write5
+            writes1 += write1
+            output += out
+            reasoning += reason
+            total += inputs + write + out or reported_total
+            calls += count
+            cost += dollars[2]
+            baseline += dollars[3]
+            savings += dollars[4]
+            if flags & _MEMO_SPLIT:
+                for i in range(4):
+                    split[i] += dollars[i + 5]
+            if collect_models and not flags & _MEMO_REPORTED:
+                models.add(str(model or fallback_model or 'unknown'))
+        if first is None or last is None:
+            return None
+        return _FullWindowTotals(first, last, uncached, cached, writes, writes5, writes1,
+                                 output, reasoning, total, calls, cost, baseline, savings,
+                                 (split[0], split[1], split[2], split[3]), models)
 
     def _coverage_totals(self, fallback: str) -> tuple[int, int, int]:
         total = estimated = unknown = 0
