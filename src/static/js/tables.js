@@ -6,6 +6,7 @@
   'use strict';
 
   const SESSION_TITLE_MAX_LENGTH = 96;
+  const sessionExpansion = new WeakMap();
   const CODEX_HISTORY_TITLE_PREFIX = /^The following is the Codex agent history whose request action you are assessing:\s*/i;
 
   /**
@@ -496,6 +497,7 @@
     }
 
     if (sessions.length === 0) {
+      sessionExpansion.delete(tbody);
       tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No matching sessions</td></tr>';
       return;
     }
@@ -562,9 +564,18 @@
       `;
     }
 
-    const expanded = new Set();
+    const previous = sessionExpansion.get(tbody) || new Set();
+    const keys = sessions.map((session) => (
+      typeof session.tool === 'string' && session.tool.trim()
+      && typeof session.id === 'string' && session.id.trim()
+        ? JSON.stringify([session.tool, session.id])
+        : Symbol()
+    ));
+    const expanded = new Set(keys.filter((key) => previous.has(key)));
+    sessionExpansion.set(tbody, expanded);
     function renderRows() {
       tbody.innerHTML = sessions.map((session, groupIndex) => {
+        const key = keys[groupIndex];
         const hasChildren = Array.isArray(session.children);
         const breakdown = Array.isArray(session.breakdown)
           ? session.breakdown.filter((detail) => detail && typeof detail === 'object')
@@ -573,7 +584,7 @@
           ? session.children.filter((child) => child && typeof child === 'object')
           : breakdown;
         const overflow = hasChildren && children.length > 3;
-        const visible = overflow && !expanded.has(groupIndex) ? children.slice(0, 3) : children;
+        const visible = overflow && !expanded.has(key) ? children.slice(0, 3) : children;
         const main = renderSessionRow(session, children.length ? 'session-row--parent' : '');
         const details = visible.map((detail, index) => {
           const last = index === visible.length - 1 && !overflow;
@@ -581,11 +592,11 @@
           return renderSessionRow(detail, rowClass, true, hasChildren);
         });
         const count = children.length - 3;
-        const label = expanded.has(groupIndex)
+        const label = expanded.has(key)
           ? `Show less (${count} hidden when collapsed)`
           : `Show ${count} more ${count === 1 ? 'session' : 'sessions'}`;
-        const toggleText = expanded.has(groupIndex) ? 'Show less' : '…';
-        const toggle = overflow ? `<tr class="session-row--detail session-row--last-detail"><td colspan="7"><button type="button" class="session-children-toggle" data-session-toggle="${groupIndex}" aria-expanded="${expanded.has(groupIndex)}" aria-label="${label}" title="${label}">${toggleText}</button></td></tr>` : '';
+        const toggleText = expanded.has(key) ? 'Show less' : '…';
+        const toggle = overflow ? `<tr class="session-row--detail session-row--last-detail"><td colspan="7"><button type="button" class="session-children-toggle" data-session-toggle="${groupIndex}" aria-expanded="${expanded.has(key)}" aria-label="${label}" title="${label}">${toggleText}</button></td></tr>` : '';
         return main + details.join('') + toggle;
       }).join('');
     }
@@ -593,8 +604,9 @@
       const button = event.target.closest('[data-session-toggle]');
       if (!button) return;
       const index = Number(button.dataset.sessionToggle);
-      if (expanded.has(index)) expanded.delete(index);
-      else expanded.add(index);
+      const key = keys[index];
+      if (expanded.has(key)) expanded.delete(key);
+      else expanded.add(key);
       renderRows();
       const nextButton = tbody.querySelector(`[data-session-toggle="${index}"]`);
       if (nextButton) nextButton.focus({ preventScroll: true });

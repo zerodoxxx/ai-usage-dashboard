@@ -662,6 +662,39 @@ if (tbody.onclick && initial.includes('data-session-toggle="0"')) {
 process.stdout.write(JSON.stringify({ badge: badge.textContent, rows: initial, expanded, collapsed }));
 """
 
+def test_expansion_persists_across_reordered_refresh() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for the dashboard integration harness")
+    js_dir = Path(__file__).resolve().parents[1] / "src" / "static" / "js"
+    script = r"""
+const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert');
+const window = {}, sandbox = { window, console, Intl };
+for (const path of process.argv.slice(1)) vm.runInNewContext(fs.readFileSync(path, 'utf8'), sandbox);
+const table = () => ({ innerHTML: '', querySelector: () => null });
+const body = table(), other = table();
+const group = (tool, id, label) => ({tool, id, title: label,
+  children: Array.from({length: 4}, (_, i) => ({title: label + i}))});
+const a = () => group('codex', 'same', 'A'), b = () => group('claude-code', 'same', 'B');
+const c = () => group('codex', 'other', 'C');
+const render = (tbody, sessions) => window.DashboardTables.renderSessionsTable({sessions}, {tbody});
+const click = (tbody, i) => tbody.onclick({target: {closest: () => ({dataset: {sessionToggle: String(i)}})}});
+render(body, [a(), b(), c()]);
+click(body, 0);
+assert.ok(body.innerHTML.includes('A3'));
+render(body, [c(), b(), {...a(), children: [...a().children, {title: 'new-child'}]}]);
+assert.ok(body.innerHTML.includes('new-child'));
+assert.ok(!body.innerHTML.includes('B3') && !body.innerHTML.includes('C3'));
+render(other, [a()]);
+assert.ok(!other.innerHTML.includes('A3'));
+click(body, 2);
+render(body, [a(), b(), c()]);
+assert.ok(!body.innerHTML.includes('A3'));
+"""
+    result = subprocess.run([node, "-e", script, str(js_dir / "utils.js"), str(js_dir / "tables.js")],
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
 
 def test_model_table_distinguishes_partial_and_mixed_costs() -> None:
     node = shutil.which("node")
