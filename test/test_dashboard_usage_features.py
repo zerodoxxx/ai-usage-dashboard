@@ -1191,6 +1191,7 @@ async function meterSplitUnavailableAndAttribution() {
   // 2. Unpriced
   await h.selectTool(1);
   assert.ok(costTrack().classList.contains('split__track--empty'));
+  assert.equal(h.mounts['unpriced-summary-banner'].children[1].textContent, '1 model lacks a usable catalog rate. Spend totals are partial. See the Models tab for details.');
   assert.deepEqual(costs(), ['–', '–', '–', '–']);
   assert.ok(h.noteLines().some((l) => l.includes('Some models have no catalog rate')));
   assert.ok(!h.noteLines().includes('Some costs can’t be attributed to token types.'));
@@ -1225,11 +1226,17 @@ async function meterSplitUnavailableAndAttribution() {
   assert.equal(h.split().children.length, 0);
 }
 
+async function unpricedWarningPlural() {
+  const h = meterHarness([{ summary: { unpriced_model_count: 2, total_tokens: 1 } }]);
+  await h.flush();
+  assert.equal(h.mounts['unpriced-summary-banner'].children[1].textContent, '2 models lack a usable catalog rate. Spend totals are partial. See the Models tab for details.');
+}
+
 Promise.resolve(({ splitModes, sharedModelLabels, sharedModelToolFocus, toolDailyFocus, sharedOtherModels, sharedSpendDrivers, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding, spendDriverSubcentRemainder,
   spendDriverUsageStatus, spendDriverCallsWithoutTokens, legacyModelShares, modelSplitOmitsZeroShares, modelSplitNamesUnknownTools,
   receiptToolSplit, driverSignRegression, driverRemainderSignRegression, driverRoundingRow, driverUnattributedRow,
   driverRoundingInvariants, driverRepro1a, driverRepro1b, driverRepro1c, driverRepro1dBoundary, driverZeroRoundedRemainderOmitted, driverRepro2,
-  meterSplitFilterRefreshes, meterSplitDisplayCents, meterSplitProviderAdjustment, meterSplitUnavailableAndAttribution })[scenario]()).catch((err) => {
+  meterSplitFilterRefreshes, meterSplitDisplayCents, meterSplitProviderAdjustment, meterSplitUnavailableAndAttribution, unpricedWarningPlural })[scenario]()).catch((err) => {
   console.error(err);
   process.exitCode = 1;
 });
@@ -1251,6 +1258,10 @@ def _run_dashboard_harness(scenario: str, fixture: dict | None = None) -> None:
 
 def test_donut_split_modes_render_totals_and_model_groups() -> None:
     _run_dashboard_harness("splitModes")
+
+
+def test_unpriced_warning_plural() -> None:
+    _run_dashboard_harness("unpricedWarningPlural")
 
 
 def test_haiku_readout_excludes_other_providers_and_breaks_the_sparkline() -> None:

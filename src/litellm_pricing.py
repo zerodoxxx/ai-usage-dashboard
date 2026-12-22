@@ -40,6 +40,7 @@ def build_index(raw: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
 
     index: dict[str, dict[str, Any]] = {}
     is_bare_map: dict[str, bool] = {}
+    gemini_direct: dict[str, dict[str, Any]] = {}
 
     for raw_k, entry in raw.items():
         if raw_k == "sample_spec" or not isinstance(entry, Mapping):
@@ -76,10 +77,6 @@ def build_index(raw: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
             is_bare = True
 
         if not key:
-            continue
-
-        # A bare key wins over a prefix-stripped duplicate
-        if key in index and is_bare_map.get(key) and not is_bare:
             continue
 
         input_cost = entry.get("input_cost_per_token")
@@ -173,8 +170,34 @@ def build_index(raw: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
                 except OverflowError:
                     pass
 
+        if (raw_key_str.casefold().startswith("gemini/") and provider == "gemini"
+                and "alias_of" not in entry):
+            gemini_direct[raw_key_str.casefold()] = entry_dict
+
+        # A bare key wins over a prefix-stripped duplicate.
+        if key in index and is_bare_map.get(key) and not is_bare:
+            continue
         index[key] = entry_dict
         is_bare_map[key] = is_bare
+
+    # LiteLLM also publishes Gemini aliases without repeating the target rates.
+    # Accept only direct, validated same-provider targets and retain direct entries.
+    for raw_key, entry in raw.items():
+        if not isinstance(raw_key, str) or not isinstance(entry, Mapping):
+            continue
+        key = raw_key.strip().casefold()
+        target = entry.get("alias_of")
+        if (not key.startswith("gemini/") or key.count("/") != 1
+                or not isinstance(target, str)
+                or entry.get("litellm_provider") not in (None, "gemini")
+                or entry.get("mode") not in (None, "chat", "responses")):
+            continue
+        target = target.strip().casefold()
+        alias = key.removeprefix("gemini/")
+        if not alias or not target.startswith("gemini/") or target.count("/") != 1:
+            continue
+        if alias not in index and target in gemini_direct:
+            index[alias] = dict(gemini_direct[target])
 
     return index
 
@@ -210,9 +233,11 @@ def validate_index(index: Mapping[str, Any]) -> None:
 
 
 # agy per-call routing ids (lowercase) mapped to the LiteLLM key they are priced as.
-# These variants are assumed to share the base model's per-token rates: an inference,
-# not something Google publishes. Unlisted routing ids (e.g. gemini-default) stay unpriced.
+# Most variants are inferred to share the base model's per-token rates.
+# LiteLLM explicitly identifies gemini-4-helium as an alias of gemini-helium.
+# Unlisted routing ids (e.g. gemini-default) stay unpriced.
 AGY_MODEL_ALIASES: dict[str, str] = {
+    "gemini-4-helium": "gemini-helium",
     "gemini-3.7-flash-tiered": "gemini-3.7-flash",
     "gemini-3.7-flash-control": "gemini-3.7-flash",
     "gemini-3.6-flash-tiered": "gemini-3.6-flash",
@@ -271,8 +296,13 @@ def litellm_key_candidates(model: str) -> list[str]:
 
 def lookup(index: Mapping[str, dict[str, Any]], model: str) -> tuple[str, dict[str, Any]] | None:
     """Find the first exact-candidate match in the LiteLLM index."""
-    for candidate in litellm_key_candidates(model):
+    candidates = litellm_key_candidates(model)
+    for candidate in candidates:
         if candidate in index:
+            if (candidates[0] == "gemini-4-helium" and candidate == "gemini-helium"
+                    and index[candidate].get("litellm_provider") not in
+                    ("gemini", "vertex_ai-language-models")):
+                continue
             return candidate, index[candidate]
     return None
 

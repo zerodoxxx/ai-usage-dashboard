@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 import src.pricing as pricing_module
-from src.litellm_pricing import AGY_MODEL_ALIASES, litellm_key_candidates
+from src.litellm_pricing import AGY_MODEL_ALIASES, build_index, litellm_key_candidates
 from src.pricing import (
     apply_used_model_rates,
     get_pricing_strict,
@@ -23,6 +23,7 @@ TARGET_RATES = {
     "gemini-3.7-flash": (1.1, 0.11, 5.5),
     "gemini-3.6-flash": (0.9, 0.09, 4.5),
     "gemini-3.1-pro-preview": (2.1, 0.21, 13.0),
+    "gemini-helium": (1.5, 0.075, 7.5),
 }
 
 ALIAS_CASES = [
@@ -30,6 +31,7 @@ ALIAS_CASES = [
     ("gemini-3.7-flash-control", "gemini-3.7-flash"),
     ("gemini-3.6-flash-tiered", "gemini-3.6-flash"),
     ("gemini-3.1-pro-low", "gemini-3.1-pro-preview"),
+    ("gemini-4-helium", "gemini-helium"),
 ]
 
 
@@ -264,3 +266,67 @@ def test_gemini_38_flash_tiered_resolves_as_before(tmp_path: Path) -> None:
     assert after.status == "known"
     assert after.canonical_model == before.canonical_model
     assert after.rates == before.rates
+
+
+def test_feed_gemini_aliases_use_validated_direct_target_independent_of_order() -> None:
+    target = {**_vertex_entry((1.5, 0.075, 7.5)), "litellm_provider": "gemini"}
+    feed = {
+        "gemini/gemini-4-helium": {"alias_of": "gemini/gemini-helium"},
+        "gemini/cross": {"alias_of": "openai/model"},
+        "openai/cross": {"alias_of": "gemini/gemini-helium"},
+        "gemini/chain": {"alias_of": "gemini/gemini-4-helium"},
+        "gemini/cycle": {"alias_of": "gemini/cycle"},
+        "gemini/invalid": {"alias_of": "gemini/invalid-target"},
+        "gemini/invalid-target": {**target, "mode": "embedding"},
+        "gemini/gemini-helium": target,
+    }
+    index = build_index(feed)
+    assert index["gemini-4-helium"] == index["gemini-helium"] == {
+        "uncached_input": 1.5, "cached_input": 0.075,
+        "output": 7.5, "litellm_provider": "gemini",
+    }
+    assert not {"cross", "chain", "cycle", "invalid", "invalid-target"} & index.keys()
+    assert build_index(dict(reversed(list(feed.items())))) == index
+
+
+def test_feed_alias_does_not_override_direct_or_cross_provider_collision() -> None:
+    gemini = {**_vertex_entry((1.5, 0.075, 7.5)), "litellm_provider": "gemini"}
+    feed = {
+        "gemini/gemini-helium": gemini,
+        "gemini/gemini-4-helium": {"alias_of": "gemini/gemini-helium"},
+        "gemini-4-helium": {**gemini, "input_cost_per_token": 9e-6},
+    }
+    assert build_index(feed)["gemini-4-helium"]["uncached_input"] == 9
+    feed["gemini/gemini-helium"] = {**gemini, "litellm_provider": "openai"}
+    del feed["gemini-4-helium"]
+    assert "gemini-4-helium" not in build_index(feed)
+
+
+def test_feed_alias_resolves_through_runtime_and_missing_target_stays_unknown(tmp_path: Path) -> None:
+    feed = make_agy_feed()
+    feed.pop("gemini-helium")
+    feed["gemini/gemini-4-helium"] = {"alias_of": "gemini/gemini-helium"}
+    feed["gemini/gemini-helium"] = {
+        **_vertex_entry((1.5, 0.075, 7.5)), "litellm_provider": "gemini",
+    }
+    _load_feed(tmp_path, feed)
+    apply_used_model_rates([("antigravity", "gemini-4-helium")])
+    result = get_pricing_strict("gemini-4-helium", provider="antigravity")
+    _assert_rates(result.rates, (1.5, 0.075, 7.5))
+    meta = pricing_metadata(cache_path=tmp_path / "pricing.json")
+    assert meta["models"]["gemini-4-helium"]["litellm_key"] == "gemini-4-helium"
+
+    del feed["gemini/gemini-helium"]
+    _load_feed(tmp_path, feed)
+    apply_used_model_rates([("antigravity", "gemini-4-helium")])
+    assert get_pricing_strict("gemini-4-helium", provider="antigravity").status == "unknown"
+
+
+def test_helium_fallback_does_not_use_another_providers_model(tmp_path: Path) -> None:
+    feed = make_agy_feed()
+    feed["gemini-helium"] = {
+        **_vertex_entry((1.5, 0.075, 7.5)), "litellm_provider": "openai",
+    }
+    _load_feed(tmp_path, feed)
+    apply_used_model_rates([("antigravity", "gemini-4-helium")])
+    assert get_pricing_strict("gemini-4-helium", provider="antigravity").status == "unknown"

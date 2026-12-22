@@ -1621,7 +1621,7 @@
         chip.className = 'chip';
         chip.textContent = 'Unpriced';
         const text = document.createElement('span');
-        text.textContent = `${formatInt(unpricedCount)} model${unpricedCount === 1 ? '' : 's'} lack a usable catalog rate. Spend totals are partial; see the Models tab for details.`;
+        text.textContent = `${formatInt(unpricedCount)} model${unpricedCount === 1 ? ' lacks' : 's lack'} a usable catalog rate. Spend totals are partial. See the Models tab for details.`;
         banner.append(chip, text);
       }
     }
