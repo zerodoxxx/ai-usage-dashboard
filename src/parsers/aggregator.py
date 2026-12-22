@@ -4605,6 +4605,7 @@ def get_tool_sessions(
     offset: int = 0,
     limit: int = 100,
     grouped: bool = False,
+    include_children: bool = False,
 ) -> dict[str, Any]:
     """Return a page of matching sessions and the total before pagination."""
     from ..usage_store import read_store_health
@@ -4649,7 +4650,9 @@ def get_tool_sessions(
         from .session_groups import group_sessions
         from .session_lineage import read_session_parents
 
-        selected = group_sessions(selected, read_session_parents(), read_session_identities, query=query)
+        selected = group_sessions(
+            selected, read_session_parents(), read_session_identities, query=query, include_children=include_children,
+        )
     else:
         selected.sort(key=_session_response_sort_key, reverse=True)
     return {

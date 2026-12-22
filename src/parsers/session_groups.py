@@ -49,6 +49,12 @@ def _resolve_roots(
             current = parents.get(current)
 
     identities = dict(lookup_identities(missing)) if missing else {}
+    missing_codex_ids = {session_id for provider, session_id in missing - identities.keys()
+                         if provider == "codex"}
+    if missing_codex_ids:
+        from .codex import read_codex_session_identities
+
+        identities.update(read_codex_session_identities(missing_codex_ids))
     identities.update(active)
     resolved: dict[SessionKey, SessionKey | None] = {}
     cyclic: set[SessionKey] = set()
@@ -129,6 +135,7 @@ def group_sessions(
     lookup_identities: Callable[[set[SessionKey]], Mapping[SessionKey, SessionRow]],
     *,
     query: str = "",
+    include_children: bool = False,
 ) -> list[SessionRow]:
     """Group in-scope usage while resolving inactive driver identities in bulk."""
     keyed_sessions = [(_key(row), row) for row in sessions]
@@ -170,11 +177,28 @@ def group_sessions(
                 })
             breakdown.extend(subagent_rows)
 
-        result.append({
+        group = {
             **{field: driver.get(field) for field in _SEARCH_FIELDS},
             **_sum_metrics(members),
             "breakdown": breakdown,
-        })
+        }
+        if include_children:
+            child_members: dict[SessionKey, list[SessionRow]] = defaultdict(list)
+            for key, row in entries:
+                if key != root:
+                    child_members[key].append(row)
+            children = [
+                {**{field: rows[0].get(field) for field in _SEARCH_FIELDS}, **_sum_metrics(rows)}
+                for key, rows in sorted(child_members.items())
+            ]
+            children.sort(key=_sort_activity, reverse=True)
+            if needle:
+                children.sort(
+                    key=lambda row: any(_matches(member, needle) for member in child_members[_key(row)]),
+                    reverse=True,
+                )
+            group["children"] = children
+        result.append(group)
 
     result.sort(key=_sort_activity, reverse=True)
     return result

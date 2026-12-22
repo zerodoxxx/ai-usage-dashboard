@@ -299,6 +299,7 @@
       offset: String(offset),
       limit: String(limit),
       grouped: 'true',
+      include_children: 'true',
     });
     if (timeRange === 'custom') {
       if (start) query.set('start', start);

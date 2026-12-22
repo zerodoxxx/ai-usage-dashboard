@@ -121,3 +121,59 @@ def test_missing_and_older_sources_are_optional(tmp_path, monkeypatch):
     """)
     _database(homes["CODEX_HOME"] / "state_5.sqlite", "CREATE TABLE threads(id TEXT);")
     assert read_session_parents() == {}
+
+
+def test_t3_missing_parent_reference_uses_unique_thread_owner(tmp_path, monkeypatch):
+    homes = _homes(tmp_path, monkeypatch)
+    _database(homes["T3CODE_HOME"] / "userdata" / "statev2.sqlite", """
+        CREATE TABLE orchestration_v2_projection_subagents(
+            thread_id TEXT, parent_node_id TEXT, provider_thread_id TEXT, origin TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_nodes(
+            node_id TEXT, thread_id TEXT, kind TEXT, provider_thread_id TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_provider_threads(
+            provider_thread_id TEXT, thread_id TEXT, owner_node_id TEXT,
+            provider TEXT, payload_json TEXT
+        );
+        INSERT INTO orchestration_v2_projection_nodes VALUES
+            ('same', 'thread-same', 'root_turn', NULL),
+            ('cross', 'thread-cross', 'root_turn', NULL),
+            ('ambiguous', 'thread-ambiguous', 'root_turn', NULL),
+            ('invalid', 'thread-invalid', 'root_turn', NULL),
+            ('direct', 'thread-direct', 'root_turn', 'direct-parent'),
+            ('other-kind', 'thread-other', 'tool_call', NULL),
+            ('wrong-thread', 'thread-wrong', 'root_turn', NULL);
+        INSERT INTO orchestration_v2_projection_subagents VALUES
+            ('thread-same', 'same', 'child-same', 'app_owned'),
+            ('thread-cross', 'cross', 'child-cross', 'app_owned'),
+            ('thread-ambiguous', 'ambiguous', 'child-ambiguous', 'app_owned'),
+            ('thread-invalid', 'invalid', 'child-invalid', 'app_owned'),
+            ('thread-direct', 'direct', 'child-direct', 'app_owned'),
+            ('thread-other', 'other-kind', 'child-other', 'app_owned'),
+            ('another-thread', 'wrong-thread', 'child-wrong', 'app_owned'),
+            ('thread-same', 'same', 'child-native', 'provider_native');
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('parent-same', 'thread-same', NULL, 'codex', '{"nativeThreadRef":{"nativeId":"same-parent"}}'),
+            ('parent-cross', 'thread-cross', NULL, 'claudeAgent', '{"nativeThreadRef":{"nativeId":"cross-parent"}}'),
+            ('parent-a', 'thread-ambiguous', NULL, 'codex', '{"nativeThreadRef":{"nativeId":"parent-a"}}'),
+            ('parent-b', 'thread-ambiguous', NULL, 'codex', '{"nativeThreadRef":{"nativeId":"parent-b"}}'),
+            ('parent-invalid', 'thread-invalid', NULL, 'codex', 'invalid'),
+            ('direct-parent', 'thread-direct', NULL, 'codex', '{"nativeThreadRef":{"nativeId":"direct-parent"}}'),
+            ('other-parent', 'thread-direct', NULL, 'codex', '{"nativeThreadRef":{"nativeId":"other-parent"}}'),
+            ('parent-other', 'thread-other', NULL, 'codex', '{"nativeThreadRef":{"nativeId":"other-kind"}}'),
+            ('parent-wrong', 'thread-wrong', NULL, 'codex', '{"nativeThreadRef":{"nativeId":"wrong-thread"}}'),
+            ('child-same', NULL, 'same', 'codex', '{"nativeThreadRef":{"nativeId":"same-child"}}'),
+            ('child-cross', NULL, 'cross', 'codex', '{"nativeThreadRef":{"nativeId":"cross-child"}}'),
+            ('child-ambiguous', NULL, 'ambiguous', 'codex', '{"nativeThreadRef":{"nativeId":"ambiguous-child"}}'),
+            ('child-invalid', NULL, 'invalid', 'codex', '{"nativeThreadRef":{"nativeId":"invalid-child"}}'),
+            ('child-direct', NULL, 'direct', 'codex', '{"nativeThreadRef":{"nativeId":"direct-child"}}'),
+            ('child-other', NULL, 'other-kind', 'codex', '{"nativeThreadRef":{"nativeId":"other-child"}}'),
+            ('child-wrong', NULL, 'wrong-thread', 'codex', '{"nativeThreadRef":{"nativeId":"wrong-child"}}'),
+            ('child-native', NULL, 'same', 'codex', '{"nativeThreadRef":{"nativeId":"native-child"}}');
+    """)
+    assert read_session_parents() == {
+        ('codex', 'same-child'): ('codex', 'same-parent'),
+        ('codex', 'cross-child'): ('claude-code', 'cross-parent'),
+        ('codex', 'direct-child'): ('codex', 'direct-parent'),
+    }

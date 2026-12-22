@@ -697,6 +697,14 @@ def _parse_rollout_file_uncached(
 _ROLLOUT_PARSE_CACHE: ParsedFileCache[dict[str, Any]] = ParsedFileCache(max_entries=1024)
 
 
+def _codex_session_title(thread_id: str, title: Any) -> str:
+    raw_title = str(title or "").strip()
+    return next(
+        (line.strip() for line in raw_title.splitlines() if line.strip()),
+        f"Codex Session {thread_id[:8]}",
+    )
+
+
 def _parse_rollout_file(file_path: Path) -> dict[str, Any]:
     """Parse a rollout file, reusing only stable successful reads."""
     return _ROLLOUT_PARSE_CACHE.parse(file_path, _parse_rollout_file_uncached)
@@ -720,11 +728,7 @@ def _codex_thread_session(
     model selection, and pricing behavior.
     """
     t_id = str(thread_id or "")
-    raw_title = str(title or "").strip()
-    clean_title = next(
-        (line.strip() for line in raw_title.splitlines() if line.strip()),
-        f"Codex Session {t_id[:8]}",
-    )
+    clean_title = _codex_session_title(t_id, title)
     selected_model = str(model or "").strip()
     db_tokens = _as_int(tokens_used)
     usage_events: list[dict[str, Any]] = []
@@ -1315,6 +1319,42 @@ def _legacy_sessions_to_contract(
                 event.model = session.model
         sessions.append(session)
     return sessions
+
+
+def read_codex_session_identities(ids: set[str]) -> dict[tuple[str, str], dict[str, Any]]:
+    """Read display identities from Codex state for known thread IDs."""
+    if not ids:
+        return {}
+    codex_dir = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+    db_path = codex_dir / "state_5.sqlite"
+    if not db_path.is_file():
+        return {}
+
+    identities: dict[tuple[str, str], dict[str, Any]] = {}
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.1)
+        conn.execute("PRAGMA query_only = ON")
+        ordered = sorted(ids)
+        for offset in range(0, len(ordered), 500):
+            chunk = ordered[offset:offset + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for thread_id, title, model in conn.execute(
+                f"SELECT id, title, model FROM threads WHERE id IN ({placeholders})", chunk,
+            ):
+                identities[("codex", thread_id)] = {
+                    "id": thread_id,
+                    "tool": "codex",
+                    "title": _codex_session_title(thread_id, title),
+                    "model": str(model or "").strip(),
+                }
+    except (OSError, sqlite3.Error) as exc:
+        logger.debug("Could not read Codex session identities from %s: %s", db_path, exc)
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
+    return identities
 
 
 def _read_codex_thread_metadata(codex_dir: Path, thread_id: str) -> dict[str, Any]:

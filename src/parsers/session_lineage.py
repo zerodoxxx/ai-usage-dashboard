@@ -32,6 +32,26 @@ _T3_EDGES_SQL = """
         ON child.provider_thread_id = agent.provider_thread_id
      WHERE agent.origin = 'app_owned'
 """
+_T3_FALLBACK_EDGES_SQL = """
+    SELECT child.provider,
+           CASE WHEN json_valid(child.payload_json)
+                THEN json_extract(child.payload_json, '$.nativeThreadRef.nativeId') END,
+           parent.provider,
+           CASE WHEN json_valid(parent.payload_json)
+                THEN json_extract(parent.payload_json, '$.nativeThreadRef.nativeId') END
+      FROM orchestration_v2_projection_subagents AS agent
+      JOIN orchestration_v2_projection_nodes AS node ON node.node_id = agent.parent_node_id
+      JOIN orchestration_v2_projection_provider_threads AS child
+        ON child.provider_thread_id = agent.provider_thread_id
+      JOIN orchestration_v2_projection_provider_threads AS parent
+        ON parent.thread_id = node.thread_id AND parent.owner_node_id IS NULL
+     WHERE agent.origin = 'app_owned'
+       AND node.kind = 'root_turn'
+       AND node.thread_id = agent.thread_id
+       AND node.provider_thread_id IS NULL
+       AND 1 = (SELECT count(*) FROM orchestration_v2_projection_provider_threads AS candidate
+                 WHERE candidate.thread_id = node.thread_id AND candidate.owner_node_id IS NULL)
+"""
 
 
 def _home(default: str, *overrides: str) -> Path:
@@ -82,7 +102,8 @@ def _native_edges(projects: Path) -> Iterable[ParentEdge]:
 
 def _t3_edges() -> Iterable[ParentEdge]:
     database = _home("~/.t3", "T3CODE_HOME") / "userdata" / "statev2.sqlite"
-    for child_driver, child_id, parent_driver, parent_id in _rows(database, _T3_EDGES_SQL):
+    rows = _rows(database, _T3_EDGES_SQL) + _rows(database, _T3_FALLBACK_EDGES_SQL)
+    for child_driver, child_id, parent_driver, parent_id in rows:
         child_provider = _T3_PROVIDERS.get(child_driver)
         parent_provider = _T3_PROVIDERS.get(parent_driver)
         if child_provider and parent_provider:

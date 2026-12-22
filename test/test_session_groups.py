@@ -164,3 +164,64 @@ def test_filtered_out_driver_with_subagents_omits_driver_row_from_breakdown():
         ("agy subagents", "antigravity", 50),
     ]
     assert not any(row["title"] == "Driver" for row in group["breakdown"])
+
+
+def test_opt_in_children_include_individual_nested_sessions_and_preserve_defaults():
+    driver = ("codex", "driver")
+    child = ("codex", "child")
+    nested = ("claude-code", "nested")
+    agy = ("antigravity", "agy")
+    fourth = ("codex", "fourth")
+    sessions = [
+        _session(*driver, total_tokens=5),
+        _session(*child, activity="2026-12-01T14:00:00Z", total_tokens=30,
+                 metadata={"private": True}, usage_events=[{"private": True}]),
+        _session(*nested, activity="2026-12-01T13:00:00Z", total_tokens=40),
+        _session(*agy, activity="2026-12-01T12:00:00Z", total_tokens=50),
+        _session(*fourth, activity="2026-12-01T11:00:00Z", total_tokens=60,
+                 title="Unique needle"),
+    ]
+    parents = {child: driver, nested: child, agy: nested, fourth: driver}
+    [default] = group_sessions(sessions, parents, lambda _: {})
+    [group] = group_sessions(sessions, parents, lambda _: {}, include_children=True)
+    assert "children" not in default
+    assert {k: v for k, v in group.items() if k != "children"} == default
+    assert group["total_tokens"] == 185
+    assert [(c["tool"], c["id"], c["total_tokens"]) for c in group["children"]] == [
+        ("codex", "child", 30), ("claude-code", "nested", 40),
+        ("antigravity", "agy", 50), ("codex", "fourth", 60),
+    ]
+    assert all(not ({"metadata", "usage_events", "_usage_bounds"} & c.keys())
+               for c in group["children"])
+    [matched] = group_sessions(sessions, parents, lambda _: {}, query="NEEDLE", include_children=True)
+    assert matched["children"][0]["id"] == "fourth"
+    assert len(matched["children"]) == 4
+
+
+def test_child_order_is_deterministic_and_duplicate_ids_roll_up():
+    driver = ("codex", "driver")
+    a, b = ("claude-code", "a"), ("codex", "b")
+    sessions = [_session(*driver), _session(*b, total_tokens=2),
+                _session(*a, total_tokens=3), _session(*b, total_tokens=4)]
+    parents = {a: driver, b: driver}
+    [group] = group_sessions(sessions, parents, lambda _: {}, include_children=True)
+    assert [(c["tool"], c["id"], c["total_tokens"]) for c in group["children"]] == [
+        ("claude-code", "a", 3), ("codex", "b", 6),
+    ]
+
+
+def test_codex_parent_without_usage_identity_is_resolved_from_thread_metadata(tmp_path, monkeypatch):
+    import sqlite3
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    with sqlite3.connect(tmp_path / "state_5.sqlite") as db:
+        db.execute("CREATE TABLE threads (id TEXT, title TEXT, model TEXT)")
+        db.execute("INSERT INTO threads VALUES (?, ?, ?)", ("parent", "Main session", "gpt-main"))
+    parent, child = ("codex", "parent"), ("codex", "child")
+    [default] = group_sessions([_session(*child)], {child: parent}, lambda _: {})
+    assert (default["id"], default["title"]) == ("parent", "Main session")
+    assert "children" not in default
+    [group] = group_sessions([_session(*child)], {child: parent}, lambda _: {}, include_children=True)
+    assert (group["id"], group["title"], group["model"]) == ("parent", "Main session", "gpt-main")
+    assert group["total_tokens"] == 20
+    assert [row["id"] for row in group["children"]] == ["child"]
