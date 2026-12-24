@@ -370,6 +370,8 @@
   }
 
   function refreshTheme() {
+    charts.daily?.chart.$stopParticles?.();
+    charts.cache?.chart.$stopParticles?.();
     readPalette();
     applyChartDefaults();
     sections.forEach((section) => {
@@ -703,6 +705,7 @@
         deferSection(section);
         const inst = charts[section.key];
         if (inst) {
+          inst.chart.$stopParticles?.();
           settleBootAnimation(inst);
           section.refresh = true;
         }
@@ -975,7 +978,7 @@
           yTokens: { type: 'linear', display: false, min: 0, max: 1 },
         },
       },
-      plugins: [pointerPlugin(ui), interactionPlugin(ui), axisCaptionPlugin()],
+      plugins: [pointerPlugin(ui), interactionPlugin(ui), axisCaptionPlugin(), ...(spec.spendParticles ? [particlePlugin] : [])],
     });
 
     return {
@@ -1044,7 +1047,7 @@
     });
   }
 
-  function updateOverlayChart(inst, labels, tokens, calls, costs, peak, boot) {
+  function updateOverlayChart(inst, labels, tokens, calls, costs, peak, boot, reveal) {
     const chart = inst.chart;
     chart.data.labels = labels;
     chart.data.datasets[0].data = tokens;
@@ -1086,6 +1089,8 @@
       prepareBootDraw(chart);
     }
     if (inst.ui.hover >= labels.length) inst.ui.hover = -1;
+    // Queue only after the boot reset. Chart.js calls afterRender once the line has settled.
+    if (reveal) queueParticles(chart, reveal);
     commit(inst);
     if (bootDraw) {
       if (peakIndex >= 0) fadeBootFlag(inst);
@@ -1152,25 +1157,33 @@
         inst = createOverlayChart(canvas, {
           xTick: (label) => fmtTickDate(label, dailyState.multiYear),
           onHoverChange: (index) => renderDailyReadout(index),
+          spendParticles: true,
           bootAnimation,
           dataCount: days.length,
         });
         charts.daily = inst;
       }
       if (restyleFocus) styleDailyFocus(inst);
+      const labels = days.map((day) => day.date);
+      const costs = days.map((day) => day.cost);
+      const changed = lineChanged(inst.chart, 2, labels, costs);
+      if (changed) inst.chart.$stopParticles?.();
+      const reveal = changed && !focusedDays && inst.ui.hover < 0 && costs.length > 1
+        && costs.some((cost) => cost > 0) && (!inst.rendered || !forceNoAnimation);
       hover = updateOverlayChart(
         inst,
-        days.map((day) => day.date),
+        labels,
         days.map((day) => day.tokens),
         days.map((day) => day.calls),
-        days.map((day) => day.cost),
+        costs,
         {
           label: 'Top day',
           token: 'money',
-          values: days.map((day) => day.cost),
+          values: costs,
           format: fmtUsdShort,
         },
         Boolean(ctx && ctx.boot && !focusedDays),
+        reveal && { index: 2, token: 'money', shatter: inst.rendered },
       );
     }
     renderDailyReadout(hover);
@@ -1290,6 +1303,182 @@
     return isolated;
   }
 
+  // Adapted from Bklit UI ParticleLine (assemble and shatter), MIT, see LICENSE.bklit.
+  // Only the transient glow uses WebGL. Chart.js owns the persistent line and hit testing.
+  function particleVertices(points, width, maxGap = 1) {
+    const vertices = [];
+    // Sample by screen width, bounded even for multi-year histories. Never sample a long gap.
+    const stride = Math.max(0.8, width / 1000);
+    let previous;
+    points.forEach((point, i) => {
+      if (point.skip || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+      if (previous && i - previous.index <= maxGap) {
+        const { x, y } = previous;
+        const dx = point.x - x;
+        const dy = point.y - y;
+        // Chart.js supplies the rendered monotone cubic controls for spend.
+        // Straight cache segments have no controls.
+        const curved = Number.isFinite(previous.cp2x) && Number.isFinite(point.cp1x);
+        for (let px = Math.ceil(x / stride) * stride; px < point.x; px += stride) {
+          const t = (px - x) / dx;
+          const u = 1 - t;
+          const cubic = (a, b, c, d) => u ** 3 * a + 3 * u * t * (u * b + t * c) + t ** 3 * d;
+          const tx = curved ? cubic(x, previous.cp2x, point.cp1x, point.x) : px;
+          const ty = curved ? cubic(y, previous.cp2y, point.cp1y, point.y) : y + dy * t;
+          const length = Math.hypot(dx, dy);
+          vertices.push(tx, ty, -dy / length, dx / length,
+            Math.random(), Math.random(), Math.random(), Math.random());
+        }
+      }
+      previous = { x: point.x, y: point.y, cp2x: point.cp2x, cp2y: point.cp2y, index: i };
+    });
+    return vertices;
+  }
+
+  function lineChanged(chart, index, labels, values) {
+    const old = chart.data;
+    return labels.length !== old.labels.length || labels.some((label, i) =>
+      label !== old.labels[i] || values[i] !== old.datasets[index].data[i]);
+  }
+
+  const particlePlugin = {
+    id: 'lineParticles',
+    afterRender: (chart) => chart.$revealParticles?.(),
+    resize: (chart) => chart.$resizeParticles?.(),
+    beforeDestroy: (chart) => chart.$stopParticles?.(),
+    beforeEvent: (chart) => chart.$stopParticles?.(),
+  };
+
+  function queueParticles(chart, options) {
+    if (!isPageActive() || prefersReducedMotion()) return;
+    chart.$stopParticles = () => {
+      chart.$revealParticles = null;
+      chart.$stopParticles = null;
+    };
+    chart.$revealParticles = () => {
+      chart.$stopParticles();
+      if (isPageActive() && !prefersReducedMotion()) lineParticles(chart, options);
+    };
+  }
+
+  function lineParticles(chart, { index, token, shatter, maxGap }) {
+    const sample = () => particleVertices(chart.getDatasetMeta(index).data, chart.width, maxGap);
+    let vertices = sample();
+    if (!vertices.length) return;
+
+    const layer = document.createElement('canvas');
+    layer.setAttribute('aria-hidden', 'true');
+    layer.style.cssText = 'position:absolute;inset:0;pointer-events:none;width:100%;height:100%';
+    layer.width = chart.canvas.width;
+    layer.height = chart.canvas.height;
+    const gl = layer.getContext('webgl', { alpha: true, antialias: false, premultipliedAlpha: true });
+    if (!gl) return;
+    let frame;
+    function stop() {
+      window.cancelAnimationFrame(frame);
+      layer.remove();
+      chart.$resizeParticles = null;
+      chart.$stopParticles = null;
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+    }
+    chart.$stopParticles = stop;
+    try {
+      const program = gl.createProgram();
+      function shader(type, source) {
+        const part = gl.createShader(type);
+        gl.shaderSource(part, source);
+        gl.compileShader(part);
+        gl.attachShader(program, part);
+        gl.deleteShader(part);
+      }
+      shader(gl.VERTEX_SHADER, `
+        attribute vec4 segment, seed;
+        uniform vec2 size;
+        uniform float time, scale, burst;
+        varying mediump float alpha;
+        void main() {
+          float delay = abs(segment.x / size.x - .5) * .36 + .10 * seed.y;
+          float t = clamp((time-delay) / (.46 + .16 * seed.x), 0., 1.);
+          float remaining = pow(1.-t, 3.);
+          vec2 offset = vec2(.15+.85*seed.z, (.35-1.35*seed.w)*.85) * 55.;
+          float angle = remaining * mix(-2.2, 2.2, seed.x);
+          float c = cos(angle), s = sin(angle);
+          offset = mat2(c,s,-s,c) * offset;
+          offset += 7.*vec2(sin(time*3.1+seed.y*40.), cos(time*2.6+seed.z*40.));
+          vec2 normal = segment.zw * sign(seed.y-.5);
+          vec2 scatter = mix(normal, seed.zw*2.-1., .35) * (15.+46.*seed.x);
+          vec2 pos = segment.xy + mix(offset*remaining, scatter*sin(t*3.14159), burst);
+          gl_Position = vec4(pos/size*vec2(2.,-2.)+vec2(-1.,1.),0.,1.);
+          gl_PointSize = scale * (5.+7.*seed.w);
+          alpha = smoothstep(0.,.20,t) * (1.-smoothstep(.72,1.,time));
+        }
+      `);
+      shader(gl.FRAGMENT_SHADER, `
+        precision mediump float;
+        uniform vec3 tint;
+        varying float alpha;
+        void main() {
+          float d = length(gl_PointCoord-.5)*2.;
+          float core = 1.-smoothstep(.06,.32,d);
+          float a = alpha * (core*.76+.22*(1.-smoothstep(0.,1.,d)));
+          gl_FragColor = vec4(mix(tint,vec3(1.),.53*core)*a,a);
+        }
+      `);
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return stop();
+      gl.useProgram(program);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      ['segment', 'seed'].forEach((name, index) => {
+        const location = gl.getAttribLocation(program, name);
+        gl.enableVertexAttribArray(location);
+        gl.vertexAttribPointer(location, 4, gl.FLOAT, false, 32, index * 16);
+      });
+      const uniform = (name) => gl.getUniformLocation(program, name);
+      gl.uniform1f(uniform('burst'), shatter ? 1 : 0);
+      gl.uniform3fv(uniform('tint'), parseColor(palette[token]).slice(0, 3).map((v) => v / 255));
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      // Chart.js may resize after its first paint. Resample after layout, without
+      // restarting the animation or creating another WebGL context.
+      let resized = false;
+      chart.$resizeParticles = () => { resized = true; };
+      function syncGeometry() {
+        gl.viewport(0, 0, layer.width, layer.height);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.STATIC_DRAW);
+        gl.uniform2f(uniform('size'), chart.width, chart.height);
+        gl.uniform1f(uniform('scale'), chart.currentDevicePixelRatio);
+        const { left, bottom, width, height } = chart.chartArea;
+        const dpr = chart.currentDevicePixelRatio;
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(left * dpr, (chart.height - bottom) * dpr, width * dpr, height * dpr);
+      }
+      syncGeometry();
+      const time = uniform('time');
+      chart.canvas.parentElement.appendChild(layer);
+      let start;
+      function draw(now) {
+        start ??= now;
+        const progress = (now - start) / 1050;
+        if (progress >= 1 || !isPageActive() || prefersReducedMotion() || gl.isContextLost()
+            || !layer.isConnected || !layer.offsetWidth) return stop();
+        if (resized) {
+          resized = false;
+          layer.width = chart.canvas.width;
+          layer.height = chart.canvas.height;
+          vertices = sample();
+          syncGeometry();
+        }
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.uniform1f(time, progress);
+        gl.drawArrays(gl.POINTS, 0, vertices.length / 8);
+        frame = window.requestAnimationFrame(draw);
+      }
+      frame = window.requestAnimationFrame(draw);
+    } catch {
+      stop();
+    }
+  }
+
   function updateCacheChart(data) {
     const canvas = canvasFor('chart-cache-trend');
     if (!canDrawCanvas(canvas)) return;
@@ -1393,7 +1582,7 @@
             },
           },
         },
-        plugins: [pointerPlugin(ui), interactionPlugin(ui)],
+        plugins: [pointerPlugin(ui), interactionPlugin(ui), particlePlugin],
       });
       inst = { chart, canvas, ui, rendered: false, multiYear: false };
       charts.cache = inst;
@@ -1401,13 +1590,21 @@
     inst.multiYear = multiYear;
     inst.chart.$aiudDays = days;
     inst.chart.$aiudMultiYear = multiYear;
-    inst.chart.data.labels = days.map((day) => day.date);
-    const rates = days.map((day) => (day.cacheRate === null ? null : day.cacheRate));
+    const labels = days.map((day) => day.date);
+    const rates = days.map((day) => day.cacheRate);
+    const changed = lineChanged(inst.chart, 0, labels, rates);
+    inst.chart.data.labels = labels;
     inst.chart.$aiudIsolated = isolatedIndexes(rates);
     inst.chart.$aiudGaps = gapLookup(rates);
     inst.chart.data.datasets[0].data = rates;
     if (inst.ui.hover >= days.length) inst.ui.hover = -1;
-    commit(inst);
+    const hadLine = inst.rendered && inst.hadLine;
+    inst.hadLine = rates.some((rate, i) => rate !== null && !inst.chart.$aiudIsolated.has(i));
+    if (changed) inst.chart.$stopParticles?.();
+    if (changed && inst.hadLine && (!hadLine || !forceNoAnimation)) {
+      queueParticles(inst.chart, { index: 0, token: 'tokens', shatter: hadLine, maxGap: CACHE_GAP_DAYS });
+    }
+    commit(inst, true);
   }
 
   /* ------------------------------------------------------------------ donut: spend and token splits */
@@ -2373,6 +2570,7 @@
   }
 
   function styleDailyFocus(inst) {
+    inst.chart.$stopParticles?.();
     const chart = inst.chart;
     const datasets = chart.data.datasets;
     if (!inst.totalStyles) inst.totalStyles = datasets.slice(0, 3).map((dataset) => ({ ...dataset }));
@@ -2565,7 +2763,10 @@
         for (const section of sections) {
           if (section.target !== target) continue;
           section.intersecting = isIntersecting;
-          if (!isIntersecting) deferSection(section);
+          if (!isIntersecting) {
+            charts[section.key]?.chart.$stopParticles?.();
+            deferSection(section);
+          }
         }
       }
       scheduleDraw();
