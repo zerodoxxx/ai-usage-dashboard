@@ -10,6 +10,16 @@
     "expected_status": "comparable"
   },
   {
+    "name": "Five point intelligence loss",
+    "source": {"intelligence": 50, "frontiercode": 40, "terminalbench": 60, "cost_per_task": 4},
+    "destination": {"intelligence": 45, "frontiercode": 40, "terminalbench": 60, "cost_per_task": 1},
+    "baseline": 100,
+    "weight": 0.6,
+    "expected_gap": 0,
+    "expected_savings": 22.916666666666664,
+    "expected_status": "comparable"
+  },
+  {
     "name": "Zero-weight benchmark cap",
     "source": {"intelligence": 50, "frontiercode": 40, "terminalbench": 60, "cost_per_task": 4},
     "destination": {"intelligence": 50, "frontiercode": 40, "terminalbench": 48, "cost_per_task": 1},

@@ -40,7 +40,7 @@ def score_capability(
 
     if intelligence_loss >= 6 or coding_gap >= 10 or worst_coding_loss >= 15:
         status = "downgrade"
-    elif intelligence_loss == 0 and coding_gap <= 5 and worst_coding_loss < 10:
+    elif intelligence_loss <= 5 and coding_gap <= 5 and worst_coding_loss < 10:
         status = "comparable"
     else:
         status = "trade_off"

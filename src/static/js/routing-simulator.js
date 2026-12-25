@@ -776,6 +776,9 @@
     const caveats = Array.isArray(a.caveats) ? a.caveats.map((item) => escapeHtml(String(item).replace(/_/g, ' '))).join(', ') : '';
     el.results.innerHTML = `
       <p><strong>Capability assessment: ${escapeHtml(status)}</strong>. Benchmark scores do not demonstrate interchangeability.</p>
+      <details><summary>What counts as comparable?</summary>
+        <p>The Intelligence Index can drop by up to 5 points, the weighted average coding loss can be up to 5 points, and each individual coding benchmark must drop by less than 10 points. Credited savings can still be reduced for comparable models.</p>
+      </details>
       <dl class="stat-grid">
         <div class="stat"><dt class="stat__label">Routed API-equivalent baseline</dt><dd class="stat__value">${escapeHtml(formatCapabilityUsd(a.baseline_cost_usd))}</dd></div>
         <div class="stat"><dt class="stat__label">Estimated routed cost</dt><dd class="stat__value">${escapeHtml(formatCapabilityUsd(a.estimated_cost_usd))}</dd></div>

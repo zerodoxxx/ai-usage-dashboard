@@ -40,13 +40,13 @@ def test_synthetic_example_keeps_full_precision():
     [
         (0, 3, 3, 0.6, 'comparable', 1),
         (0, 5, 5, 0.6, 'comparable', 5 / 7),
-        (0.5, 0, 0, 0.6, 'trade_off', 1 - (0.5 / 6) ** 2),
+        (5.5, 0, 0, 0.6, 'trade_off', 1 - (5.5 / 6) ** 2),
         (6, 0, 0, 0.6, 'downgrade', 0),
         (0, 10, 0, 0, 'trade_off', 0.4),
         (0, 0, 10, 1, 'trade_off', 0.4),
         (0, 10, 10, 0.6, 'downgrade', 0),
         (0, 15, 0, 0, 'downgrade', 0),
-        (-3, -4, -5, 0.6, 'comparable', 1),
+        (-6, -4, -5, 0.6, 'comparable', 1),
     ],
 )
 def test_policy_boundaries(intelligence, frontier, terminal, weight, status, credit):

@@ -18,6 +18,7 @@
 <main>
   <h1>Capability adjustment example</h1>
   <p>This offline example uses entirely synthetic scores. It illustrates an assessment for routed usage, not observed task success or a bill prediction. Comparable scores do not demonstrate that models are interchangeable.</p>
+  <p>A destination is comparable when its Intelligence Index loss is at most 5 points, its weighted coding gap is at most 5 points, and neither coding benchmark loss reaches 10 points.</p>
   <p>The source and destination scores are scenario assumptions. The dashboard uses the benchmark chart data bundled with it (<code>src/data/capabilities.json</code>), so no setup is needed.</p>
   <div class="table-wrap"><table><caption>Synthetic scenario</caption><thead><tr><th>Model</th><th>Index</th><th>FrontierCode</th><th>Terminal-Bench</th><th>Cost per task</th></tr></thead><tbody><tr><th>Source A</th><td>50</td><td>40</td><td>60</td><td>$4</td></tr><tr><th>Destination B</th><td>50</td><td>38</td><td>54</td><td>$1</td></tr></tbody></table></div>
   <label for="weight">FrontierCode share of weighted coding gap <span id="weight-value">60%</span></label>
@@ -42,7 +43,7 @@ function scoreCapability(source, destination, baseline, weight) {
   else if (largest >= 10) coding_credit = Math.min(.4, coding_credit);
   const final_credit = Math.min(intelligence_credit, coding_credit);
   const limiting_factor = Math.abs(intelligence_credit - coding_credit) <= 1e-9 ? 'both' : intelligence_credit < coding_credit ? 'intelligence' : 'coding';
-  const status = intelligence_loss >= 6 || coding_gap >= 10 || largest >= 15 ? 'downgrade' : intelligence_loss === 0 && coding_gap <= 5 && largest < 10 ? 'comparable' : 'trade_off';
+  const status = intelligence_loss >= 6 || coding_gap >= 10 || largest >= 15 ? 'downgrade' : intelligence_loss <= 5 && coding_gap <= 5 && largest < 10 ? 'comparable' : 'trade_off';
   const caveats = [];
   if (frontiercode_loss >= 5) caveats.push('FrontierCode loss is at least 5 percentage points.');
   if (terminalbench_loss >= 5) caveats.push('Terminal-Bench loss is at least 5 percentage points.');
