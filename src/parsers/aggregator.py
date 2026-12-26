@@ -43,7 +43,7 @@ from .store_source import (
 )
 
 _CANONICAL_MODELS: dict[str, str] = {k.lower(): k for k in MODEL_PRICING}
-_TIME_RANGES = {"all", "month", "30d", "7d", "24h", "custom"}
+_TIME_RANGES = {"all", "month", "today", "30d", "7d", "24h", "custom"}
 # Priced sessions hold events compactly; sliced and hand-built sessions hold dict lists.
 _EVENT_SEQUENCES = (list, CompactUsageEvents)
 _WEEKDAY_LABELS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -85,7 +85,7 @@ def _normalize_time_range(time_range: str | None) -> str:
     normalized = str(time_range or "all").strip().lower()
     if normalized not in _TIME_RANGES:
         raise ValueError(
-            f"Unsupported time range: {time_range!r}. Expected one of: all, month, 30d, 7d, 24h, custom."
+            f"Unsupported time range: {time_range!r}. Expected one of: all, month, today, 30d, 7d, 24h, custom."
         )
     return normalized
 
@@ -203,7 +203,7 @@ def _time_range_cutoff(
 ) -> tuple[datetime | None, datetime]:
     """Return the inclusive lower bound and current time for a range.
 
-    Calendar-month and custom-date boundaries use the dashboard's DST-aware
+    Today, calendar-month and custom-date boundaries use the dashboard's DST-aware
     local timezone. Relative ranges are measured back from the current instant.
     """
     normalized = _normalize_time_range(time_range)
@@ -227,6 +227,8 @@ def _time_range_cutoff(
         return None, current
     if normalized == "month":
         cutoff = current.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    elif normalized == "today":
+        cutoff = current.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
     elif normalized == "30d":
         cutoff = (current.astimezone(timezone.utc) - timedelta(days=30)).astimezone(current.tzinfo)
     elif normalized == "7d":
@@ -718,6 +720,13 @@ def _refresh_estimated_session_cost(session: UsageSession) -> tuple[_CostSplit |
     return tuple(session_split), event_cost_splits
 
 
+def _timestamp_before(left: datetime, right: datetime) -> bool:
+    """Compare instants when a local clock repeats an hour."""
+    if left.tzinfo is right.tzinfo and left.fold != right.fold:
+        return left.astimezone(timezone.utc) < right.astimezone(timezone.utc)
+    return left < right
+
+
 def _timestamp_in_bounds(
     timestamp: datetime,
     start: datetime,
@@ -725,9 +734,9 @@ def _timestamp_in_bounds(
     include_end: bool,
 ) -> bool:
     """Check a timestamp against a half-open or closed interval."""
-    if timestamp < start:
+    if _timestamp_before(timestamp, start):
         return False
-    return timestamp <= end if include_end else timestamp < end
+    return not _timestamp_before(end, timestamp) if include_end else _timestamp_before(timestamp, end)
 
 
 @dataclass
@@ -743,29 +752,31 @@ class _WindowMembership:
     first_after: datetime | None = None
 
     def includes(self, timestamp: datetime) -> bool:
-        if timestamp < self.start:
-            if self.last_before is None or timestamp > self.last_before:
+        if _timestamp_before(timestamp, self.start):
+            if self.last_before is None or _timestamp_before(self.last_before, timestamp):
                 self.last_before = timestamp
             return False
-        if timestamp > self.end or (not self.include_end and timestamp == self.end):
-            if self.first_after is None or timestamp < self.first_after:
+        if _timestamp_before(self.end, timestamp) or (
+            not self.include_end and not _timestamp_before(timestamp, self.end)
+        ):
+            if self.first_after is None or _timestamp_before(timestamp, self.first_after):
                 self.first_after = timestamp
             return False
-        if self.first_inside is None or timestamp < self.first_inside:
+        if self.first_inside is None or _timestamp_before(timestamp, self.first_inside):
             self.first_inside = timestamp
-        if self.last_inside is None or timestamp > self.last_inside:
+        if self.last_inside is None or _timestamp_before(self.last_inside, timestamp):
             self.last_inside = timestamp
         return True
 
     def matches(self, start: datetime, end: datetime) -> bool:
         return (
-            (self.last_before is None or self.last_before < start)
-            and (self.first_inside is None or self.first_inside >= start)
+            (self.last_before is None or _timestamp_before(self.last_before, start))
+            and (self.first_inside is None or not _timestamp_before(self.first_inside, start))
             and (self.last_inside is None or _timestamp_in_bounds(self.last_inside, start, end, self.include_end))
             and (
                 self.first_after is None
-                or end < self.first_after
-                or (not self.include_end and end == self.first_after)
+                or _timestamp_before(end, self.first_after)
+                or (not self.include_end and not _timestamp_before(self.first_after, end))
             )
         )
 
@@ -792,11 +803,14 @@ def _slice_session(
 
     if has_events and isinstance(raw_events, CompactUsageEvents):
         bounds = session.get("_usage_bounds")
-        if bounds is not None and bounds[0] >= start and (
-            bounds[1] < end or (include_end and bounds[1] == end)
+        if bounds is not None and _timestamp_in_bounds(bounds[0], start, end, include_end) and (
+            _timestamp_in_bounds(bounds[1], start, end, include_end)
         ):
+            full_start, full_end = start, end
+            if start.fold or end.fold or bounds[0].fold or bounds[1].fold:
+                full_start, full_end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
             full = raw_events._full_window_totals(
-                start, end, include_end, PRICING_CATALOG, PRICING_CATALOG.version,
+                full_start, full_end, include_end, PRICING_CATALOG, PRICING_CATALOG.version,
                 str(session.get("model") or ""), unreported_models is not None,
             )
             if full is not None:
@@ -814,7 +828,7 @@ def _slice_session(
                     "cache_hit_rate": cache_hit_rate(full.uncached, full.cached, full.cache_write),
                     "cost_cached_usd": round(full.cost, 6), "cost_uncached_usd": round(full.baseline, 6),
                     "savings_usd": round(full.savings, 6), "_cost_split_usd": full.split,
-                    "activity_at": full.last.isoformat(),
+                    "activity_at": full.last.astimezone(local_tz).isoformat(),
                 })
                 if session.get("reported_cost_usd") is not None:
                     sliced["reported_cost_usd"] = round(full.cost, 6)
@@ -962,9 +976,13 @@ def _filter_sessions_between(
         if not isinstance(session, dict):
             continue
         bounds = session.get("_usage_bounds")
-        if bounds is not None and (bounds[1] < start or bounds[0] > end or (not include_end and bounds[0] == end)):
+        if bounds is not None and (
+            _timestamp_before(bounds[1], start)
+            or _timestamp_before(end, bounds[0])
+            or (not include_end and not _timestamp_before(bounds[0], end))
+        ):
             if membership is not None:
-                membership.includes(bounds[1] if bounds[1] < start else bounds[0])
+                membership.includes(bounds[1] if _timestamp_before(bounds[1], start) else bounds[0])
             continue
         if unreported_models is None:
             sliced = _slice_session(session, start, end, include_end, membership=membership)
@@ -2265,7 +2283,11 @@ def _previous_time_bounds(
     cutoff, current = _time_range_cutoff(time_range, now, start, end)
     if cutoff is None:
         return None, None
-    if _normalize_time_range(time_range) == "month":
+    normalized = _normalize_time_range(time_range)
+    if normalized == "today":
+        previous_end = current - timedelta(days=1)
+        return previous_end.replace(hour=0, minute=0, second=0, microsecond=0), previous_end
+    if normalized == "month":
         prev_year, prev_month = (current.year - 1, 12) if current.month == 1 else (current.year, current.month - 1)
         previous_month_start = datetime(prev_year, prev_month, 1, tzinfo=current.tzinfo)
         previous_month_days = monthrange(prev_year, prev_month)[1]
@@ -2657,6 +2679,7 @@ def _build_analytics(
             )
             labels = {
                 "month": "previous calendar month to date",
+                "today": "same period yesterday",
                 "30d": "previous 30 days",
                 "7d": "previous 7 days",
                 "24h": "previous 24 hours",
@@ -3438,7 +3461,13 @@ def _memoize_serialized_costs(
     if fallback is not None:
         timestamps.append(fallback)
     if timestamps:
-        serialized["_usage_bounds"] = (min(timestamps), max(timestamps))
+        if any(timestamp.fold for timestamp in timestamps):
+            serialized["_usage_bounds"] = (
+                min(timestamps, key=lambda timestamp: timestamp.astimezone(timezone.utc)),
+                max(timestamps, key=lambda timestamp: timestamp.astimezone(timezone.utc)),
+            )
+        else:
+            serialized["_usage_bounds"] = (min(timestamps), max(timestamps))
 
 
 def _finalize_serialized_events(
@@ -3777,10 +3806,14 @@ def usage_cache_key(
     from ..usage_store import read_store_health, resolve_db_path
 
     normalized_range = _normalize_time_range(time_range)
+    cache_now = datetime.now(timezone.utc)
+    dashboard_tz = local_timezone()
     bounds = None
     if normalized_range == "custom":
         start_dt, end_dt = _parse_custom_range(start, end)
         bounds = (start_dt.date(), end_dt.date() if end else None)
+    elif normalized_range == "today":
+        bounds = (cache_now.astimezone(dashboard_tz).date(), None)
     normalized_tool, sources = _resolve_usage_sources(tool, DEFAULT_SOURCE_REGISTRY)
     health_path = resolve_db_path()
     if check_health and not read_store_health(health_path)["readable"]:
@@ -3799,13 +3832,13 @@ def usage_cache_key(
     # Keep stale responses isolated by query and representation.
     source_paths = tuple((source, path) for source, path, *_ in signature)
     view = (
-        normalized_tool, normalized_range, bounds, timezone_name(local_timezone()),
+        normalized_tool, normalized_range, bounds, timezone_name(dashboard_tz),
         str(health_path), source_paths, include_sessions, include_window_bounds,
     )
     store = (*signature, health_stats)
     # Even all/custom responses include a moving analytics window or a current
     # heatmap. This also handles local midnight and month rollover.
-    minute = int(datetime.now(timezone.utc).timestamp() // 60)
+    minute = int(cache_now.timestamp() // 60)
     return UsageCacheKey(view, store, (PRICING_CATALOG, PRICING_CATALOG.version), minute)
 
 

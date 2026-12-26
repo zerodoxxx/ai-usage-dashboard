@@ -12,6 +12,7 @@
     '30d_run_rate': '30-day daily average',
     '7d_run_rate': '7-day daily average',
     '24h_run_rate': '24-hour daily average',
+    today_run_rate: "Today's daily average",
   };
   // Rolling presets compare two adjacent elapsed windows, so calendar spans would overlap.
   const ROLLING_WINDOW_NAMES = {

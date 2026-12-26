@@ -847,6 +847,7 @@ function meterHarness(responses) {
       options: [
         { value: 'month', textContent: 'This month' },
         { value: '7d', textContent: 'Past 7 days' },
+        { value: 'today', textContent: 'Today' },
       ],
     }),
     'meter-label': makeEl('p'),
@@ -1232,11 +1233,26 @@ async function unpricedWarningPlural() {
   assert.equal(h.mounts['unpriced-summary-banner'].children[1].textContent, '2 models lack a usable catalog rate. Spend totals are partial. See the Models tab for details.');
 }
 
+async function todayFilter() {
+  const html = fs.readFileSync(`${jsDir}/../../templates/index.html`, 'utf8');
+  const select = html.match(/<select id="time-range-select"[\s\S]*?<\/select>/)[0];
+  assert.match(select, /<option value="month" selected>This month<\/option>/);
+  assert.match(select, /<option value="today">Today<\/option>/);
+
+  const h = meterHarness([{ summary: { total_tokens: 1 } }, { summary: { total_tokens: 2 } }]);
+  await h.flush();
+  assert.equal(h.requests[0].timeRange, 'month');
+  assert.equal(h.mounts['meter-label'].textContent, 'API value, this month');
+  await h.selectRange('today');
+  assert.equal(h.requests[1].timeRange, 'today');
+  assert.equal(h.mounts['meter-label'].textContent, 'API value, today');
+}
+
 Promise.resolve(({ splitModes, sharedModelLabels, sharedModelToolFocus, toolDailyFocus, sharedOtherModels, sharedSpendDrivers, haikuShare, haikuCacheBasis, spendDrivers, spendDriverRounding, spendDriverSubcentRemainder,
   spendDriverUsageStatus, spendDriverCallsWithoutTokens, legacyModelShares, modelSplitOmitsZeroShares, modelSplitNamesUnknownTools,
   receiptToolSplit, driverSignRegression, driverRemainderSignRegression, driverRoundingRow, driverUnattributedRow,
   driverRoundingInvariants, driverRepro1a, driverRepro1b, driverRepro1c, driverRepro1dBoundary, driverZeroRoundedRemainderOmitted, driverRepro2,
-  meterSplitFilterRefreshes, meterSplitDisplayCents, meterSplitProviderAdjustment, meterSplitUnavailableAndAttribution, unpricedWarningPlural })[scenario]()).catch((err) => {
+  meterSplitFilterRefreshes, meterSplitDisplayCents, meterSplitProviderAdjustment, meterSplitUnavailableAndAttribution, unpricedWarningPlural, todayFilter })[scenario]()).catch((err) => {
   console.error(err);
   process.exitCode = 1;
 });
@@ -1396,3 +1412,7 @@ def test_shared_usage_followup_regressions(scenario: str) -> None:
 ])
 def test_meter_token_and_cost_split_bars(scenario: str) -> None:
     _run_dashboard_harness(scenario)
+
+
+def test_today_filter_selection() -> None:
+    _run_dashboard_harness("todayFilter")

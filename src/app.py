@@ -539,7 +539,9 @@ def api_usage(
     time_range: str = Query(
         default=_DEFAULT_USAGE_TIME_RANGE,
         description=(
-            "Filter usage by time: '30d' (default), 'all', 'month', '7d', '24h', or 'custom'. "
+            "Filter usage by time: '30d' (default), 'all', 'month', 'today', '7d', '24h', or 'custom'. "
+            "'today' covers local midnight to now in the dashboard's timezone. "
+            "'24h' covers the last 24 hours. "
             "Custom ranges require a start date and accept an optional end date (YYYY-MM-DD)."
         ),
     ),

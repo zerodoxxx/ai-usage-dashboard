@@ -26,6 +26,7 @@
     '30d': 'past 30 days',
     '7d': 'past 7 days',
     '24h': 'past 24 hours',
+    today: 'today',
   };
 
   const PROJECTION_PHRASES = {
@@ -35,6 +36,7 @@
     '30d_run_rate': "Projected from the past 30 days' daily average",
     '7d_run_rate': "Projected from the past 7 days' daily average",
     '24h_run_rate': "Projected from the past 24 hours' daily average",
+    today_run_rate: "Projected from today's daily average",
   };
   const PROJECTION_DEFAULT = "Projected from this period's daily average";
 
@@ -636,6 +638,7 @@
     '30d_run_rate': '30-day daily average',
     '7d_run_rate': '7-day daily average',
     '24h_run_rate': '24-hour daily average',
+    today_run_rate: "Today's daily average",
   };
 
   function analyticsProjectionBasisLabel(basis, projectionDays, request) {
@@ -1021,10 +1024,10 @@
       .catch((err) => console.error('Error resuming deferred sections:', err));
   }
 
-  function updateRoutingSimulatorScope(request) {
+  function updateRoutingSimulatorScope(request, usageChanged = false) {
     if (window.DashboardRoutingSimulator && typeof window.DashboardRoutingSimulator.setScope === 'function') {
       try {
-        window.DashboardRoutingSimulator.setScope(request);
+        window.DashboardRoutingSimulator.setScope(request, usageChanged);
       } catch (featureErr) {
         console.error('Failed to update routing simulator:', featureErr);
       }
@@ -1248,7 +1251,13 @@
       return;
     }
 
-    const initialBill = state.currentUsageData?.view === 'bill' ? state.currentUsageData : null;
+    const previousData = state.currentUsageData;
+    const usageChanged = Boolean(previousData && (
+      !deepEqual(previousData.summary, data.summary)
+      || !deepEqual(previousData.models, data.models)
+      || (request.timeRange === 'today' && previousData.timeline?.[0]?.date !== data.timeline?.[0]?.date)
+    ));
+    const initialBill = previousData?.view === 'bill' ? previousData : null;
     lastUsageRender = null;
     committedUsage = null;
     committedSnapshotId += 1;
@@ -1314,7 +1323,7 @@
         console.error('Failed to update linked views:', featureErr);
       }
     }
-    updateRoutingSimulatorScope(request);
+    updateRoutingSimulatorScope(request, usageChanged);
 
     hasRenderedOnce = true;
     lastUsageRender = { data, queryKey: ctx.queryKey, calendarKey };
