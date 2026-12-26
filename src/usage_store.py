@@ -13,6 +13,8 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import closing, contextmanager, suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -240,6 +242,40 @@ def _connect_read_only(path: Path) -> sqlite3.Connection:
     connection.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
     connection.execute("PRAGMA query_only = ON")
     return connection
+
+
+_READ_CONNECTIONS: ContextVar[dict[Path, sqlite3.Connection] | None] = ContextVar(
+    "usage_read_connections", default=None,
+)
+
+
+@contextmanager
+def _usage_read_batch() -> Iterator[None]:
+    """Pin one read transaction per physical database for a synchronous load."""
+    connections: dict[Path, sqlite3.Connection] = {}
+    token = _READ_CONNECTIONS.set(connections)
+    try:
+        yield
+    finally:
+        _READ_CONNECTIONS.reset(token)
+        for connection in connections.values():
+            connection.close()
+
+
+@contextmanager
+def _usage_reader(path: Path) -> Iterator[sqlite3.Connection]:
+    """Standalone readers own their transaction. Dashboard batches share it."""
+    batch = _READ_CONNECTIONS.get()
+    if batch is None:
+        with closing(_connect_read_only(path)) as connection:
+            connection.execute("BEGIN")
+            yield connection
+        return
+    key = path.resolve()
+    if key not in batch:
+        connection = batch[key] = _connect_read_only(key)
+        connection.execute("BEGIN")
+    yield batch[key]
 
 
 def _connect_read_write(path: Path, deadline: float | None = None) -> sqlite3.Connection:
@@ -641,10 +677,7 @@ def _read_session_display_fields(
     if not stored_ids or not path.is_file():
         return {}
 
-    connection: sqlite3.Connection | None = None
-    try:
-        connection = _connect_read_only(path)
-        connection.execute("BEGIN")
+    with suppress(sqlite3.Error), _usage_reader(path) as connection:
         columns = _table_columns(connection, "sessions")
         if not {"session_id", "model"} <= columns:
             return {}
@@ -662,11 +695,7 @@ def _read_session_display_fields(
             )
             for row in rows
         }
-    except sqlite3.Error:
-        return {}
-    finally:
-        if connection is not None:
-            connection.close()
+    return {}
 
 
 def read_usage_sessions(
@@ -689,10 +718,7 @@ def read_usage_sessions(
     if not path.is_file():
         return []
 
-    connection: sqlite3.Connection | None = None
-    try:
-        connection = _connect_read_only(path)
-        connection.execute("BEGIN")
+    with suppress(sqlite3.Error), _usage_reader(path) as connection:
         session_columns = _table_columns(connection, "sessions")
         if "session_id" not in session_columns or "model" not in session_columns:
             return []
@@ -806,12 +832,7 @@ def read_usage_sessions(
                 call_count=row["call_count"] if "call_count" in row_keys else len(raw_events),
             ))
         return sessions
-    except sqlite3.Error:
-        # Readers must be safe against an absent or older optional database.
-        return []
-    finally:
-        if connection is not None:
-            connection.close()
+    return []
 
 
 _CANONICAL_UTC_TIMESTAMP_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*+00:00"
@@ -833,10 +854,7 @@ def _read_usage_fingerprints(
     if not path.is_file():
         return None
 
-    connection: sqlite3.Connection | None = None
-    try:
-        connection = _connect_read_only(path)
-        connection.execute("BEGIN")
+    with suppress(sqlite3.Error, OSError, TypeError, ValueError), _usage_reader(path) as connection:
         session_columns = _table_columns(connection, "sessions")
         event_columns = _table_columns(connection, "token_events")
         if not {"session_id", "model", "provider"} <= session_columns:
@@ -850,7 +868,8 @@ def _read_usage_fingerprints(
         encode_row = json.JSONEncoder(separators=(",", ":"), allow_nan=False).encode
         session_id_index = session_fields.index("session_id")
         event_session_id_index = event_fields.index("session_id")
-        connection.row_factory = None
+        cursor = connection.cursor()
+        cursor.row_factory = None
         session_selection = ", ".join(session_fields)
         event_selection = ", ".join(event_fields)
         order = "session_id, step_index" + (", id" if "id" in event_columns else "")
@@ -860,7 +879,7 @@ def _read_usage_fingerprints(
             batch = ids[offset:offset + 500]
             placeholders = ",".join("?" for _ in batch)
             parameters = (canonical, *batch)
-            for row in connection.execute(
+            for row in cursor.execute(
                 f"SELECT {session_selection} FROM sessions WHERE provider = ? "
                 f"AND session_id IN ({placeholders})",
                 parameters,
@@ -868,7 +887,7 @@ def _read_usage_fingerprints(
                 digest = hashlib.sha256(prefix)
                 digest.update(encode_row(row).encode())
                 hashes[str(row[session_id_index])] = digest
-            for row in connection.execute(
+            for row in cursor.execute(
                 f"SELECT {event_selection} FROM token_events WHERE provider = ? "
                 f"AND session_id IN ({placeholders}) ORDER BY {order}",
                 parameters,
@@ -878,11 +897,7 @@ def _read_usage_fingerprints(
                     digest.update(b"\n")
                     digest.update(encode_row(row).encode())
         return {stored_id: digest.hexdigest() for stored_id, digest in hashes.items()}
-    except (sqlite3.Error, OSError, TypeError, ValueError):
-        return None
-    finally:
-        if connection is not None:
-            connection.close()
+    return None
 
 
 def read_usage_session_markers(
@@ -907,10 +922,7 @@ def read_usage_session_markers(
     if not path.is_file():
         return None
 
-    connection: sqlite3.Connection | None = None
-    try:
-        connection = _connect_read_only(path)
-        connection.execute("BEGIN")
+    with suppress(sqlite3.Error), _usage_reader(path) as connection:
         if recent_since is None:
             # One covering-index range per returned session. Pack both counters
             # into a scalar to avoid a second range scan or a materialized join.
@@ -1007,11 +1019,7 @@ def read_usage_session_markers(
                 bool(row["is_recent"]),
             ))
         return bounded_markers
-    except sqlite3.Error:
-        return None
-    finally:
-        if connection is not None:
-            connection.close()
+    return None
 
 
 def read_usage_models(
@@ -1030,10 +1038,7 @@ def read_usage_models(
     if not path.is_file():
         return None
 
-    connection: sqlite3.Connection | None = None
-    try:
-        connection = _connect_read_only(path)
-        connection.execute("BEGIN")
+    with suppress(sqlite3.Error), _usage_reader(path) as connection:
         session_columns = _table_columns(connection, "sessions")
         event_columns = _table_columns(connection, "token_events")
         if not {"session_id", "provider", "model"} <= session_columns:
@@ -1055,11 +1060,7 @@ def read_usage_models(
             )
         )
         return {text for name in names if name is not None and (text := str(name).strip())}
-    except sqlite3.Error:
-        return None
-    finally:
-        if connection is not None:
-            connection.close()
+    return None
 
 
 def is_provider_capture_enabled(

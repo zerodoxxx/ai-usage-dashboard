@@ -19,7 +19,7 @@ T3 Code AGY conversation DBs   → t3_agy_usage.py ────────┘
                                                   app.py → browser
 ```
 
-`StoreUsageSource` adapters in `src/parsers/store_source.py` read sessions and events through `src/usage_store.py`. Each provider read uses a read-only SQLite transaction so its session totals and events share a snapshot. The aggregator reads selected providers sequentially, merges sessions, resolves prices, filters events by time, and builds summaries, models, timelines, sessions, and analytics.
+`StoreUsageSource` adapters in `src/parsers/store_source.py` read sessions and events through `src/usage_store.py`. A serial load uses one read-only transaction per SQLite database. Provider markers, cached-entry checks, session totals, and event batches all see the same committed snapshot. Isolated pricing workers use separate connections. If a write invalidates their results, the aggregator retries in a fresh serial transaction. Store health and external session links are checked separately. The aggregator reads selected providers sequentially, merges sessions, resolves prices, filters events by time, and builds summaries, models, timelines, sessions, and analytics.
 
 Provider keys are `codex`, `claude-code`, and `antigravity`. Codex and Claude database IDs are namespaced; AGY retains native IDs. Reads return native session IDs. The database stores counters and selected metadata, not transcript bodies. See [the shared database guide](docs/SHARED_USAGE_DB.md).
 
