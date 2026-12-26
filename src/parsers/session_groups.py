@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any
 
+from src.pricing import _round_usd
 from src.usage_store import _canonical_provider
 
 from .contracts import _timestamp, cache_hit_rate
@@ -104,7 +105,7 @@ def _sum_metrics(members: list[SessionRow]) -> SessionRow:
     )
     priced = [row for row in members if _has_cost(row)]
     metrics.update({
-        field: round(sum(row.get(field) or 0 for row in priced), 6) for field in _COST_FIELDS
+        field: _round_usd(sum(row.get(field) or 0 for row in priced)) for field in _COST_FIELDS
     })
     metrics["total_cost_usd"] = metrics["cost_cached_usd"]
     metrics["cost_available"] = not members or bool(priced)

@@ -1304,6 +1304,21 @@ def _rate_or(rate: float | None, fallback: float) -> float:
     return fallback if rate is None else rate
 
 
+def _rounded_microdollars(usd: float) -> int:
+    """Round a final amount to whole microdollars, with ties to even."""
+    micros = float(usd) * 1_000_000.0
+    # Repeated float addition can nudge an exact tie to either side. Only
+    # absorb noise within one part per trillion, capped at one picodollar.
+    midpoint = math.floor(micros) + 0.5
+    if abs(micros - midpoint) <= min(abs(micros) * 1e-12, 1e-6):
+        micros = midpoint
+    return round(micros)
+
+
+def _round_usd(usd: float) -> float:
+    return _rounded_microdollars(usd) / 1_000_000.0
+
+
 def _calculate_with_rates(
     rates: PricingRates,
     uncached_input: int | None,
@@ -1337,33 +1352,28 @@ def _calculate_with_rates(
     # rate, including 0.0, is always honoured as-is. ``rates`` is already the
     # effective tier (e.g. DeepSeek peak/off-peak), so the fallback follows it.
     fallback_rate = rates.uncached_input
-    write_cost = generic_writes * _rate_or(generic_write_rate, fallback_rate) / 1_000_000.0
-    creation_cost = generic_creations * _rate_or(generic_creation_rate, fallback_rate) / 1_000_000.0
-    creation_cost += writes_5m * _rate_or(write_5m_rate, fallback_rate) / 1_000_000.0
-    creation_cost += writes_1h * _rate_or(write_1h_rate, fallback_rate) / 1_000_000.0
-
-    cost_cached = (u_in * rates.uncached_input + c_in * rates.cached_input + out * rates.output) / 1_000_000.0
-    cost_cached += write_cost + creation_cost
-    rounded_cost = round(cost_cached, 6)
+    # Rates are USD per million tokens, so the products below are in
+    # microdollars. Keep fractional microdollars for tier multipliers and
+    # aggregation. A single cache read can be worth much less than one.
+    input_cost = u_in * rates.uncached_input
+    read_cost = c_in * rates.cached_input
+    output_cost = out * rates.output
+    write_cost = (
+        generic_writes * _rate_or(generic_write_rate, fallback_rate)
+        + generic_creations * _rate_or(generic_creation_rate, fallback_rate)
+        + writes_5m * _rate_or(write_5m_rate, fallback_rate)
+        + writes_1h * _rate_or(write_1h_rate, fallback_rate)
+    )
     if cost_split is not None:
-        # Reconcile fractions of a microdollar without changing their relative weights.
-        scale = rounded_cost / cost_cached if cost_cached else 0.0
-        cost_split.extend((
-            c_in * rates.cached_input / 1_000_000.0 * scale,
-            (write_cost + creation_cost) * scale,
-            u_in * rates.uncached_input / 1_000_000.0 * scale,
-            out * rates.output / 1_000_000.0 * scale,
-        ))
+        cost_split.extend(value / 1_000_000.0 for value in (read_cost, write_cost, input_cost, output_cost))
 
-    # The no-cache counterfactual prices every input token at the regular input
-    # rate. Cache-write premiums therefore disappear, and expensive writes can
-    # correctly produce negative net savings.
-    total_input = u_in + c_in + generic_writes + generic_creations + writes_5m + writes_1h
-    cost_uncached = (total_input * rates.uncached_input + out * rates.output) / 1_000_000.0
+    # The no-cache counterfactual replaces reads and writes with fresh input.
+    # Write premiums can make savings negative.
+    replacement_cost = (c_in + generic_writes + generic_creations + ttl_writes) * rates.uncached_input
     return {
-        "cost_cached_usd": rounded_cost,
-        "cost_uncached_usd": round(cost_uncached, 6),
-        "savings_usd": round(cost_uncached - cost_cached, 6),
+        "cost_cached_usd": (input_cost + read_cost + write_cost + output_cost) / 1_000_000.0,
+        "cost_uncached_usd": (input_cost + replacement_cost + output_cost) / 1_000_000.0,
+        "savings_usd": (replacement_cost - read_cost - write_cost) / 1_000_000.0,
     }
 
 

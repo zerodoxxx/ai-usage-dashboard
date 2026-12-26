@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from src.pricing import PRICING_CATALOG, PricingCatalog, PricingRates, codex_tier_multiplier
+from src.pricing import PRICING_CATALOG, PricingCatalog, PricingRates, _rounded_microdollars, codex_tier_multiplier
 
 COMPONENT_KEYS: tuple[str, ...] = (
     "sessions",
@@ -498,7 +498,7 @@ def _decompose_blended_price(
 
 def _round_components_symmetric(raw: Mapping[str, float], delta: float) -> dict[str, float]:
     """Round components to 6 decimals reconciling to delta while preserving reversal symmetry."""
-    target_micros = int(round(delta * 1_000_000.0))
+    target_micros = _rounded_microdollars(delta)
     micros_float = [raw[key] * 1_000_000.0 for key in COMPONENT_KEYS]
     rounded_micros = [int(round(val)) for val in micros_float]
     diff = target_micros - sum(rounded_micros)
