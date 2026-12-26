@@ -134,12 +134,7 @@
   }
 
   function activeFilterMatches(request) {
-    return usageValidatorKey(request) === usageValidatorKey({
-      tool: state.currentTool,
-      timeRange: state.appliedTimeRange,
-      start: state.customStart,
-      end: state.customEnd,
-    });
+    return usageValidatorKey(request) === usageValidatorKey(state.requested);
   }
 
   function deepEqual(a, b) {
@@ -220,12 +215,9 @@
 
   // Global Dashboard State
   const state = {
-    currentTool: 'all',
-    currentTimeRange: DEFAULT_TIME_RANGE,
-    // The range the on-screen data reflects; a dismissed custom draft reverts to it.
-    appliedTimeRange: DEFAULT_TIME_RANGE,
-    customStart: '',
-    customEnd: '',
+    // Replace the selection on change. In-flight requests and the visible
+    // payload keep the exact filter values they started with.
+    requested: { tool: 'all', timeRange: DEFAULT_TIME_RANGE, start: '', end: '' },
     customPending: false,
     customDraftTool: null,
     autoRefreshInterval: DEFAULT_REFRESH_INTERVAL_MS,
@@ -237,7 +229,6 @@
     currentUsageData: null,
     // The query of the payload on screen; the Sessions tab pages through the same filters.
     appliedRequest: null,
-    searchQuery: '',
     usageRequestGeneration: 0,
     activeUsageRequest: null,
   };
@@ -1062,12 +1053,7 @@
 
     const generation = ++state.usageRequestGeneration;
     state.activeUsageRequest = generation;
-    const request = {
-      tool: state.currentTool,
-      timeRange: state.appliedTimeRange,
-      start: state.customStart,
-      end: state.customEnd,
-    };
+    const request = state.requested;
     const requestKey = usageValidatorKey(request);
     const hasCommitted = Boolean(committedUsage && committedUsage.key === requestKey);
     const { requestDefer, requestEtag, allowStale } = selectUsageRequestFormat(request, isPoll, hasCommitted);
@@ -1187,6 +1173,7 @@
         odometers.totalCost.stopLoading();
         initialMeterLoading = false;
       }
+      restoreAppliedFilters();
       console.warn('Failed to fetch usage metrics:', err);
       // Keep the pricing badge useful on first launch if usage itself failed.
       if (!state.pricingData) await fetchPricing(generation);
@@ -1845,6 +1832,11 @@
     const scopeKey = sessionsScopeKey(request);
     if (sessionsView.scopeKey === scopeKey) return false;
     sessionsView.scopeKey = scopeKey;
+    resetSessionsPage();
+    return true;
+  }
+
+  function resetSessionsPage() {
     sessionsView.offset = 0;
     sessionsView.total = 0;
     sessionsView.shown = 0;
@@ -1852,11 +1844,11 @@
     sessionsView.shownScope = null;
     sessionsView.shownOffset = 0;
     showSessionsNote(false);
-    return true;
   }
 
   function sessionsCanFetch() {
-    return sessionsView.open && PageActivity.isActive() && state.appliedRequest !== null;
+    return sessionsView.open && sessionsView.timer === null
+      && PageActivity.isActive() && state.appliedRequest !== null;
   }
 
   function setSessionsBusy(busy) {
@@ -1903,22 +1895,10 @@
     setSessionsBusy(false);
   }
 
-  /** Adopt the typed search text. Returns true when the server query changed. */
-  function syncSessionsQuery() {
-    if (sessionsView.timer !== null) {
-      clearTimeout(sessionsView.timer);
-      sessionsView.timer = null;
-    }
-    const query = String(state.searchQuery || '').trim();
-    if (query === sessionsView.query) return false;
-    sessionsView.query = query;
-    sessionsView.offset = 0;
-    return true;
-  }
-
   /** Stop all Sessions work: timers and requests. Used when the tab closes or the page hides. */
   function pauseSessionsWork() {
-    syncSessionsQuery();
+    if (sessionsView.timer !== null) clearTimeout(sessionsView.timer);
+    sessionsView.timer = null;
     cancelSessionsRequest();
     updateSessionsPager(false);
   }
@@ -2034,7 +2014,6 @@
       pauseSessionsWork();
       return;
     }
-    syncSessionsQuery();
     if (state.appliedRequest === null) {
       // Usage hasn't loaded (yet): say so; the next settled usage fetch loads the page.
       showSessionsMessage(SESSIONS_UNAVAILABLE);
@@ -2044,11 +2023,18 @@
   }
 
   function onSessionsSearchInput(value) {
-    state.searchQuery = value;
+    const query = value.trim();
+    if (query === sessionsView.query) return;
+    // Invalidate immediately. Only the network request is debounced.
+    sessionsView.query = query;
+    cancelSessionsRequest();
+    resetSessionsPage();
+    if (elements.sessionsCountBadge) elements.sessionsCountBadge.textContent = '';
+    showSessionsMessage('Loading sessions');
+    updateSessionsPager(true);
     if (sessionsView.timer !== null) clearTimeout(sessionsView.timer);
     sessionsView.timer = setTimeout(() => {
       sessionsView.timer = null;
-      if (!syncSessionsQuery()) return;
       fetchSessions().catch((err) => console.error('Error searching sessions:', err));
     }, SESSIONS_SEARCH_DELAY_MS);
   }
@@ -2069,7 +2055,7 @@
 
   function openRangePopover() {
     if (!elements.rangePopover) return;
-    if (!isRangePopoverOpen()) state.customDraftTool = state.currentTool;
+    if (!isRangePopoverOpen()) state.customDraftTool = state.requested.tool;
     elements.rangePopover.hidden = false;
     updateCustomEndHint();
     if (elements.customStartDate) elements.customStartDate.focus();
@@ -2088,11 +2074,10 @@
    */
   function dismissRangePopover(restoreFocus) {
     if (!isRangePopoverOpen()) return;
-    const toolChanged = state.customPending && state.currentTool !== state.customDraftTool;
+    const toolChanged = state.customPending && state.requested.tool !== state.customDraftTool;
     if (state.customPending) {
       setCustomPending(false);
-      state.currentTimeRange = state.appliedTimeRange;
-      if (elements.timeRangeSelect) elements.timeRangeSelect.value = state.appliedTimeRange;
+      if (elements.timeRangeSelect) elements.timeRangeSelect.value = state.requested.timeRange;
     }
     closeRangePopover(restoreFocus);
     if (toolChanged) {
@@ -2101,7 +2086,7 @@
   }
 
   function syncCustomRangeEdit() {
-    if (elements.customRangeEdit) elements.customRangeEdit.hidden = state.appliedTimeRange !== 'custom';
+    if (elements.customRangeEdit) elements.customRangeEdit.hidden = state.requested.timeRange !== 'custom';
   }
 
   /** Mark the visible custom range as a draft, or clear the draft marker. */
@@ -2118,25 +2103,40 @@
 
   /* ---------------------------------------------------------- tool filter */
 
-  /**
-   * Tool radiogroup: roving tabindex, arrow keys move and select.
-   */
-  function setupToolFilter() {
-    const group = elements.toolFilter;
-    if (!group) return;
-    const radios = Array.from(group.querySelectorAll('[role="radio"]'));
-    if (radios.length === 0) return;
+  function syncToolFilter() {
+    for (const radio of elements.toolRadios) {
+      const selected = radio.getAttribute('data-tool') === state.requested.tool;
+      radio.setAttribute('aria-checked', String(selected));
+      radio.tabIndex = selected ? 0 : -1;
+    }
+  }
 
+  function restoreAppliedFilters() {
+    const applied = state.appliedRequest;
+    if (!applied || activeFilterMatches(applied)) return;
+    state.requested = applied;
+    syncToolFilter();
+    syncCustomRangeEdit();
+    // A user may have opened a new draft while the failed request was pending.
+    if (state.customPending) {
+      state.customDraftTool = applied.tool;
+      return;
+    }
+    if (elements.timeRangeSelect) elements.timeRangeSelect.value = applied.timeRange;
+    if (elements.customStartDate) elements.customStartDate.value = applied.start;
+    if (elements.customEndDate) elements.customEndDate.value = applied.end;
+    updateCustomEndHint();
+  }
+
+  /** Tool radiogroup with roving tabindex and arrow key selection. */
+  function setupToolFilter() {
+    const radios = elements.toolRadios;
     const select = (radio, focus) => {
-      radios.forEach((item) => {
-        const on = item === radio;
-        item.setAttribute('aria-checked', on ? 'true' : 'false');
-        item.tabIndex = on ? 0 : -1;
-      });
       if (focus) radio.focus();
       const tool = radio.getAttribute('data-tool') || 'all';
-      if (tool === state.currentTool) return;
-      state.currentTool = tool;
+      if (tool === state.requested.tool) return;
+      state.requested = { ...state.requested, tool };
+      syncToolFilter();
       fetchUsageData(true).catch((err) => console.error('Error fetching usage data on tool change:', err));
     };
 
@@ -2178,15 +2178,15 @@
     // Time range dropdown switch
     if (elements.timeRangeSelect) {
       elements.timeRangeSelect.addEventListener('change', (e) => {
-        state.currentTimeRange = e.target.value;
-        const isCustom = state.currentTimeRange === 'custom';
+        const timeRange = e.target.value;
+        const isCustom = timeRange === 'custom';
         setCustomPending(isCustom);
         if (isCustom) {
           // Wait for explicit Apply; keep last custom dates in the inputs.
           openRangePopover();
           return;
         }
-        state.appliedTimeRange = state.currentTimeRange;
+        state.requested = { ...state.requested, timeRange };
         syncCustomRangeEdit();
         closeRangePopover(false);
         fetchUsageData(true).catch((err) => console.error('Error fetching usage data on time range select:', err));
@@ -2195,11 +2195,10 @@
 
     if (elements.customRangeEdit) {
       elements.customRangeEdit.addEventListener('click', () => {
-        if (state.appliedTimeRange !== 'custom') return;
-        state.currentTimeRange = 'custom';
+        if (state.requested.timeRange !== 'custom') return;
         if (elements.timeRangeSelect) elements.timeRangeSelect.value = 'custom';
-        if (elements.customStartDate) elements.customStartDate.value = state.customStart;
-        if (elements.customEndDate) elements.customEndDate.value = state.customEnd;
+        if (elements.customStartDate) elements.customStartDate.value = state.requested.start;
+        if (elements.customEndDate) elements.customEndDate.value = state.requested.end;
         setCustomPending(true);
         openRangePopover();
       });
@@ -2234,11 +2233,8 @@
           window.DashboardUtils.showToast('Start date must be on or before the end date.', 'error');
           return;
         }
-        state.customStart = start;
-        state.customEnd = end;
+        state.requested = { ...state.requested, timeRange: 'custom', start, end };
         setCustomPending(false);
-        state.currentTimeRange = 'custom';
-        state.appliedTimeRange = 'custom';
         syncCustomRangeEdit();
         if (elements.timeRangeSelect) elements.timeRangeSelect.value = 'custom';
         closeRangePopover(true);
@@ -2354,7 +2350,8 @@
    */
   function cacheElements() {
     elements.topbar = document.getElementById('topbar');
-    elements.toolFilter = document.getElementById('tool-filter');
+    const toolFilter = document.getElementById('tool-filter');
+    elements.toolRadios = Array.from(toolFilter?.querySelectorAll('[role="radio"]') || []);
     elements.rangeControl = document.getElementById('range-control');
     elements.rangePopover = document.getElementById('range-popover');
     elements.timeRangeSelect = document.getElementById('time-range-select');
