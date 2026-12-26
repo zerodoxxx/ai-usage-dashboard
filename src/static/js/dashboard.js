@@ -26,6 +26,7 @@
     '30d': 'past 30 days',
     '7d': 'past 7 days',
     '24h': 'past 24 hours',
+    today: 'today',
   };
 
   const PROJECTION_PHRASES = {
@@ -35,6 +36,7 @@
     '30d_run_rate': "Projected from the past 30 days' daily average",
     '7d_run_rate': "Projected from the past 7 days' daily average",
     '24h_run_rate': "Projected from the past 24 hours' daily average",
+    today_run_rate: "Projected from today's daily average",
   };
   const PROJECTION_DEFAULT = "Projected from this period's daily average";
 
@@ -636,6 +638,7 @@
     '30d_run_rate': '30-day daily average',
     '7d_run_rate': '7-day daily average',
     '24h_run_rate': '24-hour daily average',
+    today_run_rate: "Today's daily average",
   };
 
   function analyticsProjectionBasisLabel(basis, projectionDays, request) {

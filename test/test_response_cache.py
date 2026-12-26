@@ -911,3 +911,66 @@ def test_request_after_local_midnight_does_not_join_previous_day_job(monkeypatch
     # The July session is outside the August month view; joining the earlier job's
     # July body would have reported its 1,100 tokens.
     assert august_body["summary"]["total_tokens"] == 0
+
+
+def test_today_stale_poll_uses_new_local_day(monkeypatch, aggregation_clock):
+    zone = ZoneInfo("Asia/Kolkata")
+    aggregation_clock.current = datetime(2026, 7, 15, 23, 59, tzinfo=zone)
+    write_usage_sessions("codex", [
+        _session_at("yesterday", datetime(2026, 7, 15, 22, 0, tzinfo=zone)),
+        _session_at("midnight", datetime(2026, 7, 16, 0, 0, tzinfo=zone)),
+    ])
+    client = TestClient(app_module.app)
+    query = "tool=codex&time_range=today&allow_stale=true"
+    before = _usage(client, query)
+    assert [session["id"] for session in before["sessions"]] == ["yesterday"]
+
+    aggregation_clock.current += timedelta(minutes=2)
+    after = _usage(client, query)
+    assert [session["id"] for session in after["sessions"]] == ["midnight"]
+    assert after["analytics"]["window_start"] == "2026-07-16T00:00:00+05:30"
+
+
+def test_today_cached_events_follow_instants_during_repeated_hour(monkeypatch, aggregation_clock):
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "America/New_York")
+    zone = ZoneInfo("America/New_York")
+    aggregation_clock.current = datetime(2026, 11, 1, 1, 15, tzinfo=zone, fold=0)
+    write_usage_sessions("codex", [
+        _session_at("earlier-first-hour", datetime(2026, 11, 1, 1, 45, tzinfo=zone, fold=0)),
+        _session_at("earlier-second-hour", datetime(2026, 11, 1, 1, 10, tzinfo=zone, fold=1)),
+        _session_at("future", datetime(2026, 11, 1, 1, 30, tzinfo=zone, fold=1)),
+    ])
+    client = TestClient(app_module.app)
+    query = "tool=codex&time_range=today"
+    before = _usage(client, query)
+    assert before["sessions"] == []
+
+    aggregation_clock.current = datetime(2026, 11, 1, 1, 15, tzinfo=zone, fold=1)
+    repeated = _usage(client, query)
+    assert {session["id"] for session in repeated["sessions"]} == {
+        "earlier-first-hour", "earlier-second-hour",
+    }
+
+    aggregation_clock.current = datetime(2026, 11, 1, 1, 35, tzinfo=zone, fold=1)
+    after = _usage(client, query)
+    assert {session["id"] for session in after["sessions"]} == {
+        "earlier-first-hour", "earlier-second-hour", "future",
+    }
+
+
+def test_today_compact_session_excludes_future_repeated_hour_event(monkeypatch, aggregation_clock):
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "America/New_York")
+    zone = ZoneInfo("America/New_York")
+    aggregation_clock.current = datetime(2026, 11, 1, 1, 15, tzinfo=zone, fold=1)
+    session = _session_at("repeated-hour", datetime(2026, 11, 1, 1, 45, tzinfo=zone, fold=0))
+    session.events.append(_session_at("second", datetime(2026, 11, 1, 1, 10, tzinfo=zone, fold=1)).events[0])
+    session.events.append(_session_at("future", datetime(2026, 11, 1, 1, 30, tzinfo=zone, fold=1)).events[0])
+    write_usage_sessions("codex", [session])
+    client = TestClient(app_module.app)
+    query = "tool=codex&time_range=today"
+
+    before = _usage(client, query)
+    assert before["summary"]["call_count"] == 2
+    aggregation_clock.current = datetime(2026, 11, 1, 1, 35, tzinfo=zone, fold=1)
+    after = _usage(client, query)
+    assert after["summary"]["call_count"] == 3

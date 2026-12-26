@@ -4,7 +4,7 @@
 
 - Token, cost, cache, and session totals with rolling odometers
 - Model and session tables, session search, charts, and activity heatmaps
-- Tool filters and all-time, month, rolling, and custom date ranges
+- Tool filters and all-time, month, today, rolling, and custom date ranges
 - Analytics, period comparisons, and cost projections
 - Auto-refresh every 1, 5, 10, 30, or 60 minutes (default 10 minutes)
 - Token and cost provenance, capture-status chips, and database-health messages
@@ -105,7 +105,7 @@ For manual installation or additional options, follow the steps below. Hook inst
    python run.py --open
    ```
 
-   Open http://127.0.0.1:8765. Calendar-month and custom-date filters use the machine's local timezone. To override it:
+   Open http://127.0.0.1:8765. The dashboard defaults to **This month**. **Today** covers local midnight to now. **Past 24 hours** uses a rolling 24-hour window. Today, This month, and custom dates use the machine's local timezone. You can override it with `AI_USAGE_TIMEZONE`.
 
    ```bash
    AI_USAGE_TIMEZONE=America/New_York python run.py --open
@@ -208,6 +208,7 @@ python -m pytest
 | `GET /api/usage?tool=all&time_range=all` | All-time usage for all tools |
 | `GET /api/usage?tool=codex&time_range=30d` | Codex usage for the past 30 days |
 | `GET /api/usage?tool=agy&time_range=month` | AGY usage for the current calendar month |
+| `GET /api/usage?tool=all&time_range=today` | Usage since local midnight. This range is also available on `/api/usage/sessions` and `/api/routing-simulation` |
 | `GET /api/usage?tool=claude-code&time_range=7d` | Claude Code usage for the past 7 days |
 | `GET /api/usage?tool=all&time_range=custom&start=2026-10-01&end=2026-10-15` | Inclusive local-date range; `end` is optional |
 | `GET /api/usage?view=summary` | Same analytics without session rows. Per-tool costs are returned as `tool_costs`. `view=full` (default) is cached separately. Use `include_window_bounds=false` to omit the exact analytics timestamps |

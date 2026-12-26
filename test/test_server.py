@@ -176,6 +176,38 @@ def test_usage_without_defer_has_no_deferred_key(monkeypatch) -> None:
     assert calls == [()]
 
 
+def test_today_filter_is_shared_by_usage_sessions_and_routing(monkeypatch) -> None:
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "Asia/Kolkata")
+    monkeypatch.setattr(app_module, "refresh_pricing", lambda: None)
+    fixed_now = datetime(2026, 6, 15, 8, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(aggregator, "_resolve_now", lambda now=None: now or fixed_now)
+    local_midnight = fixed_now.replace(hour=0) - timedelta(hours=5, minutes=30)
+    sessions = []
+    for session_id, model, timestamp in (
+        ("today", "gpt-6-luna", local_midnight),
+        ("yesterday", "old-model", local_midnight - timedelta(seconds=1)),
+    ):
+        session = _make_session(
+            "codex", session_id, session_id, model,
+            input_tokens=1_000, cached_tokens=0, output_tokens=100,
+        )
+        session.created_at = session.start_time = session.end_time = session.activity_at = timestamp
+        session.events[0].timestamp = timestamp
+        sessions.append(session)
+    write_usage_sessions("codex", sessions)
+    client = TestClient(app_module.app)
+
+    usage = client.get("/api/usage?tool=codex&time_range=today")
+    page = client.get("/api/usage/sessions?tool=codex&time_range=today")
+    routing = client.get("/api/routing-simulation?tool=codex&time_range=today")
+
+    assert usage.status_code == page.status_code == routing.status_code == 200
+    assert usage.json()["time_range"] == "today"
+    assert usage.json()["summary"]["session_count"] == 1
+    assert [session["id"] for session in page.json()["sessions"]] == ["today"]
+    assert {model["key"] for model in routing.json()["source_models"]} == {"codex|gpt-6-luna"}
+
+
 def test_usage_defer_tokens_are_normalised_and_forwarded(monkeypatch) -> None:
     calls: list[tuple[str, ...]] = []
     client = _defer_usage_client(monkeypatch, calls)

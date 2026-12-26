@@ -831,6 +831,99 @@ def test_daily_heatmap_independent_of_filter() -> None:
     print("✓ Heatmap stays at 30 local dates and includes usage outside a historical custom range.")
 
 
+def test_today_filters_local_events_and_compares_yesterday(monkeypatch) -> None:
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "Asia/Kolkata")
+    now = datetime.fromisoformat("2026-07-16T00:15:00+05:30")
+    events = [
+        ("2026-07-14T23:59:59+05:30", 5),
+        ("2026-07-15T00:00:00+05:30", 10),
+        ("2026-07-15T00:14:59+05:30", 20),
+        ("2026-07-15T00:15:00+05:30", 40),
+        ("2026-07-15T23:59:59+05:30", 80),
+        ("2026-07-16T00:00:00+05:30", 160),
+        ("2026-07-16T00:15:00+05:30", 320),
+        ("2026-07-16T00:16:00+05:30", 640),
+    ]
+    data = {
+        "tool": "codex", "summary": {}, "models": [], "timeline": [],
+        "sessions": [{
+            "id": "across-midnight", "tool": "codex", "model": "gpt-5.6-luna",
+            "created_at": events[0][0], "start_time": events[0][0],
+            "call_count": len(events), "uncached_input": sum(value for _, value in events),
+            "total_input": sum(value for _, value in events),
+            "total_tokens": sum(value for _, value in events),
+            "usage_events": [
+                {"timestamp": timestamp, "input_tokens": value, "total_tokens": value}
+                for timestamp, value in events
+            ],
+        }],
+    }
+
+    result = _filter_usage_data(data, "today", now=now)
+
+    assert result["summary"]["total_tokens"] == 480
+    assert result["summary"]["call_count"] == 2
+    assert result["analytics"]["window_start"] == "2026-07-16T00:00:00+05:30"
+    assert result["analytics"]["window_end"] == now.isoformat()
+    assert result["analytics"]["projection_basis"] == "today_run_rate"
+    comparison = result["analytics"]["comparison"]
+    assert comparison["previous"]["total_tokens"] == 30
+    assert comparison["previous"]["start_date"] == "2026-07-15"
+    assert comparison["previous"]["end_date"] == "2026-07-15"
+
+
+def test_today_filters_events_by_instant_during_repeated_hour(monkeypatch) -> None:
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "America/New_York")
+    now = datetime.fromisoformat("2026-11-01T01:15:00-05:00")
+    events = [
+        ("2026-11-01T01:45:00-04:00", 10),
+        ("2026-11-01T01:10:00-05:00", 20),
+        ("2026-11-01T01:30:00-05:00", 40),
+    ]
+    data = {
+        "tool": "codex", "summary": {}, "models": [], "timeline": [],
+        "sessions": [{
+            "id": "repeated-hour", "tool": "codex", "model": "gpt-5.6-luna",
+            "created_at": events[0][0], "start_time": events[0][0],
+            "call_count": len(events), "uncached_input": 70, "total_input": 70,
+            "total_tokens": 70,
+            "usage_events": [
+                {"timestamp": timestamp, "input_tokens": value, "total_tokens": value}
+                for timestamp, value in events
+            ],
+        }],
+    }
+
+    result = _filter_usage_data(data, "today", now=now)
+
+    assert result["summary"]["total_tokens"] == 30
+    assert result["summary"]["call_count"] == 2
+
+
+def test_today_starts_at_first_repeated_midnight(monkeypatch) -> None:
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "Atlantic/Azores")
+    now = datetime.fromisoformat("2026-10-25T01:30:00+00:00")
+
+    cutoff, _ = _time_range_cutoff("today", now=now)
+
+    assert cutoff.isoformat() == "2026-10-25T00:00:00+00:00"
+    assert cutoff.fold == 0
+
+
+def test_today_cutoff_and_comparison_follow_dst(monkeypatch) -> None:
+    from src.parsers.aggregator import _previous_time_bounds
+
+    monkeypatch.setenv("AI_USAGE_TIMEZONE", "America/New_York")
+    now = datetime.fromisoformat("2026-03-08T03:30:00-04:00")
+    cutoff, current = _time_range_cutoff("today", now=now)
+    previous_start, previous_end = _previous_time_bounds("today", now=now)
+
+    assert cutoff.isoformat() == "2026-03-08T00:00:00-05:00"
+    assert current.isoformat() == "2026-03-08T03:30:00-04:00"
+    assert previous_start.isoformat() == "2026-03-07T00:00:00-05:00"
+    assert previous_end.isoformat() == "2026-03-07T03:30:00-05:00"
+
+
 if __name__ == "__main__":
     test_pricing()
     codex_res = test_codex()
