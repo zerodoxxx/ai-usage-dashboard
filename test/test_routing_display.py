@@ -1525,6 +1525,85 @@ async function scenarioSameScopePreservesSimulation() {
   assert.equal(h.elements['routing-sim-destination'].value, 'claude|Claude Sonnet 4.6');
 }
 
+async function scenarioTodayOptionsRefreshAfterNewUsage() {
+  const h = createHarness({ useLoader: true, restoredCapability: true });
+  await h.start();
+  h.usageCalls()[0].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.elements['time-range-select'].value = 'today';
+  h.elements['time-range-select'].fire('change');
+  const empty = makeUsagePayload();
+  empty.summary = { ...empty.summary, total_tokens: 0, call_count: 0, session_count: 0, cost_cached_usd: 0 };
+  empty.models = [];
+  empty.timeline = [{ date: '2026-12-05', total_tokens: 0, call_count: 0, cost_cached_usd: 0 }];
+  h.usageCalls()[1].resolveJson(empty);
+  await h.flushMicrotasks();
+  h.openTab(2);
+  h.elements['routing-sim-toggle'].fire('click');
+  h.loadInjectedScript(h.injectedScripts[0]);
+  await h.flushMicrotasks();
+  assert.match(h.simCalls()[0].url, /time_range=today.*capability=true/);
+  h.simCalls()[0].resolveJson(makeOptionsPayload({ source_models: [], benchmark: { status: 'fresh' } }));
+  await h.flushMicrotasks();
+  assert.equal(h.elements['routing-sim-status'].textContent, 'No model usage recorded in this filter.');
+
+  h.elements['refresh-btn'].fire('click');
+  h.usageCalls()[2].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  assert.equal(h.simCalls().length, 2, 'new usage should refresh simulator options');
+  assert.match(h.simCalls()[1].url, /time_range=today.*capability=true/);
+  h.simCalls()[1].resolveJson(makeOptionsPayload({ benchmark: { status: 'fresh' } }));
+  await h.flushMicrotasks();
+  assert.ok(h.elements['routing-sim-source'].options.some((option) => option.value === 'claude|Claude Opus 4.6'));
+  assert.notEqual(h.elements['routing-sim-status'].textContent, 'No model usage recorded in this filter.');
+}
+
+async function scenarioTodaySimulationRefreshOnNewDay() {
+  const h = createHarness();
+  await h.start();
+  h.usageCalls()[0].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.elements['time-range-select'].value = 'today';
+  h.elements['time-range-select'].fire('change');
+  h.usageCalls()[1].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.openTab(2);
+  h.elements['routing-sim-toggle'].fire('click');
+  h.simCalls()[0].resolveJson(makeOptionsPayload({ benchmark: { status: 'fresh' } }));
+  await h.flushMicrotasks();
+  h.elements['routing-sim-source'].value = 'claude|Claude Opus 4.6';
+  h.elements['routing-sim-role'].value = 'driver';
+  h.elements['routing-sim-destination'].value = 'claude|Claude Sonnet 4.6';
+  h.elements['routing-sim-form'].fire('submit');
+  h.simCalls()[1].resolveJson({
+    ok: true, status: 'ok', role: 'driver', reasons: [],
+    source: { canonical_model: 'Claude Opus 4.6' },
+    destination: { canonical_model: 'Claude Sonnet 4.6' },
+    estimate: { method: 'tokens', reason: 'no_data' }, benchmark: { status: 'fresh' },
+    routed: {}, untouched: {}, excluded: {},
+  });
+  await h.flushMicrotasks();
+  assert.equal(h.elements['routing-sim-results'].hidden, false);
+  const resultHtml = h.elements['routing-sim-results'].innerHTML;
+  h.elements['refresh-btn'].fire('click');
+  h.usageCalls()[2].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  assert.equal(h.simCalls().length, 2, 'unchanged usage should preserve the result');
+  assert.equal(h.elements['routing-sim-results'].innerHTML, resultHtml);
+  assert.equal(h.elements['routing-sim-results'].hidden, false);
+
+  h.elements['refresh-btn'].fire('click');
+  const nextDay = makeUsagePayload();
+  nextDay.timeline[0].date = '2026-12-06';
+  h.usageCalls()[3].resolveJson(nextDay);
+  await h.flushMicrotasks();
+  assert.equal(h.simCalls().length, 3, 'new local day should refresh simulator options');
+  assert.match(h.simCalls()[2].url, /time_range=today/);
+  assert.equal(h.elements['routing-sim-results'].hidden, true);
+  h.simCalls()[2].resolveJson(makeOptionsPayload({ benchmark: { status: 'fresh' } }));
+  await h.flushMicrotasks();
+}
+
 async function scenarioReopenUsesLatestBenchmarkStatus() {
   const h = createHarness();
   await h.start();
@@ -1940,6 +2019,8 @@ const scenarios = {
   taskCostAndBenchmarkStates: scenarioTaskCostAndBenchmarkStates,
   loaderDeferredHandoffAndRetry: scenarioLoaderDeferredHandoffAndRetry,
   sameScopePreservesSimulation: scenarioSameScopePreservesSimulation,
+  todayOptionsRefreshAfterNewUsage: scenarioTodayOptionsRefreshAfterNewUsage,
+  todaySimulationRefreshOnNewDay: scenarioTodaySimulationRefreshOnNewDay,
   reopenUsesLatestBenchmarkStatus: scenarioReopenUsesLatestBenchmarkStatus,
   loaderRestoresScopeAfterFailedRefresh: scenarioLoaderRestoresScopeAfterFailedRefresh,
 };
@@ -2093,6 +2174,14 @@ def test_routing_simulator_loader_defers_and_hands_off() -> None:
 
 def test_same_scope_preserves_simulation() -> None:
     _run_node("sameScopePreservesSimulation")
+
+
+def test_today_options_refresh_after_new_usage() -> None:
+    _run_node("todayOptionsRefreshAfterNewUsage")
+
+
+def test_today_simulation_refresh_on_new_day() -> None:
+    _run_node("todaySimulationRefreshOnNewDay")
 
 
 def test_reopen_uses_latest_benchmark_status() -> None:

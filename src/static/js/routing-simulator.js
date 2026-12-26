@@ -1076,17 +1076,18 @@
     }
   }
 
-  function setScope(request) {
+  function setScope(request, usageChanged = false) {
     const normalized = normalizeScope(request);
     const nextKey = scopeKeyFor(normalized);
-    if (nextKey === state.scopeKey) {
+    if (nextKey === state.scopeKey && !usageChanged) {
       if (canLoadOptions() && state.loadedScopeKey !== optionsKey() && !state.loadingOptions) {
         loadOptions().catch((err) => console.error('Error loading simulator options:', err));
       }
       return;
     }
 
-    if (el.capability && el.capability.checked && el.source && el.destination && (el.source.value || el.destination.value)) {
+    if ((nextKey === state.scopeKey || (el.capability && el.capability.checked))
+      && el.source && el.destination && (el.source.value || el.destination.value)) {
       state.savedSelections = {source: el.source.value, destination: el.destination.value, role: el.role && el.role.value,
         sourceEffort: el.sourceEffort && el.sourceEffort.value, destinationEffort: el.destinationEffort && el.destinationEffort.value};
     }

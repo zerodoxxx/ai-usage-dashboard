@@ -1024,10 +1024,10 @@
       .catch((err) => console.error('Error resuming deferred sections:', err));
   }
 
-  function updateRoutingSimulatorScope(request) {
+  function updateRoutingSimulatorScope(request, usageChanged = false) {
     if (window.DashboardRoutingSimulator && typeof window.DashboardRoutingSimulator.setScope === 'function') {
       try {
-        window.DashboardRoutingSimulator.setScope(request);
+        window.DashboardRoutingSimulator.setScope(request, usageChanged);
       } catch (featureErr) {
         console.error('Failed to update routing simulator:', featureErr);
       }
@@ -1251,7 +1251,13 @@
       return;
     }
 
-    const initialBill = state.currentUsageData?.view === 'bill' ? state.currentUsageData : null;
+    const previousData = state.currentUsageData;
+    const usageChanged = Boolean(previousData && (
+      !deepEqual(previousData.summary, data.summary)
+      || !deepEqual(previousData.models, data.models)
+      || (request.timeRange === 'today' && previousData.timeline?.[0]?.date !== data.timeline?.[0]?.date)
+    ));
+    const initialBill = previousData?.view === 'bill' ? previousData : null;
     lastUsageRender = null;
     committedUsage = null;
     committedSnapshotId += 1;
@@ -1317,7 +1323,7 @@
         console.error('Failed to update linked views:', featureErr);
       }
     }
-    updateRoutingSimulatorScope(request);
+    updateRoutingSimulatorScope(request, usageChanged);
 
     hasRenderedOnce = true;
     lastUsageRender = { data, queryKey: ctx.queryKey, calendarKey };
