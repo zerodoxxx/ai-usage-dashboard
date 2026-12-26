@@ -177,7 +177,8 @@ def _pricing_digest(catalog: PricingCatalog) -> str:
          entry.off_peak_rates.as_dict() if entry.off_peak_rates is not None else None)
         for entry in entries
     ]
-    return _digest(_json_bytes(pricing)).decode("ascii")
+    # The same catalog previously produced costs rounded on every call.
+    return _digest(_json_bytes(("unrounded-call-costs", pricing))).decode("ascii")
 
 
 def _private_directory(path: Path) -> bool:

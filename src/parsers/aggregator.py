@@ -25,6 +25,7 @@ from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Named
 from ..pricing import (
     MODEL_PRICING,
     PRICING_CATALOG,
+    _round_usd,
     apply_used_model_rates,
     calculate_event_cost_strict,
     calculate_cost_strict,
@@ -803,7 +804,7 @@ def _slice_session(
     membership: _WindowMembership | None = None,
     unreported_models: set[tuple[str, str | None, str]] | None = None,
 ) -> dict[str, Any] | None:
-    """Slice a session to usage events inside a time interval."""
+    """Slice without rounding, since bills and driver groups sum these rows."""
     local_tz = start.tzinfo
     raw_events = session.get("usage_events")
     has_events = isinstance(raw_events, _EVENT_SEQUENCES) and bool(raw_events)
@@ -839,12 +840,12 @@ def _slice_session(
                     "cache_write_1h": full.cache_write_1h, "output": full.output,
                     "reasoning_output": full.reasoning, "total_tokens": full.total,
                     "cache_hit_rate": cache_hit_rate(full.uncached, full.cached, full.cache_write),
-                    "cost_cached_usd": round(full.cost, 6), "cost_uncached_usd": round(full.baseline, 6),
-                    "savings_usd": round(full.savings, 6), "_cost_split_usd": full.split,
+                    "cost_cached_usd": full.cost, "cost_uncached_usd": full.baseline,
+                    "savings_usd": full.savings, "_cost_split_usd": full.split,
                     "activity_at": full.last.astimezone(local_tz).isoformat(),
                 })
                 if session.get("reported_cost_usd") is not None:
-                    sliced["reported_cost_usd"] = round(full.cost, 6)
+                    sliced["reported_cost_usd"] = full.cost
                 return sliced
 
     def includes(timestamp: datetime) -> bool:
@@ -963,14 +964,14 @@ def _slice_session(
         "reasoning_output": reasoning_output,
         "total_tokens": total_tokens,
         "cache_hit_rate": cache_hit_rate(uncached_input, cached_input, cache_write),
-        "cost_cached_usd": round(cost_cached, 6),
-        "cost_uncached_usd": round(cost_uncached, 6),
-        "savings_usd": round(savings, 6),
+        "cost_cached_usd": cost_cached,
+        "cost_uncached_usd": cost_uncached,
+        "savings_usd": savings,
         "_cost_split_usd": tuple(cost_split),
         "activity_at": max(timestamp for _event, timestamp in selected_events).isoformat(),
     })
     if session.get("reported_cost_usd") is not None:
-        sliced["reported_cost_usd"] = round(cost_cached, 6)
+        sliced["reported_cost_usd"] = cost_cached
     return sliced
 
 
@@ -1100,11 +1101,14 @@ def _blank_weekday_hour_row(weekday: int, hour: int) -> dict[str, Any]:
     }
 
 
-def _round_cost_fields(row: dict[str, Any]) -> dict[str, Any]:
+def _round_cost_fields(
+    row: dict[str, Any],
+    fields: tuple[str, ...] = ("cost_cached_usd", "cost_uncached_usd", "savings_usd", "total_cost_usd"),
+) -> dict[str, Any]:
     """Round monetary fields on an aggregate row to the dashboard precision."""
-    for key in ("cost_cached_usd", "cost_uncached_usd", "savings_usd"):
-        if key in row:
-            row[key] = round(float(row.get(key) or 0.0), 6)
+    for key in fields:
+        if row.get(key) is not None:
+            row[key] = _round_usd(float(row[key]))
     return row
 
 
@@ -1688,9 +1692,6 @@ def _aggregate_models(
             int(model["cached_input"]),
             int(model["cache_write"]),
         )
-        model["est_cost_cached_usd"] = round(float(model["est_cost_cached_usd"]), 6)
-        model["est_cost_uncached_usd"] = round(float(model["est_cost_uncached_usd"]), 6)
-        model["est_savings_usd"] = round(float(model["est_savings_usd"]), 6)
         statuses = model_statuses[model_key]
         cost_sources = model_cost_sources[model_key]
         has_reported = "reported" in cost_sources
@@ -1711,10 +1712,10 @@ def _aggregate_models(
             if unpriced and not (has_reported or has_estimated):
                 next_cost = 0.0
             elif index == len(tools) - 1:
-                next_cost = model["est_cost_cached_usd"]
+                next_cost = _round_usd(model["est_cost_cached_usd"])
             else:
-                next_cost = round(cumulative_cost, 6)
-            share["cost_cached_usd"] = round(next_cost - rounded_cost, 6)
+                next_cost = _round_usd(cumulative_cost)
+            share["cost_cached_usd"] = _round_usd(next_cost - rounded_cost)
             rounded_cost = next_cost
         model["tools"] = tools
         if (has_reported and has_estimated) or (has_unavailable and (has_reported or has_estimated)):
@@ -1763,8 +1764,8 @@ def _summarize_sessions(
     reasoning_output = sum(int(s.get("reasoning_output") or 0) for s in sessions_combined)
     comparison_metrics = _sum_comparison_metrics(sessions_combined)
     cost_cached = comparison_metrics["cost_cached_usd"]
-    cost_uncached = round(sum(float(s.get("cost_uncached_usd") or 0.0) for s in sessions_combined), 6)
-    savings = round(sum(float(s.get("savings_usd") or 0.0) for s in sessions_combined), 6)
+    cost_uncached = sum(float(s.get("cost_uncached_usd") or 0.0) for s in sessions_combined)
+    savings = sum(float(s.get("savings_usd") or 0.0) for s in sessions_combined)
     cost_split = [0.0] * len(_COST_SPLIT_KEYS)
     for session in sessions_combined:
         _add_cost_split(cost_split, session.get("_cost_split_usd"))
@@ -2168,7 +2169,7 @@ def _sum_comparison_metrics(sessions: list[dict[str, Any]]) -> dict[str, int | f
     """Sum the period totals directly from sessions."""
     return {
         "total_tokens": sum(int(session.get("total_tokens") or 0) for session in sessions),
-        "cost_cached_usd": round(sum(float(session.get("cost_cached_usd") or 0.0) for session in sessions), 6),
+        "cost_cached_usd": sum(float(session.get("cost_cached_usd") or 0.0) for session in sessions),
         "call_count": sum(int(session.get("call_count") or 0) for session in sessions),
         "session_count": len(sessions),
     }
@@ -2192,7 +2193,7 @@ def _previous_summary(
                 "key": model["key"],
                 "model": model["model"],
                 "tool": model["tool"],
-                "cost_cached_usd": model["est_cost_cached_usd"],
+                "cost_cached_usd": _round_usd(model["est_cost_cached_usd"]),
                 "total_tokens": model["total_tokens"],
                 "call_count": model["call_count"],
                 "tools": model["tools"],
@@ -2278,13 +2279,13 @@ def _comparison_period(
 ) -> dict[str, Any]:
     """Normalize comparison metrics for one period."""
     session_count = _as_int(summary.get("session_count"))
-    cost_cached_usd = round(float(summary.get("cost_cached_usd") or 0.0), 6)
+    cost_cached_usd = float(summary.get("cost_cached_usd") or 0.0)
     period: dict[str, Any] = {
         "total_tokens": _as_int(summary.get("total_tokens")),
         "cost_cached_usd": cost_cached_usd,
         "call_count": _as_int(summary.get("call_count")),
         "session_count": session_count,
-        "cost_per_session_usd": round(cost_cached_usd / session_count, 6) if session_count > 0 else None,
+        "cost_per_session_usd": cost_cached_usd / session_count if session_count > 0 else None,
     }
     if dates is not None:
         period["start_date"], period["end_date"] = dates
@@ -2309,16 +2310,16 @@ def _build_comparison(
     curr_cps = current["cost_per_session_usd"]
     prev_cps = previous["cost_per_session_usd"]
     has_both_cps = curr_cps is not None and prev_cps is not None
-    return {
+    comparison = {
         "label": label,
         "current": current,
         "previous": previous,
         "delta": {
             "total_tokens": current["total_tokens"] - previous["total_tokens"],
-            "cost_cached_usd": round(current["cost_cached_usd"] - previous["cost_cached_usd"], 6),
+            "cost_cached_usd": _round_usd(current["cost_cached_usd"] - previous["cost_cached_usd"]),
             "call_count": current["call_count"] - previous["call_count"],
             "session_count": current["session_count"] - previous["session_count"],
-            "cost_per_session_usd": round(curr_cps - prev_cps, 6) if has_both_cps else None,
+            "cost_per_session_usd": _round_usd(curr_cps - prev_cps) if has_both_cps else None,
         },
         "change_pct": {
             "total_tokens": _percentage_change(current["total_tokens"], previous["total_tokens"]),
@@ -2334,6 +2335,10 @@ def _build_comparison(
             current_models,
         ),
     }
+    # Percentages, deltas and attribution all need the unrounded period totals.
+    for period in (current, previous):
+        _round_cost_fields(period, ("cost_cached_usd", "cost_per_session_usd"))
+    return comparison
 
 
 _MIN_PLAUSIBLE_USAGE_YEAR = 2020
@@ -2395,7 +2400,7 @@ def _filter_period_days(
 def _projected_cost(total_cost: float, period_days: float, target_days: float = 30.0) -> float:
     """Extrapolate filter spend to ``target_days`` from the average daily cost."""
     days = max(float(period_days), 1.0)
-    return round(float(total_cost) / days * float(target_days), 6)
+    return _round_usd(float(total_cost) / days * float(target_days))
 
 
 def _projected_30d_cost(total_cost: float, period_days: float) -> float:
@@ -2438,7 +2443,7 @@ def _session_group_analytics(
             "model": str(session.get("model") or "unknown"),
             "total_tokens": _as_int(session.get("total_tokens")),
             "call_count": _as_int(session.get("call_count")),
-            "cost_cached_usd": round(float(session.get("cost_cached_usd") or 0.0), 6),
+            "cost_cached_usd": _round_usd(float(session.get("cost_cached_usd") or 0.0)),
             "estimated": bool(session.get("estimated")),
             "token_source": str(session.get("token_source") or ("estimated" if session.get("estimated") else "reported")),
             "pricing_status": str(pricing.get("pricing_status") or pricing.get("cost_source") or "unknown"),
@@ -2454,14 +2459,12 @@ def _session_group_analytics(
             ),
         })
 
-    current_cost = round(float(summary.get("cost_cached_usd") or 0.0), 6)
+    current_cost = float(summary.get("cost_cached_usd") or 0.0)
     return {
         "avg_tokens_per_session": round(
             _as_int(summary.get("total_tokens")) / len(grouped_sessions), 2
         ) if grouped_sessions else 0.0,
-        "avg_cost_per_session_usd": round(
-            current_cost / len(grouped_sessions), 6
-        ) if grouped_sessions else 0.0,
+        "avg_cost_per_session_usd": _round_usd(current_cost / len(grouped_sessions)) if grouped_sessions else 0.0,
         "top_sessions": top_sessions,
     }
 
@@ -2492,7 +2495,7 @@ def _build_analytics(
         peak = max(usage_days, key=lambda item: float(item.get("cost_cached_usd") or 0.0))
         peak_day = {
             "date": str(peak.get("date") or ""),
-            "cost_cached_usd": round(float(peak.get("cost_cached_usd") or 0.0), 6),
+            "cost_cached_usd": _round_usd(float(peak.get("cost_cached_usd") or 0.0)),
             "total_tokens": _as_int(peak.get("total_tokens")),
             "call_count": _as_int(peak.get("call_count")),
         }
@@ -2505,7 +2508,7 @@ def _build_analytics(
         for day in timeline
     ]
 
-    current_cost = round(float(summary.get("cost_cached_usd") or 0.0), 6)
+    current_cost = float(summary.get("cost_cached_usd") or 0.0)
     period_days = _filter_period_days(cutoff, current, sessions)
     projection_days = monthrange(current.year, current.month)[1] if normalized == "month" else 30
     projected_30d = _projected_30d_cost(current_cost, period_days)
@@ -2836,8 +2839,13 @@ def _filter_usage_data(
     cost_split = result.pop("_cost_split_usd")
     if include_cost_breakdown:
         result["summary"] = {**result["summary"], "cost_split_usd": dict(zip(_COST_SPLIT_KEYS, cost_split))}
-    # Library callers can mutate the returned payload without touching cached aggregates.
-    return deepcopy(result) if uses_cache else result
+    # Keep the cached inputs to comparisons and projections at full precision.
+    if uses_cache:
+        result = deepcopy(result)
+    _round_cost_fields(result["summary"])
+    for model in result["models"]:
+        _round_cost_fields(model, ("est_cost_cached_usd", "est_cost_uncached_usd", "est_savings_usd"))
+    return result
 
 
 def _canonical_model_name(name: Any) -> str:
@@ -4260,11 +4268,11 @@ def _month_bill(
             if cached is None or cached[0].start != cutoff or not cached[0].matches(cutoff, current):
                 cached = snapshot.month_bill = build()
             summary = deepcopy(cached[1])
-    current_cost = round(float(summary["cost_cached_usd"] or 0.0), 6)
+    current_cost = float(summary["cost_cached_usd"] or 0.0)
     period_days = _filter_period_days(cutoff, current, [])
     return {
         "view": "bill", "tool": "all", "time_range": "month", "timezone": timezone_name(current.tzinfo),
-        "summary": summary,
+        "summary": _round_cost_fields(summary),
         "analytics": {
             "monthly_projection_usd": _projected_cost(current_cost, period_days, float(monthrange(current.year, current.month)[1])),
             "projected_30d_usd": _projected_30d_cost(current_cost, period_days),

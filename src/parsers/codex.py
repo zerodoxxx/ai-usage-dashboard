@@ -16,7 +16,7 @@ from typing import Any
 
 from .contracts import UsageSession
 from .file_cache import ParsedFileCache
-from ..pricing import calculate_event_cost_strict
+from ..pricing import _round_usd, calculate_event_cost_strict
 
 logger = logging.getLogger(__name__)
 
@@ -1203,9 +1203,9 @@ def parse_codex_usage(
     for entry in models_dict.values():
         cacheable_input = entry["uncached_input"] + entry["cached_input"]
         entry["cache_hit_rate"] = round((entry["cached_input"] / cacheable_input * 100.0), 2) if cacheable_input > 0 else 0.0
-        entry["est_cost_cached_usd"] = round(entry["est_cost_cached_usd"], 6)
-        entry["est_cost_uncached_usd"] = round(entry["est_cost_uncached_usd"], 6)
-        entry["est_savings_usd"] = round(entry["est_savings_usd"], 6)
+        entry["est_cost_cached_usd"] = _round_usd(entry["est_cost_cached_usd"])
+        entry["est_cost_uncached_usd"] = _round_usd(entry["est_cost_uncached_usd"])
+        entry["est_savings_usd"] = _round_usd(entry["est_savings_usd"])
 
     models_list = sorted(models_dict.values(), key=lambda x: x["total_tokens"], reverse=True)
 
@@ -1249,9 +1249,9 @@ def parse_codex_usage(
     timeline_list = []
     for date_key in sorted(timeline_dict.keys()):
         d = timeline_dict[date_key]
-        d["cost_cached_usd"] = round(d["cost_cached_usd"], 6)
-        d["cost_uncached_usd"] = round(d["cost_uncached_usd"], 6)
-        d["savings_usd"] = round(d["savings_usd"], 6)
+        d["cost_cached_usd"] = _round_usd(d["cost_cached_usd"])
+        d["cost_uncached_usd"] = _round_usd(d["cost_uncached_usd"])
+        d["savings_usd"] = _round_usd(d["savings_usd"])
         timeline_list.append(d)
 
     # 7. Summary odometer totals
@@ -1262,9 +1262,9 @@ def parse_codex_usage(
     tot_output = sum(s["output"] for s in sessions)
     tot_reasoning = sum(s["reasoning_output"] for s in sessions)
     tot_tokens = sum(s["total_tokens"] for s in sessions)
-    tot_cost_cached = round(sum(s["cost_cached_usd"] for s in sessions), 6)
-    tot_cost_uncached = round(sum(s["cost_uncached_usd"] for s in sessions), 6)
-    tot_savings = round(sum(s["savings_usd"] for s in sessions), 6)
+    tot_cost_cached = _round_usd(sum(s["cost_cached_usd"] for s in sessions))
+    tot_cost_uncached = _round_usd(sum(s["cost_uncached_usd"] for s in sessions))
+    tot_savings = _round_usd(sum(s["savings_usd"] for s in sessions))
     summary_cache_hit_rate = round((tot_cached / (tot_uncached + tot_cached) * 100.0), 2) if tot_uncached + tot_cached > 0 else 0.0
 
     summary = {

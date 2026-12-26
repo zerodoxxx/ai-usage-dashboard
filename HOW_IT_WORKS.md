@@ -153,6 +153,10 @@ Existing sessions gain TTFT when a writer replays retained logs that contain tim
 
 Period spend changes are summed from model-level priced contributions in the selected windows. Usage without a known rate remains unpriced rather than receiving a guessed cost, so model comparisons and session costs can be partial. Session averages count driver groups, with linked subagent activity in the same group counted as one session.
 
+Each call uses its own rates, including any service tier and long-context adjustment. The dashboard keeps fractions of a microdollar through pricing and date filtering. For example, 1,000 one-token calls at $0.10 per million contribute $0.0001 even when spread across separate sessions.
+
+The dashboard and simulator round final totals to six decimal places, with ties going to the nearest even microdollar. Comparisons and projections use the unrounded totals. A displayed change can therefore differ by one microdollar from subtracting the two displayed amounts.
+
 ```text
 cost with caching = (uncached input × input rate
                    + cached input × cache-read rate

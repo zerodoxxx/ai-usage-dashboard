@@ -11,6 +11,7 @@ from src.pricing import (
     PRICING_CATALOG,
     PricingCatalog,
     PricingResolution,
+    _round_usd,
     calculate_event_cost_strict,
     codex_context_rates,
     codex_tier_multiplier,
@@ -29,11 +30,6 @@ TokenTuple = tuple[int, int, int, int, int, int, int, int]
 VALID_ROLES: tuple[SimulationRole, ...] = ("all", "driver", "subagent")
 _UNPRICED_STATUSES = frozenset({"unknown", "unpriced", "ambiguous", "unavailable"})
 _SEQUENCE_EXCLUDED_TYPES = (str, bytes, bytearray, Mapping)
-
-
-def _round_usd(value: float) -> float:
-    rounded = round(float(value), 6)
-    return 0.0 if rounded == 0.0 else rounded
 
 
 def _zero_safe_pct(numerator: float, denominator: float) -> float | None:
