@@ -620,7 +620,7 @@ def api_usage_sessions(
     ),
     q: str = Query(
         default="",
-        description="Case-insensitive text matched against each session's title, model, tool, and id.",
+        description="Case-insensitive words matched in any order against the same session's title, model, tool, and id.",
     ),
     offset: int = Query(default=0, ge=0, description="Number of matching sessions to skip."),
     limit: int = Query(default=100, ge=1, le=100, description="Maximum sessions to return."),

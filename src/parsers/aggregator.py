@@ -4624,12 +4624,11 @@ def get_tool_sessions(
     sessions, snapshot = _read_cached_priced_sessions(
         sources, {}, store_readable=read_store_health()["readable"], coverage_start=coverage_start,
     )
-    query = q.strip().lower()
-    if query and not grouped:
-        sessions = [
-            session for session in sessions
-            if any(query in str(session.get(field) or "").lower() for field in ("title", "model", "tool", "id"))
-        ]
+    if not grouped and q.strip():
+        from .session_groups import matches_session_words
+
+        words = q.casefold().split()
+        sessions = [session for session in sessions if matches_session_words(session, words)]
     if grouped and snapshot is not None and cutoff is not None:
         key = (result_tool, normalized, start, end, timezone_name(current.tzinfo))
         with snapshot.history_lock:
@@ -4651,7 +4650,7 @@ def get_tool_sessions(
         from .session_lineage import read_session_parents
 
         selected = group_sessions(
-            selected, read_session_parents(), read_session_identities, query=query, include_children=include_children,
+            selected, read_session_parents(), read_session_identities, query=q, include_children=include_children,
         )
     else:
         selected.sort(key=_session_response_sort_key, reverse=True)

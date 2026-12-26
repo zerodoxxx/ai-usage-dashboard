@@ -184,6 +184,8 @@ The dashboard reads usage from `~/.local/share/ai-usage/usage.db` (or `AI_USAGE_
 
 Sessions shows one main row per conversation, with up to three linked native subagents or T3 delegates underneath. Select **…** to show the remaining sessions. Matching children come first during search, then the most recently active. The main row includes all usage in the group within the selected date and tool filters. Codex thread metadata can identify a parent before it publishes usage. Sessions with unresolved parents remain visible on their own.
 
+Search accepts whitespace-separated words such as `A2A agent`. Every word must appear in the same session's title, model, tool, or ID, in any order and regardless of case. Words can match part of a field. A matching linked session brings up its main row, and the group's totals continue to reflect the selected filters.
+
 Standalone AGY capture checks `antigravity-cli`, `antigravity`, `antigravity-ide`, and `antigravity-acp` under `~/.gemini` for conversation databases and transcripts. For a custom Gemini home, pass `--gemini-home` to the hook installer and writer. To backfill a single data directory, use `--agy-dir`. Reinstall the AGY hooks when upgrading to enable discovery across these directories. [Antigravity storage paths](https://antigravity.google/docs/hooks#common-input-fields)
 
 ### T3 Code
@@ -209,7 +211,7 @@ python -m pytest
 | `GET /api/usage?tool=claude-code&time_range=7d` | Claude Code usage for the past 7 days |
 | `GET /api/usage?tool=all&time_range=custom&start=2026-10-01&end=2026-10-15` | Inclusive local-date range; `end` is optional |
 | `GET /api/usage?view=summary` | Same analytics without session rows. Per-tool costs are returned as `tool_costs`. `view=full` (default) is cached separately. Use `include_window_bounds=false` to omit the exact analytics timestamps |
-| `GET /api/usage/sessions` | One page of sessions searched across the store. `q` matches title, model, tool, or id (case-insensitive). `offset` ≥ 0 and `limit` 1-100 (default 100). Use `grouped=true` to count and page driver sessions with a `breakdown` of driver and subagent usage. Add `include_children=true` to also return a `children` array of individual linked sessions, including nested delegates, for each group. |
+| `GET /api/usage/sessions` | One page of sessions searched across the store. Each whitespace-separated word in `q` must match part of the same session's title, model, tool, or ID, in any order and case-insensitively. `offset` ≥ 0 and `limit` 1-100 (default 100). Use `grouped=true` to count and page driver sessions with a `breakdown` of driver and subagent usage. Add `include_children=true` to also return a `children` array of individual linked sessions, including nested delegates, for each group. |
 | `GET /api/pricing` | Model rates and `__meta__` source/freshness |
 | `GET /api/health` | Server health check |
 

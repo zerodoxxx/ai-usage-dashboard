@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
 from unittest.mock import Mock
@@ -10,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 import src.app as app_module
+from src.parsers import session_lineage
 from src.usage_store import read_session_identities, write_usage_sessions
 from test_store_read_path import TestClient, _make_session
 
@@ -70,6 +72,48 @@ def test_usage_sessions_endpoint_paginates_and_searches_all_matches(pinned_usage
         assert len(ids) == 110
 
         assert client.get("/api/usage/sessions?tool=codex&time_range=all&q=absent").json()["total"] == 0
+
+
+def test_usage_sessions_match_all_metadata_words(tmp_path, monkeypatch, pinned_usage) -> None:
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setattr(session_lineage, "_PARENTS_CACHE", None)
+    with closing(sqlite3.connect(codex_home / "state_5.sqlite")) as connection:
+        connection.executescript("""
+            CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT);
+            INSERT INTO thread_spawn_edges VALUES
+                ('driver', 'matching-child'), ('driver', 'partial-child'),
+                ('other-driver', 'other-child');
+        """)
+
+    sessions = []
+    for index, (session_id, title, model) in enumerate((
+        ("driver", "Main session", "gpt-6-luna"),
+        ("matching-child", "Agent routing for A2A", "gpt-6-luna"),
+        ("partial-child", "A2A work", "gpt-6-luna"),
+        ("other-driver", "A2A work", "gpt-6-luna"),
+        ("other-child", "Agent work", "gpt-6-luna"),
+        ("field-match", "A2A work", "agent-luna"),
+    )):
+        session = _make_session("codex", session_id, title, model, input_tokens=10, cached_tokens=0, output_tokens=1)
+        timestamp = datetime(2025, 1, index + 1, tzinfo=timezone.utc)
+        sessions.append(replace(
+            session, created_at=timestamp, start_time=timestamp, end_time=timestamp, activity_at=timestamp,
+            events=[replace(session.events[0], timestamp=timestamp)],
+        ))
+    write_usage_sessions("codex", sessions)
+
+    with TestClient(app_module.app) as client:
+        endpoint = "/api/usage/sessions?tool=codex&time_range=all"
+        flat = client.get(f"{endpoint}&q=++A2a+++AGENT++").json()
+        assert {row["id"] for row in flat["sessions"]} == {"matching-child", "field-match"}
+        grouped = client.get(f"{endpoint}&q=++A2a+++AGENT++&grouped=true&include_children=true").json()
+        assert grouped["total"] == 2
+        grouped_rows = {row["id"]: row for row in grouped["sessions"]}
+        assert set(grouped_rows) == {"driver", "field-match"}
+        assert [row["id"] for row in grouped_rows["driver"]["children"]] == ["matching-child", "partial-child"]
 
 
 def test_usage_sessions_validates_filters_and_paging(pinned_usage) -> None:

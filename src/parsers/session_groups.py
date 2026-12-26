@@ -125,8 +125,10 @@ def _sum_metrics(members: list[SessionRow]) -> SessionRow:
     return metrics
 
 
-def _matches(row: SessionRow, query: str) -> bool:
-    return any(query in str(row.get(field) or "").casefold() for field in _SEARCH_FIELDS)
+def matches_session_words(row: SessionRow, words: list[str]) -> bool:
+    """Match every case-folded word within one session's display fields."""
+    fields = [str(row.get(field) or "").casefold() for field in _SEARCH_FIELDS]
+    return all(any(word in field for field in fields) for word in words)
 
 
 def group_sessions(
@@ -145,12 +147,14 @@ def group_sessions(
     for key, row in keyed_sessions:
         grouped[roots[key]].append((key, row))
 
-    needle = query.strip().casefold()
+    words = query.casefold().split()
     result = []
     for root, entries in grouped.items():
         driver = identities[root]
         members = [row for _, row in entries]
-        if needle and not _matches(driver, needle) and not any(_matches(row, needle) for row in members):
+        if words and not matches_session_words(driver, words) and not any(
+            matches_session_words(row, words) for row in members
+        ):
             continue
 
         driver_members = []
@@ -192,9 +196,9 @@ def group_sessions(
                 for key, rows in sorted(child_members.items())
             ]
             children.sort(key=_sort_activity, reverse=True)
-            if needle:
+            if words:
                 children.sort(
-                    key=lambda row: any(_matches(member, needle) for member in child_members[_key(row)]),
+                    key=lambda row: any(matches_session_words(member, words) for member in child_members[_key(row)]),
                     reverse=True,
                 )
             group["children"] = children
