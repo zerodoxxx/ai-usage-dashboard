@@ -88,6 +88,10 @@ def _sort_activity(row: SessionRow) -> datetime:
 
 
 def _has_cost(row: SessionRow) -> bool:
+    # Raw sessions mark incomplete prices unavailable even when a known
+    # subtotal exists. Group rows expose that subtotal with cost_partial.
+    if row.get("pricing_status") == "mixed":
+        return True
     if row.get("cost_available") is not None:
         return bool(row["cost_available"])
     status = row.get("pricing_status") or row.get("cost_source")
@@ -108,7 +112,9 @@ def _sum_metrics(members: list[SessionRow]) -> SessionRow:
     })
     metrics["total_cost_usd"] = metrics["cost_cached_usd"]
     metrics["cost_available"] = not members or bool(priced)
-    metrics["cost_partial"] = 0 < len(priced) < len(members)
+    metrics["cost_partial"] = bool(priced) and (
+        len(priced) < len(members) or any(row.get("cost_available") is False for row in priced)
+    )
     sources = {
         row.get("token_source") or ("estimated" if row.get("estimated") else "reported")
         for row in members

@@ -138,7 +138,7 @@ def test_fully_covered_compact_slice_matches_generic_without_materializing(monke
     expected_models = set()
     expected_membership = aggregator._WindowMembership(_at(0), _at(4))
     expected = aggregator._slice_session(plain, _at(0), _at(4), True,
-                                         membership=expected_membership, unreported_models=expected_models)
+                                         membership=expected_membership, unpriced_models=expected_models)
     actual_models = set()
     actual_membership = aggregator._WindowMembership(_at(0), _at(4))
     with monkeypatch.context() as patch:
@@ -146,7 +146,7 @@ def test_fully_covered_compact_slice_matches_generic_without_materializing(monke
             raise AssertionError("the full-window slice materialized an event")
         patch.setattr(CompactUsageEvents, "_event", refuse)
         actual = aggregator._slice_session(session, _at(0), _at(4), True,
-                                           membership=actual_membership, unreported_models=actual_models)
+                                           membership=actual_membership, unpriced_models=actual_models)
     assert aggregator._strip_usage_events(actual, keep_cost_split=True) == aggregator._strip_usage_events(expected, keep_cost_split=True)
     assert list(actual["usage_events"]) == list(expected["usage_events"])
     assert actual_membership == expected_membership
@@ -169,7 +169,7 @@ def test_compact_slice_falls_back_for_unsupported_inputs(monkeypatch, case) -> N
     expected_models = set()
     expected_membership = aggregator._WindowMembership(start, end)
     expected = aggregator._slice_session(plain, start, end, True,
-                                         membership=expected_membership, unreported_models=expected_models)
+                                         membership=expected_membership, unpriced_models=expected_models)
     calls = []
     original = CompactUsageEvents._event
     def count(self, *args):
@@ -178,7 +178,7 @@ def test_compact_slice_falls_back_for_unsupported_inputs(monkeypatch, case) -> N
     monkeypatch.setattr(CompactUsageEvents, "_event", count)
     models = set()
     membership = aggregator._WindowMembership(start, end)
-    result = aggregator._slice_session(session, start, end, True, membership=membership, unreported_models=models)
+    result = aggregator._slice_session(session, start, end, True, membership=membership, unpriced_models=models)
     assert result is not None
     assert calls
     assert aggregator._strip_usage_events(result, keep_cost_split=True) == aggregator._strip_usage_events(expected, keep_cost_split=True)

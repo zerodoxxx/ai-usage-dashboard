@@ -36,6 +36,9 @@ _PROVENANCE_MASK = 3 << _PROVENANCE_SHIFT
 _TIER_SHIFT = 10
 _TIER_MASK = 7 << _TIER_SHIFT
 _TIERS = (None, "default", "priority", "fast", "ultrafast", "unknown")
+_PRICE_STATUS_SHIFT = 13
+_PRICE_STATUS_MASK = 3 << _PRICE_STATUS_SHIFT
+_PRICE_STATUSES = (None, "unknown", "ambiguous", "unpriced")
 
 _PROVENANCE_NONE = 0
 _PROVENANCE_REPORTED = 1
@@ -67,7 +70,7 @@ class _FullWindowTotals(NamedTuple):
     baseline: float
     savings: float
     split: tuple[float, float, float, float]
-    unreported_models: set[str]
+    unpriced_models: set[str]
 
 
 def _int(value: Any) -> int:
@@ -99,7 +102,7 @@ def _pack_provenance(row: Mapping[str, Any]) -> int:
     return _PROVENANCE_NONE
 
 
-_MEMO_FLAG_MASK = _MEMO | _MEMO_REPORTED | _TIME_DEPENDENT | _MEMO_SPLIT
+_MEMO_FLAG_MASK = _MEMO | _MEMO_REPORTED | _TIME_DEPENDENT | _MEMO_SPLIT | _PRICE_STATUS_MASK
 _KIND_MASK = 3 << _KIND_SHIFT
 _EVENT_FLAG_MASK = _MEMO_FLAG_MASK | _TIMED | _TTFT | _KIND_MASK | _PROVENANCE_MASK | _TIER_MASK
 
@@ -222,6 +225,8 @@ class CompactUsageEvents(Sequence):
                         flags |= _TIME_DEPENDENT
                     if cost.get("reported"):
                         flags |= _MEMO_REPORTED
+                    if cost.get("pricing_status"):
+                        flags |= _PRICE_STATUSES.index(cost["pricing_status"]) << _PRICE_STATUS_SHIFT
                     memo_cost = (
                         cost["cost_cached_usd"], cost["cost_uncached_usd"], cost["savings_usd"],
                     )
@@ -302,7 +307,7 @@ class CompactUsageEvents(Sequence):
             if flags & _MEMO_SPLIT:
                 for i in range(4):
                     split[i] += dollars[i + 5]
-            if collect_models and not flags & _MEMO_REPORTED:
+            if collect_models and flags & _PRICE_STATUS_MASK:
                 models.add(str(model or fallback_model or 'unknown'))
         if first is None or last is None:
             return None
@@ -408,6 +413,8 @@ class CompactUsageEvents(Sequence):
             }
             if flags & _MEMO_SPLIT:
                 cost["_cost_split_usd"] = (cache_read_cost, cache_write_cost, input_cost, output_cost)
+            if flags & _PRICE_STATUS_MASK:
+                cost["pricing_status"] = _PRICE_STATUSES[(flags & _PRICE_STATUS_MASK) >> _PRICE_STATUS_SHIFT]
             event["_priced_cost"] = (
                 self._pricing_catalog, self._pricing_version,
                 ((timestamp or self._fallback_time),) if flags & _TIME_DEPENDENT else None,

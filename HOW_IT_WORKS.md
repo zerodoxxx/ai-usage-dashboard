@@ -151,7 +151,7 @@ Existing sessions gain TTFT when a writer replays retained logs that contain tim
 
 `src/pricing.py` expresses USD rates per million tokens for uncached input, cached input, output, and optional cache writes. It can refresh from LiteLLM's public price list with a 24-hour TTL, retaining a last-known-good local snapshot and bundled fallback rates. AGY capture activates the bundled rates and local cache without network access. Unknown models remain unpriced rather than receiving an assumed rate. Local records do not identify every billing tier, so estimated costs use standard short-context rates where applicable. There is no historical rate archive.
 
-Period spend changes are summed from model-level priced contributions in the selected windows. Usage without a known rate remains unpriced rather than receiving a guessed cost, so model comparisons and session costs can be partial. Session averages count driver groups, with linked subagent activity in the same group counted as one session.
+Period spend changes are summed from model-level priced contributions in the selected windows. The monthly bill, model comparisons, and session groups keep the priced subtotal and mark it partial if any selected call lacks a usable rate. This includes calls to known models on unsupported service tiers. Filtering out those calls restores full price coverage. Session averages count driver groups, with linked subagent activity in the same group counted as one session.
 
 ```text
 cost with caching = (uncached input × input rate

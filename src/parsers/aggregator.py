@@ -406,9 +406,8 @@ def _event_cost(
         "savings_usd": float(result.get("savings_usd") or 0.0),
         "reported": False,
     }
-    tier = (event.get("metadata") or {}).get("service_tier")
-    if codex and tier in ("unknown", "ultrafast", "fast", "priority") and result.get("status") == "unpriced":
-        cost["pricing_status"] = result.get("status")
+    if result["status"] != "known":
+        cost["pricing_status"] = result["status"]
     if "_cost_split_usd" in result:
         cost["_cost_split_usd"] = result["_cost_split_usd"]
     return cost
@@ -492,9 +491,7 @@ def _refresh_estimated_session_cost(session: UsageSession) -> tuple[_CostSplit |
         )
         if not session.events or all_events_reported:
             return None, event_cost_splits
-        # A mixed session still needs its non-reported event costs repriced;
-        # the event aggregate below will retain the reported subtotal.
-        session.cost = None
+        # A mixed session still needs its non-reported event costs repriced.
 
     provider = _model_provider(
         str(session.model or ""),
@@ -504,29 +501,20 @@ def _refresh_estimated_session_cost(session: UsageSession) -> tuple[_CostSplit |
     event_fallback_time = (
         session.created_at or session.start_time or session.end_time or session.activity_at
     )
-    resolved = calculate_cost_strict(
-        session.model,
-        usage.uncached_input_tokens,
-        usage.cached_input_tokens,
-        usage.output_tokens,
-        provider=provider,
-        cache_write=usage.cache_write_tokens,
-        cache_write_5m=usage.cache_write_5m_tokens,
-        cache_write_1h=usage.cache_write_1h_tokens,
-        timestamp=session.created_at or session.start_time or session.activity_at,
-        include_cost_breakdown=not session.events,
-    )
-    if resolved.get("status") == "known":
-        session.cost = CostEstimate(
-            cached_usd=resolved.get("cost_cached_usd") or 0.0,
-            uncached_usd=resolved.get("cost_uncached_usd") or 0.0,
-            savings_usd=resolved.get("savings_usd") or 0.0,
-            source="estimated",
+    # A session's model alone cannot price a set of calls. Even one
+    # request may depend on its service tier, context size or timestamp.
+    session.cost = None
+    if not session.events:
+        resolved = calculate_cost_strict(
+            session.model, usage.uncached_input_tokens, usage.cached_input_tokens, usage.output_tokens,
+            provider=provider, cache_write=usage.cache_write_tokens,
+            cache_write_5m=usage.cache_write_5m_tokens, cache_write_1h=usage.cache_write_1h_tokens,
+            timestamp=session.created_at or session.start_time or session.activity_at,
+            include_cost_breakdown=True,
         )
-    else:
-        # Keep unknown models explicitly unpriced instead of retaining an old
-        # legacy fallback amount (historically Luna).
-        session.cost = None
+        if resolved["status"] == "known":
+            session.cost = CostEstimate.from_legacy_dict(resolved)
+        return resolved.get("_cost_split_usd"), event_cost_splits
 
     for event_index, event in enumerate(session.events):
         if event.cost is not None and (
@@ -576,144 +564,134 @@ def _refresh_estimated_session_cost(session: UsageSession) -> tuple[_CostSplit |
     # the session total so all-time totals match the same calls when a range is
     # sliced later. Pricing the whole session at its start time can materially
     # understate usage spread across multiple pricing windows.
-    if session.events and not (
-        session.cost is not None
-        and (session.cost.source == "reported" or session.cost.reported_usd is not None)
-    ):
-        event_uncached = sum(event.usage.uncached_input_tokens for event in session.events)
-        event_cached = sum(event.usage.cached_input_tokens for event in session.events)
-        event_output = sum(event.usage.output_tokens for event in session.events)
-        event_reasoning = sum(event.usage.reasoning_output_tokens for event in session.events)
-        event_total = sum(event.usage.total_tokens for event in session.events)
-        event_cache_write = sum(event.usage.cache_write_tokens for event in session.events)
-        event_cache_write_5m = sum(event.usage.cache_write_5m_tokens for event in session.events)
-        event_cache_write_1h = sum(event.usage.cache_write_1h_tokens for event in session.events)
+    event_uncached = sum(event.usage.uncached_input_tokens for event in session.events)
+    event_cached = sum(event.usage.cached_input_tokens for event in session.events)
+    event_output = sum(event.usage.output_tokens for event in session.events)
+    event_reasoning = sum(event.usage.reasoning_output_tokens for event in session.events)
+    event_total = sum(event.usage.total_tokens for event in session.events)
+    event_cache_write = sum(event.usage.cache_write_tokens for event in session.events)
+    event_cache_write_5m = sum(event.usage.cache_write_5m_tokens for event in session.events)
+    event_cache_write_1h = sum(event.usage.cache_write_1h_tokens for event in session.events)
 
-        # Some providers retain authoritative session totals when only part of
-        # a transcript can be converted into timestamped usage events. Keep
-        # that residual as an event at the best available session timestamp so
-        # all-time and bounded ranges account for it consistently.
-        residual_uncached = max(0, usage.uncached_input_tokens - event_uncached)
-        residual_cached = max(0, usage.cached_input_tokens - event_cached)
-        residual_output = max(0, usage.output_tokens - event_output)
-        residual_reasoning = max(0, usage.reasoning_output_tokens - event_reasoning)
-        residual_total = max(0, usage.total_tokens - event_total)
-        residual_cache_write = max(0, usage.cache_write_tokens - event_cache_write)
-        residual_cache_write_5m = max(0, usage.cache_write_5m_tokens - event_cache_write_5m)
-        residual_cache_write_1h = max(0, usage.cache_write_1h_tokens - event_cache_write_1h)
-        residual_cost_data: dict[str, Any] = {
-            "status": "unknown",
-            "cost_cached_usd": 0.0,
-            "cost_uncached_usd": 0.0,
-            "savings_usd": 0.0,
-        }
-        has_residual = any((
+    # Some providers retain authoritative session totals when only part of
+    # a transcript can be converted into timestamped usage events. Keep
+    # that residual as an event at the best available session timestamp so
+    # all-time and bounded ranges account for it consistently.
+    residual_uncached = max(0, usage.uncached_input_tokens - event_uncached)
+    residual_cached = max(0, usage.cached_input_tokens - event_cached)
+    residual_output = max(0, usage.output_tokens - event_output)
+    residual_reasoning = max(0, usage.reasoning_output_tokens - event_reasoning)
+    residual_total = max(0, usage.total_tokens - event_total)
+    residual_cache_write = max(0, usage.cache_write_tokens - event_cache_write)
+    residual_cache_write_5m = max(0, usage.cache_write_5m_tokens - event_cache_write_5m)
+    residual_cache_write_1h = max(0, usage.cache_write_1h_tokens - event_cache_write_1h)
+    residual_cost_data: dict[str, Any] = {
+        "status": "unknown",
+        "cost_cached_usd": 0.0,
+        "cost_uncached_usd": 0.0,
+        "savings_usd": 0.0,
+    }
+    has_residual = any((
+        residual_uncached,
+        residual_cached,
+        residual_output,
+        residual_reasoning,
+        residual_total,
+        residual_cache_write,
+    ))
+    represented_call_count = sum(
+        _as_int(event.metadata.get("call_count"))
+        if "call_count" in event.metadata else 1
+        for event in session.events
+    )
+    residual_call_count = max(0, session.call_count - represented_call_count)
+    if has_residual or residual_call_count:
+        residual_cost_data = calculate_cost_strict(
+            session.model,
             residual_uncached,
             residual_cached,
             residual_output,
-            residual_reasoning,
-            residual_total,
-            residual_cache_write,
-        ))
-        represented_call_count = sum(
-            _as_int(event.metadata.get("call_count"))
-            if "call_count" in event.metadata else 1
-            for event in session.events
+            provider=provider,
+            cache_write=residual_cache_write,
+            cache_write_5m=residual_cache_write_5m,
+            cache_write_1h=residual_cache_write_1h,
+            timestamp=event_fallback_time,
+            include_cost_breakdown=True,
         )
-        residual_call_count = max(0, session.call_count - represented_call_count)
-        if has_residual or residual_call_count:
-            residual_cost_data = calculate_cost_strict(
-                session.model,
-                residual_uncached,
-                residual_cached,
-                residual_output,
-                provider=provider,
-                cache_write=residual_cache_write,
-                cache_write_5m=residual_cache_write_5m,
-                cache_write_1h=residual_cache_write_1h,
-                timestamp=event_fallback_time,
-                include_cost_breakdown=True,
+        if "_cost_split_usd" in residual_cost_data:
+            event_cost_splits[len(session.events)] = residual_cost_data["_cost_split_usd"]
+        residual_cost = (
+            CostEstimate(
+                cached_usd=residual_cost_data.get("cost_cached_usd") or 0.0,
+                uncached_usd=residual_cost_data.get("cost_uncached_usd") or 0.0,
+                savings_usd=residual_cost_data.get("savings_usd") or 0.0,
+                source="estimated",
             )
-            if "_cost_split_usd" in residual_cost_data:
-                event_cost_splits[len(session.events)] = residual_cost_data["_cost_split_usd"]
-            residual_cost = (
-                CostEstimate(
-                    cached_usd=residual_cost_data.get("cost_cached_usd") or 0.0,
-                    uncached_usd=residual_cost_data.get("cost_uncached_usd") or 0.0,
-                    savings_usd=residual_cost_data.get("savings_usd") or 0.0,
-                    source="estimated",
-                )
-                if residual_cost_data.get("status") == "known" else None
-            )
-            residual_input = residual_uncached + residual_cached
+            if residual_cost_data.get("status") == "known" else None
+        )
+        residual_input = residual_uncached + residual_cached
+        session.events.append(UsageEvent(
+            timestamp=event_fallback_time,
+            usage=TokenUsage(
+                input_tokens=residual_input,
+                cached_input_tokens=residual_cached,
+                output_tokens=residual_output,
+                reasoning_output_tokens=residual_reasoning,
+                total_tokens=residual_total,
+                cache_write_tokens=residual_cache_write,
+                cache_write_5m_tokens=residual_cache_write_5m,
+                cache_write_1h_tokens=residual_cache_write_1h,
+            ),
+            model=session.model,
+            cost=residual_cost,
+            event_id=f"{session.id}:session-residual",
+            metadata={
+                "synthetic": "session-residual",
+                "call_count": 1 if residual_call_count else 0,
+            },
+        ))
+        # The authoritative call count can exceed both timestamped and
+        # untimestamped event records; retain those calls as zero-token
+        # placeholders at the same fallback time.
+        for index in range(max(0, residual_call_count - 1)):
             session.events.append(UsageEvent(
                 timestamp=event_fallback_time,
-                usage=TokenUsage(
-                    input_tokens=residual_input,
-                    cached_input_tokens=residual_cached,
-                    output_tokens=residual_output,
-                    reasoning_output_tokens=residual_reasoning,
-                    total_tokens=residual_total,
-                    cache_write_tokens=residual_cache_write,
-                    cache_write_5m_tokens=residual_cache_write_5m,
-                    cache_write_1h_tokens=residual_cache_write_1h,
-                ),
                 model=session.model,
-                cost=residual_cost,
-                event_id=f"{session.id}:session-residual",
-                metadata={
-                    "synthetic": "session-residual",
-                    "call_count": 1 if residual_call_count else 0,
-                },
+                cost=CostEstimate() if residual_cost_data.get("status") == "known" else None,
+                event_id=f"{session.id}:session-residual-call-{index + 2}",
+                metadata={"synthetic": "session-residual-call", "call_count": 1},
             ))
-            # The authoritative call count can exceed both timestamped and
-            # untimestamped event records; retain those calls as zero-token
-            # placeholders at the same fallback time.
-            for index in range(max(0, residual_call_count - 1)):
-                session.events.append(UsageEvent(
-                    timestamp=event_fallback_time,
-                    model=session.model,
-                    cost=CostEstimate() if residual_cost_data.get("status") == "known" else None,
-                    event_id=f"{session.id}:session-residual-call-{index + 2}",
-                    metadata={"synthetic": "session-residual-call", "call_count": 1},
-                ))
 
-        event_costs = [event.cost for event in session.events if event.cost is not None]
-        if not event_costs and reported_session_cost is not None:
-            session.cost = reported_session_cost
-            return None, event_cost_splits
-        if not event_costs and str(session.tool or session.provider or "").lower() == "codex" and any(
-            event.metadata.get("service_tier") in ("unknown", "ultrafast", "fast", "priority") for event in session.events
-        ):
-            session.cost = None
-        if event_costs:
-            all_reported = (
-                len(event_costs) == len(session.events)
-                and all(cost.reported_usd is not None for cost in event_costs)
-                and not has_residual
-            )
-            has_reported = any(cost.reported_usd is not None for cost in event_costs)
-            event_cached_cost = sum(float(cost.total_usd) for cost in event_costs)
-            event_uncached_cost = sum(float(cost.uncached_usd) for cost in event_costs)
-            event_savings = sum(float(cost.savings_usd) for cost in event_costs)
-            session.cost = CostEstimate(
-                cached_usd=event_cached_cost,
-                uncached_usd=event_uncached_cost,
-                savings_usd=event_savings,
-                reported_usd=(
-                    sum(float(cost.reported_usd or 0.0) for cost in event_costs)
-                    if all_reported else None
-                ),
-                currency=event_costs[0].currency if event_costs else "USD",
-                source=(
-                    "reported" if all_reported
-                    else "mixed" if has_reported
-                    else "estimated"
-                ),
-            )
+    event_costs = [event.cost for event in session.events if event.cost is not None]
+    if not event_costs and reported_session_cost is not None:
+        session.cost = reported_session_cost
+        return None, event_cost_splits
+    if event_costs:
+        all_reported = (
+            len(event_costs) == len(session.events)
+            and all(cost.reported_usd is not None for cost in event_costs)
+            and not has_residual
+        )
+        has_reported = any(cost.reported_usd is not None for cost in event_costs)
+        event_cached_cost = sum(float(cost.total_usd) for cost in event_costs)
+        event_uncached_cost = sum(float(cost.uncached_usd) for cost in event_costs)
+        event_savings = sum(float(cost.savings_usd) for cost in event_costs)
+        session.cost = CostEstimate(
+            cached_usd=event_cached_cost,
+            uncached_usd=event_uncached_cost,
+            savings_usd=event_savings,
+            reported_usd=(
+                sum(float(cost.reported_usd or 0.0) for cost in event_costs)
+                if all_reported else None
+            ),
+            currency=event_costs[0].currency if event_costs else "USD",
+            source=(
+                "reported" if all_reported
+                else "mixed" if has_reported
+                else "estimated"
+            ),
+        )
 
-    if not session.events:
-        return resolved.get("_cost_split_usd"), event_cost_splits
     session_split = [0.0] * len(_COST_SPLIT_KEYS)
     for split in event_cost_splits.values():
         _add_cost_split(session_split, split)
@@ -788,7 +766,7 @@ def _slice_session(
     include_end: bool,
     *,
     membership: _WindowMembership | None = None,
-    unreported_models: set[tuple[str, str | None, str]] | None = None,
+    unpriced_models: set[tuple[str, str | None, str]] | None = None,
 ) -> dict[str, Any] | None:
     """Slice a session to usage events inside a time interval."""
     local_tz = start.tzinfo
@@ -796,10 +774,10 @@ def _slice_session(
     has_events = isinstance(raw_events, _EVENT_SEQUENCES) and bool(raw_events)
 
     def record_models(models: set[str]) -> None:
-        if unreported_models is not None and models:
+        if unpriced_models is not None and models:
             tool = str(session.get("tool") or "").strip()
             provider = str(session.get("provider") or tool or "").strip() or None
-            unreported_models.update((model, provider, tool) for model in models)
+            unpriced_models.update((model, provider, tool) for model in models)
 
     if has_events and isinstance(raw_events, CompactUsageEvents):
         bounds = session.get("_usage_bounds")
@@ -811,13 +789,13 @@ def _slice_session(
                 full_start, full_end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
             full = raw_events._full_window_totals(
                 full_start, full_end, include_end, PRICING_CATALOG, PRICING_CATALOG.version,
-                str(session.get("model") or ""), unreported_models is not None,
+                str(session.get("model") or ""), unpriced_models is not None,
             )
             if full is not None:
                 if membership is not None:
                     membership.includes(full.first)
                     membership.includes(full.last)
-                record_models(full.unreported_models)
+                record_models(full.unpriced_models)
                 sliced = dict(session)
                 sliced.update({
                     "call_count": full.calls, "uncached_input": full.uncached, "cached_input": full.cached,
@@ -830,6 +808,7 @@ def _slice_session(
                     "savings_usd": round(full.savings, 6), "_cost_split_usd": full.split,
                     "activity_at": full.last.astimezone(local_tz).isoformat(),
                 })
+                sliced["total_cost_usd"] = sliced["cost_cached_usd"]
                 if session.get("reported_cost_usd") is not None:
                     sliced["reported_cost_usd"] = round(full.cost, 6)
                 return sliced
@@ -845,7 +824,7 @@ def _slice_session(
             return None
         sliced = _strip_usage_events(session, keep_cost_split=True)
         sliced["activity_at"] = session_timestamp.isoformat()
-        if unreported_models is not None and session.get("reported_cost_usd") is None:
+        if unpriced_models is not None and session.get("cost_available") is False:
             record_models({str(session.get("model") or "unknown")})
         return sliced
 
@@ -853,7 +832,6 @@ def _slice_session(
     selected_positions: list[int] = []
     placed_timestamps: dict[int, str] = {}
     unplaced_events: list[tuple[int, dict[str, Any]]] = []
-    timestamped_event_count = 0
     for position, event in enumerate(raw_events):
         if not isinstance(event, dict):
             continue
@@ -861,17 +839,14 @@ def _slice_session(
         if event_timestamp is None:
             unplaced_events.append((position, event))
             continue
-        timestamped_event_count += 1
         if includes(event_timestamp):
             selected_events.append((event, event_timestamp))
             selected_positions.append(position)
 
-    # When only part of a session has per-call timestamps, place the remaining
-    # records at the session fallback timestamp if it falls in this range.
-    # This keeps the full-session residual used by all-time totals visible in
-    # the matching bounded range.
+    # Place undated records at the session fallback timestamp. Retain
+    # their individual prices even when all calls are undated.
     fallback_timestamp = _session_timestamp(session, local_tz)
-    if timestamped_event_count and unplaced_events and fallback_timestamp is not None and includes(fallback_timestamp):
+    if unplaced_events and fallback_timestamp is not None and includes(fallback_timestamp):
         for position, event in unplaced_events:
             placed_event = dict(event)
             placed_event["timestamp"] = fallback_timestamp.isoformat()
@@ -879,19 +854,8 @@ def _slice_session(
             selected_positions.append(position)
             placed_timestamps[position] = placed_event["timestamp"]
 
-    # If a source gave us events but no usable event timestamps, retain the
-    # session-level fallback rather than silently dropping otherwise valid data.
     if not selected_events:
-        if timestamped_event_count:
-            return None
-        session_timestamp = _session_timestamp(session, local_tz)
-        if session_timestamp is None or not includes(session_timestamp):
-            return None
-        sliced = _strip_usage_events(session, keep_cost_split=True)
-        sliced["activity_at"] = session_timestamp.isoformat()
-        if unreported_models is not None and session.get("reported_cost_usd") is None:
-            record_models({str(session.get("model") or "unknown")})
-        return sliced
+        return None
 
     uncached_input = 0
     cached_input = 0
@@ -906,6 +870,7 @@ def _slice_session(
     savings = 0.0
     cost_split = [0.0] * len(_COST_SPLIT_KEYS)
     models: set[str] = set()
+    price_sources: set[str] = set()
     for event, _event_time in selected_events:
         event_uncached, event_cached, event_cache_write, event_output, event_reasoning, event_total = _event_metrics(event)
         uncached_input += event_uncached
@@ -924,8 +889,12 @@ def _slice_session(
             event_output,
             event_cache_write,
         )
-        if unreported_models is not None and not event_cost.get("reported"):
-            models.add(str(event.get("model") or session.get("model") or "unknown"))
+        if event_cost.get("pricing_status"):
+            price_sources.add("unavailable")
+            if unpriced_models is not None:
+                models.add(str(event.get("model") or session.get("model") or "unknown"))
+        else:
+            price_sources.add("reported" if event_cost.get("reported") else "estimated")
         cost_cached += event_cost["cost_cached_usd"]
         cost_uncached += event_cost["cost_uncached_usd"]
         savings += event_cost["savings_usd"]
@@ -956,6 +925,12 @@ def _slice_session(
         "_cost_split_usd": tuple(cost_split),
         "activity_at": max(timestamp for _event, timestamp in selected_events).isoformat(),
     })
+    sliced["total_cost_usd"] = sliced["cost_cached_usd"]
+    if session.get("cost_source") == "mixed":
+        source = next(iter(price_sources)) if len(price_sources) == 1 else "mixed"
+        sliced["cost_available"] = "unavailable" not in price_sources
+        sliced["cost_source"] = source
+        sliced["pricing_status"] = "unpriced" if source == "unavailable" else source
     if session.get("reported_cost_usd") is not None:
         sliced["reported_cost_usd"] = round(cost_cached, 6)
     return sliced
@@ -968,7 +943,7 @@ def _filter_sessions_between(
     include_end: bool = True,
     *,
     membership: _WindowMembership | None = None,
-    unreported_models: set[tuple[str, str | None, str]] | None = None,
+    unpriced_models: set[tuple[str, str | None, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Return session aggregates sliced to a specific interval."""
     filtered: list[dict[str, Any]] = []
@@ -984,12 +959,9 @@ def _filter_sessions_between(
             if membership is not None:
                 membership.includes(bounds[1] if _timestamp_before(bounds[1], start) else bounds[0])
             continue
-        if unreported_models is None:
-            sliced = _slice_session(session, start, end, include_end, membership=membership)
-        else:
-            sliced = _slice_session(
-                session, start, end, include_end, membership=membership, unreported_models=unreported_models,
-            )
+        sliced = _slice_session(
+            session, start, end, include_end, membership=membership, unpriced_models=unpriced_models,
+        )
         if sliced is not None:
             filtered.append(sliced)
     return filtered
@@ -3450,9 +3422,7 @@ def _memoize_serialized_costs(
             cost = _event_cost(serialized, row, uncached, cached, output, writes)
         # A session-only reported allocation depends on sliced session totals;
         # leave that rare context-dependent fallback uncached.
-        if cost.get("pricing_status") != "unpriced" and (
-            row.get("reported_cost_usd") is not None or serialized.get("reported_cost_usd") is None
-        ):
+        if row.get("reported_cost_usd") is not None or serialized.get("reported_cost_usd") is None:
             row["_priced_cost"] = (PRICING_CATALOG, PRICING_CATALOG.version,
                                    (event_time,) if time_dependent else None, cost)
         timestamp = _event_timestamp(row, local_tz) or fallback
@@ -3516,50 +3486,21 @@ def _serialize_extracted_session(session: UsageSession) -> dict[str, Any]:
     token_source = str(session.metadata.get("token_source") or ("estimated" if estimated else "reported"))
     serialized["estimated"] = estimated
     serialized["token_source"] = token_source
-    partial_cost = (
-        session.cost is not None and session.cost.reported_usd is None
-        and str(session.tool or session.provider or "").lower() == "codex"
-        and any(event.cost is None and event.metadata.get("service_tier") in ("unknown", "ultrafast", "fast", "priority")
-                for event in session.events)
-    )
-    serialized["cost_available"] = session.cost is not None and not partial_cost
-    serialized["cost_source"] = "mixed" if partial_cost else session.cost.source if session.cost is not None else "unavailable"
     if session.cost is not None:
-        serialized["pricing_status"] = "mixed" if partial_cost else session.cost.source
-        _finalize_serialized_events(session, serialized, event_cost_splits)
-        return serialized
-
-    if str(session.tool or session.provider or "").lower() == "codex" and any(
-        event.metadata.get("service_tier") in ("unknown", "ultrafast", "fast", "priority") and event.cost is None
-        for event in session.events
-    ):
-        serialized["pricing_status"] = "unpriced"
+        partial = session.cost.reported_usd is None and any(event.cost is None for event in session.events)
+        serialized["cost_available"] = not partial
+        serialized["cost_source"] = serialized["pricing_status"] = "mixed" if partial else session.cost.source
+    else:
+        resolution = PRICING_CATALOG.resolve(session.model, _model_provider(
+            str(session.model or ""), str(session.provider or session.tool or "") or None,
+        ))
+        serialized["cost_available"] = False
+        serialized["cost_source"] = "unavailable"
+        serialized["pricing_status"] = "unpriced" if resolution.status == "known" else resolution.status
+        if resolution.status != "known":
+            serialized["canonical_model"] = resolution.canonical_model
         serialized["cost_cached_usd"] = serialized["cost_uncached_usd"] = 0.0
         serialized["savings_usd"] = serialized["total_cost_usd"] = 0.0
-        _finalize_serialized_events(session, serialized, event_cost_splits)
-        return serialized
-
-    usage = session.usage
-    resolved = calculate_cost_strict(
-        session.model,
-        usage.uncached_input_tokens,
-        usage.cached_input_tokens,
-        usage.output_tokens,
-        provider=_model_provider(
-            str(session.model or ""),
-            str(session.provider or session.tool or "") or None,
-        ),
-        cache_write=usage.cache_write_tokens,
-        cache_write_5m=usage.cache_write_5m_tokens,
-        cache_write_1h=usage.cache_write_1h_tokens,
-        timestamp=session.created_at or session.start_time or session.activity_at,
-    )
-    serialized["pricing_status"] = resolved["status"]
-    serialized["canonical_model"] = resolved.get("canonical_model")
-    serialized["cost_cached_usd"] = resolved.get("cost_cached_usd") or 0.0
-    serialized["cost_uncached_usd"] = resolved.get("cost_uncached_usd") or 0.0
-    serialized["savings_usd"] = resolved.get("savings_usd") or 0.0
-    serialized["total_cost_usd"] = serialized["cost_cached_usd"]
     _finalize_serialized_events(session, serialized, event_cost_splits)
     return serialized
 
@@ -4482,7 +4423,7 @@ def _month_bill(
         membership = _WindowMembership(cutoff, current)
         models: set[tuple[str, str | None, str]] = set()
         selected = _filter_sessions_between(
-            sessions, cutoff, current, membership=membership, unreported_models=models,
+            sessions, cutoff, current, membership=membership, unpriced_models=models,
         )
         if snapshot is not None:
             snapshot.session_window = (
@@ -4494,9 +4435,8 @@ def _month_bill(
         for raw_model, provider_hint, tool_value in models:
             provider = _model_provider(raw_model, provider_hint)
             result = PRICING_CATALOG.resolve(raw_model, provider)
-            if result.status != "known":
-                model = result.canonical_model or _canonical_model_name(raw_model)
-                unpriced.add((provider or tool_value or "unknown", model))
+            model = result.canonical_model or _canonical_model_name(raw_model)
+            unpriced.add((provider or tool_value or "unknown", model))
         summary, cost_split = _summarize_sessions(selected, [model for _provider, model in unpriced])
         summary["cost_split_usd"] = dict(zip(_COST_SPLIT_KEYS, cost_split))
         return membership, summary
