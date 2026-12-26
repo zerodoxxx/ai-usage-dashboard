@@ -328,6 +328,14 @@ def _event_timestamp(event: dict[str, Any], local_tz) -> datetime | None:
     return None
 
 
+def _price_time(session: Mapping[str, Any], event: Mapping[str, Any]) -> Any:
+    """Use the same fallback order as the normalized session pricer."""
+    return (
+        event.get("timestamp") or session.get("created_at") or session.get("start_time")
+        or session.get("end_time") or session.get("activity_at")
+    )
+
+
 def _event_cost(
     session: Mapping[str, Any],
     event: Mapping[str, Any],
@@ -340,7 +348,7 @@ def _event_cost(
     memo = event.get("_priced_cost")
     if memo is not None:
         catalog, version, cost_time, cost = memo
-        event_time = event.get("timestamp") or session.get("created_at") or session.get("start_time")
+        event_time = _price_time(session, event)
         if catalog is PRICING_CATALOG and version == catalog.version and (cost_time is None or cost_time == (event_time,)):
             return cost
     if event.get("reported_cost_usd") is not None:
@@ -376,7 +384,7 @@ def _event_cost(
         event_model,
         str(session.get("provider") or session.get("tool") or "") or None,
     )
-    event_ts = event.get("timestamp") or session.get("created_at") or session.get("start_time")
+    event_ts = _price_time(session, event)
     metadata = event.get("metadata") or {}
     codex = str(session.get("tool") or session.get("provider") or "").lower() == "codex"
     request_size = _single_request_input_tokens(metadata, _event_call_count(event)) if codex else None
@@ -415,9 +423,14 @@ def _event_cost(
 
 
 def _materialize_reported_call_events(session: UsageSession) -> None:
-    """Add deterministic zero-token events for authoritative call counts."""
+    """Account for missing calls only when there is some call detail.
+
+    An aggregate-only session already has a single authoritative set of
+    counters and a timestamp. Zero-token placeholders would hide those tokens
+    when a bounded filter selects events instead of the session.
+    """
     cost = session.cost
-    if cost is None or cost.source != "reported" or cost.reported_usd is None:
+    if not session.events or cost is None or cost.source != "reported" or cost.reported_usd is None:
         return
     represented_calls = sum(
         _event_call_count(event.to_legacy_dict())
@@ -1100,30 +1113,21 @@ def _finalize_token_bucket(row: dict[str, Any]) -> dict[str, Any]:
     return _round_cost_fields(row)
 
 
-def _add_token_metrics(
-    row: dict[str, Any],
-    uncached_input: int,
-    cached_input: int,
-    cache_write: int,
-    output: int,
-    reasoning_output: int,
-    total_tokens: int,
-    call_count: int,
-    cost: Mapping[str, float],
-) -> None:
-    """Add one usage point into a daily, hourly, or weekday-hour bucket."""
-    row["total_tokens"] += total_tokens
-    row["call_count"] += call_count
-    row["cost_cached_usd"] += float(cost.get("cost_cached_usd") or 0.0)
+def _add_token_metrics(row: dict[str, Any], point: Mapping[str, Any]) -> None:
+    """Add a priced contribution to a daily, hourly, or weekday-hour bucket."""
+    cost = point["cost"]
+    row["total_tokens"] += point["total_tokens"]
+    row["call_count"] += point["call_count"]
+    row["cost_cached_usd"] += cost["cost_cached_usd"]
     if "uncached_input" in row:
-        row["uncached_input"] += uncached_input
-        row["cached_input"] += cached_input
-        row["cache_write"] += cache_write
-        row["total_input"] += uncached_input + cached_input + cache_write
-        row["output"] += output
-        row["reasoning_output"] += reasoning_output
-        row["cost_uncached_usd"] += float(cost.get("cost_uncached_usd") or 0.0)
-        row["savings_usd"] += float(cost.get("savings_usd") or 0.0)
+        row["uncached_input"] += point["uncached_input"]
+        row["cached_input"] += point["cached_input"]
+        row["cache_write"] += point["cache_write"]
+        row["total_input"] += point["uncached_input"] + point["cached_input"] + point["cache_write"]
+        row["output"] += point["output"]
+        row["reasoning_output"] += point["reasoning_output"]
+        row["cost_uncached_usd"] += cost["cost_uncached_usd"]
+        row["savings_usd"] += cost["savings_usd"]
 
 
 def _local_calendar_date(value: datetime, local_tz) -> date:
@@ -1284,87 +1288,70 @@ def _add_model_metadata(
         model["tool"] = "all"
 
 
-def _session_model_contributions(
-    session: Mapping[str, Any],
-) -> list[dict[str, Any]]:
-    """Split one session into model-specific usage and cost contributions."""
+_CONTRIBUTION_COUNTERS = (
+    "uncached_input", "cached_input", "cache_write", "output", "reasoning_output", "total_tokens", "call_count",
+)
+_CONTRIBUTION_COSTS = ("cost_cached_usd", "cost_uncached_usd", "savings_usd")
+
+
+def _session_model_contributions(session: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
+    """Stream each priced call once, followed by any unrepresented session usage."""
+    remaining = {key: _as_int(session.get(key)) for key in _CONTRIBUTION_COUNTERS}
+    represented_cost = dict.fromkeys(_CONTRIBUTION_COSTS, 0.0)
     raw_events = session.get("usage_events")
-    events = [event for event in raw_events if isinstance(event, dict)] if isinstance(raw_events, _EVENT_SEQUENCES) else []
-    contributions: list[dict[str, Any]] = []
+    has_events = False
+    if isinstance(raw_events, _EVENT_SEQUENCES):
+        for event in raw_events:
+            if not isinstance(event, dict):
+                continue
+            has_events = True
+            uncached, cached, writes, output, reasoning, total = _event_metrics(event)
+            calls = _event_call_count(event)
+            cost = _event_cost(session, event, uncached, cached, output, writes)
+            point = {
+                "model": str(event.get("model") or session.get("model") or "unknown"),
+                "uncached_input": uncached, "cached_input": cached, "cache_write": writes,
+                "output": output, "reasoning_output": reasoning, "total_tokens": total,
+                "call_count": calls, "cost": cost, "_event": event,
+            }
+            for key in _CONTRIBUTION_COUNTERS:
+                remaining[key] -= point[key]
+            for key in _CONTRIBUTION_COSTS:
+                represented_cost[key] += cost[key]
+            yield point
 
-    if not events:
-        uncached = _as_int(session.get("uncached_input"))
-        cached = _as_int(session.get("cached_input"))
-        cache_write = _as_int(session.get("cache_write"))
-        output = _as_int(session.get("output"))
-        reasoning = _as_int(session.get("reasoning_output"))
-        return [{
+    # Some sources report a total with only partial event detail. An
+    # eventless session is the same case with nothing yet represented.
+    if not has_events or any(value > 0 for value in remaining.values()):
+        yield {
             "model": str(session.get("model") or "unknown"),
-            "uncached_input": uncached,
-            "cached_input": cached,
-            "cache_write": cache_write,
-            "output": output,
-            "reasoning_output": reasoning,
-            "total_tokens": _as_int(session.get("total_tokens")),
-            "call_count": _as_int(session.get("call_count")),
+            **{key: max(0, value) for key, value in remaining.items()},
             "cost": {
-                "cost_cached_usd": float(session.get("cost_cached_usd") or 0.0),
-                "cost_uncached_usd": float(session.get("cost_uncached_usd") or 0.0),
-                "savings_usd": float(session.get("savings_usd") or 0.0),
+                **{key: float(session.get(key) or 0.0) - represented_cost[key] for key in _CONTRIBUTION_COSTS},
                 "reported": session.get("reported_cost_usd") is not None,
             },
-        }]
-
-    for event in events:
-        uncached, cached, cache_write, output, reasoning, total = _event_metrics(event)
-        contributions.append({
-            "model": str(event.get("model") or session.get("model") or "unknown"),
-            "uncached_input": uncached,
-            "cached_input": cached,
-            "cache_write": cache_write,
-            "output": output,
-            "reasoning_output": reasoning,
-            "total_tokens": total,
-            "call_count": _event_call_count(event),
-            "cost": _event_cost(session, event, uncached, cached, output, cache_write),
-            "_tier": (event.get("metadata") or {}).get("service_tier"),
-            "_request_input_tokens": _single_request_input_tokens(event.get("metadata"), _event_call_count(event)),
-            "_timestamp": event.get("timestamp") or session.get("created_at") or session.get("start_time"),
-            "timing": _event_timing(session, event),
-            "ttft": _event_ttft(session, event),
-        })
-
-    event_calls = sum(contribution["call_count"] for contribution in contributions)
-    residual_uncached = max(0, _as_int(session.get("uncached_input")) - sum(c["uncached_input"] for c in contributions))
-    residual_cached = max(0, _as_int(session.get("cached_input")) - sum(c["cached_input"] for c in contributions))
-    residual_cache_write = max(0, _as_int(session.get("cache_write")) - sum(c["cache_write"] for c in contributions))
-    residual_output = max(0, _as_int(session.get("output")) - sum(c["output"] for c in contributions))
-    residual_reasoning = max(0, _as_int(session.get("reasoning_output")) - sum(c["reasoning_output"] for c in contributions))
-    residual_total = max(0, _as_int(session.get("total_tokens")) - sum(c["total_tokens"] for c in contributions))
-    residual_calls = max(0, _as_int(session.get("call_count")) - event_calls)
-    if any((residual_uncached, residual_cached, residual_cache_write, residual_output,
-            residual_reasoning, residual_total, residual_calls)):
-        event_cost = {
-            key: sum(float(contribution["cost"].get(key) or 0.0) for contribution in contributions)
-            for key in ("cost_cached_usd", "cost_uncached_usd", "savings_usd")
         }
-        contributions.append({
-            "model": str(session.get("model") or "unknown"),
-            "uncached_input": residual_uncached,
-            "cached_input": residual_cached,
-            "cache_write": residual_cache_write,
-            "output": residual_output,
-            "reasoning_output": residual_reasoning,
-            "total_tokens": residual_total,
-            "call_count": residual_calls,
-            "cost": {
-                "cost_cached_usd": float(session.get("cost_cached_usd") or 0.0) - event_cost["cost_cached_usd"],
-                "cost_uncached_usd": float(session.get("cost_uncached_usd") or 0.0) - event_cost["cost_uncached_usd"],
-                "savings_usd": float(session.get("savings_usd") or 0.0) - event_cost["savings_usd"],
-                "reported": session.get("reported_cost_usd") is not None,
-            },
-        })
-    return contributions
+
+
+def _contribution_time(
+    session: dict[str, Any], point: dict[str, Any], local_tz,
+) -> tuple[datetime | None, bool]:
+    """Return local activity time and whether it is precise enough for hourly charts."""
+    event = point.get("_event")
+    if event is not None:
+        when = _event_timestamp(event, local_tz) or _session_timestamp(session, local_tz)
+    elif session.get("usage_events"):
+        when = _session_timestamp(session, local_tz)
+    else:
+        when = _session_activity_time(session, local_tz)
+    if when is not None:
+        return when, True
+    # Legacy rows with a date prefix can contribute to a day, but not an hour.
+    try:
+        day = date.fromisoformat(_session_date(session, local_tz))
+    except ValueError:
+        return None, False
+    return datetime(day.year, day.month, day.day, tzinfo=local_tz), False
 
 
 def _event_timing(
@@ -1555,8 +1542,11 @@ def _blank_model_row(model_key: tuple[str, str], tool: str, provider: str) -> di
     }
 
 
-def _aggregate_models(sessions: list[dict[str, Any]], tool: str, *, include_tier_details: bool = False) -> list[dict[str, Any]]:
-    """Build canonical model rows using the model contributions from each session."""
+def _aggregate_models(
+    sessions: list[dict[str, Any]], tool: str, *, include_tier_details: bool = False,
+    record_point: Callable[[dict[str, Any], str, str, str, dict[str, Any]], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Aggregate model rows and optionally feed the same priced points to the calendar."""
     models_map: dict[tuple[str, str], dict[str, Any]] = {}
     model_tools: dict[tuple[str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
     model_statuses: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -1607,16 +1597,20 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str, *, include_tier
             calls = int(contribution["call_count"])
             tokens = int(contribution["total_tokens"])
             cached_cost = float(cost["cost_cached_usd"])
+            if record_point is not None:
+                record_point(session, session_key, tool_value, model["key"], contribution)
+            event = contribution.get("_event")
             if include_tier_details and "_codex_rate_details" in model:
                 details = model["_codex_rate_details"]
                 buckets = (uncached_input, cached_input, cache_write, int(contribution["output"]))
                 weight = sum(buckets)
-                tier = contribution.get("_tier")
-                timestamp = contribution.get("_timestamp")
+                metadata = (event or {}).get("metadata") or {}
+                tier = metadata.get("service_tier")
+                timestamp = _price_time(session, event) if event is not None else None
                 multiplier = codex_tier_multiplier(model_key[1], tier, timestamp)
                 resolved_at_time = PRICING_CATALOG.resolve(raw_model, contribution_provider, timestamp=timestamp)
                 rates = resolved_at_time.rates
-                request_size = contribution.get("_request_input_tokens")
+                request_size = _single_request_input_tokens(metadata, calls)
                 if (rates is not None and tool_value == "codex"
                         and type(request_size) is int and request_size >= 0):
                     rates = codex_context_rates(model_key[1], rates, request_size)
@@ -1656,14 +1650,14 @@ def _aggregate_models(sessions: list[dict[str, Any]], tool: str, *, include_tier
             model_cost_sources[model_key].add(contribution_cost_source)
             model_statuses[model_key].add(cost.get("pricing_status", resolved.status))
             model_token_sources[model_key].add(session_token_source)
-            timing = contribution.get("timing")
+            timing = _event_timing(session, event) if event is not None else None
             if timing is not None:
                 timed_output, duration = timing
                 model["tps_calls"] += 1
                 model["tps_output_tokens"] += timed_output
                 model["tps_duration_seconds"] += duration
                 model_tps_samples[model_key].append(timed_output / duration)
-            ttft = contribution.get("ttft")
+            ttft = _event_ttft(session, event) if event is not None else None
             if ttft is not None:
                 seconds, kind = ttft
                 model_ttft_samples[model_key].append(seconds)
@@ -1807,8 +1801,6 @@ def _aggregate_usage_history(
     local_tz = reference_now.tzinfo
     sessions_combined = [s for s in sessions if isinstance(s, dict)]
     sessions_combined.sort(key=_session_response_sort_key, reverse=True)
-    models_list = _aggregate_models(sessions_combined, tool)
-    model_key_cache = {}
 
     timeline_map: dict[str, dict[str, Any]] = defaultdict(_blank_day_row)
     model_days: dict[str, dict[str, dict[str, Any]]] = {}
@@ -1830,166 +1822,27 @@ def _aggregate_usage_history(
         return accepted
 
     def record_point(
-        when: datetime,
-        session_key: str,
-        uncached_input: int,
-        cached_input: int,
-        cache_write: int,
-        output: int,
-        reasoning_output: int,
-        total_tokens: int,
-        call_count: int,
-        cost: Mapping[str, float],
-        model_key: str,
-        session_tool: str,
+        session: dict[str, Any], session_key: str, session_tool: str, model_key: str, point: dict[str, Any],
     ) -> None:
-        if not is_plausible(when):
+        when, has_hour = _contribution_time(session, point, local_tz)
+        if when is None or not is_plausible(when):
             return
         date_key = when.date().isoformat()
-        day = timeline_map[date_key]
-        day["date"] = date_key
-        _add_token_metrics(
-            day,
-            uncached_input,
-            cached_input,
-            cache_write,
-            output,
-            reasoning_output,
-            total_tokens,
-            call_count,
-            cost,
-        )
+        _add_token_metrics(timeline_map[date_key], point)
         timeline_session_ids[date_key].add(session_key)
-        _add_series_day(model_days, model_key, date_key, total_tokens, call_count, cost, cached_input=cached_input)
-        _add_series_day(tool_days, session_tool, date_key, total_tokens, call_count, cost)
-
+        tokens, calls, cost = point["total_tokens"], point["call_count"], point["cost"]
+        _add_series_day(model_days, model_key, date_key, tokens, calls, cost, cached_input=point["cached_input"])
+        _add_series_day(tool_days, session_tool, date_key, tokens, calls, cost)
+        if not has_hour:
+            return
         hour = when.hour
-        weekday = when.weekday()
-        _add_token_metrics(
-            hourly_map[hour],
-            uncached_input,
-            cached_input,
-            cache_write,
-            output,
-            reasoning_output,
-            total_tokens,
-            call_count,
-            cost,
-        )
+        _add_token_metrics(hourly_map[hour], point)
         hourly_session_ids[hour].add(session_key)
-        weekday_key = (weekday, hour)
-        _add_token_metrics(
-            weekday_hour_map[weekday_key],
-            uncached_input,
-            cached_input,
-            cache_write,
-            output,
-            reasoning_output,
-            total_tokens,
-            call_count,
-            cost,
-        )
+        weekday_key = (when.weekday(), hour)
+        _add_token_metrics(weekday_hour_map[weekday_key], point)
         weekday_session_ids[weekday_key].add(session_key)
 
-    for session_index, session in enumerate(sessions_combined):
-        session_key = f"{session.get('tool', '')}:{session.get('id', f'session-{session_index}')}"
-        session_tool = str(session.get("tool") or (tool if tool != "all" else "")).strip()
-        event_rows: list[tuple[dict[str, Any], datetime]] = []
-        fallback_event_time = _session_timestamp(session, local_tz)
-        raw_events = session.get("usage_events")
-        if isinstance(raw_events, _EVENT_SEQUENCES):
-            for event in raw_events:
-                if not isinstance(event, dict):
-                    continue
-                event_time = _event_timestamp(event, local_tz)
-                if event_time is None and fallback_event_time is not None:
-                    event = dict(event)
-                    event["timestamp"] = fallback_event_time.isoformat()
-                    event_time = fallback_event_time
-                if event_time is not None:
-                    event_rows.append((event, event_time))
-
-        if event_rows:
-            for event, event_time in event_rows:
-                event_uncached, event_cached, event_cache_write, event_output, event_reasoning, event_total = _event_metrics(event)
-                event_cost = _event_cost(
-                    session,
-                    event,
-                    event_uncached,
-                    event_cached,
-                    event_output,
-                    event_cache_write,
-                )
-                record_point(
-                    event_time,
-                    session_key,
-                    event_uncached,
-                    event_cached,
-                    event_cache_write,
-                    event_output,
-                    event_reasoning,
-                    event_total,
-                    _event_call_count(event),
-                    event_cost,
-                    _usage_model_key(session, event, tool, model_key_cache),
-                    session_tool,
-                )
-            continue
-
-        activity_time = _session_activity_time(session, local_tz)
-        session_cost = {
-            "cost_cached_usd": float(session.get("cost_cached_usd") or 0.0),
-            "cost_uncached_usd": float(session.get("cost_uncached_usd") or 0.0),
-            "savings_usd": float(session.get("savings_usd") or 0.0),
-        }
-        if activity_time is not None:
-            record_point(
-                activity_time,
-                session_key,
-                _as_int(session.get("uncached_input")),
-                _as_int(session.get("cached_input")),
-                _as_int(session.get("cache_write")),
-                _as_int(session.get("output")),
-                _as_int(session.get("reasoning_output")),
-                _as_int(session.get("total_tokens")),
-                _as_int(session.get("call_count")),
-                session_cost,
-                _usage_model_key(session, {}, tool, model_key_cache),
-                session_tool,
-            )
-            continue
-
-        date_key = _session_date(session, local_tz)
-        if date_key == "unknown":
-            continue
-        try:
-            parsed_day = date.fromisoformat(date_key)
-            dated = datetime(parsed_day.year, parsed_day.month, parsed_day.day, tzinfo=local_tz)
-        except ValueError:
-            continue
-        if not is_plausible(dated):
-            continue
-        day = timeline_map[date_key]
-        day["date"] = date_key
-        _add_token_metrics(
-            day,
-            _as_int(session.get("uncached_input")),
-            _as_int(session.get("cached_input")),
-            _as_int(session.get("cache_write")),
-            _as_int(session.get("output")),
-            _as_int(session.get("reasoning_output")),
-            _as_int(session.get("total_tokens")),
-            _as_int(session.get("call_count")),
-            session_cost,
-        )
-        timeline_session_ids[date_key].add(session_key)
-        tokens = _as_int(session.get("total_tokens"))
-        calls = _as_int(session.get("call_count"))
-        _add_series_day(
-            model_days, _usage_model_key(session, {}, tool, model_key_cache), date_key, tokens, calls, session_cost,
-            cached_input=_as_int(session.get("cached_input")),
-        )
-        _add_series_day(tool_days, session_tool, date_key, tokens, calls, session_cost)
+    models_list = _aggregate_models(sessions_combined, tool, record_point=record_point)
 
     for date_key, day in timeline_map.items():
         day["date"] = date_key
@@ -2769,145 +2622,28 @@ def _build_heatmap_daily(
     session_ids: dict[str, set[str]] = defaultdict(set)
     model_keys = {}
 
-    def record_point(
-        when: datetime,
-        session_key: str,
-        uncached_input: int,
-        cached_input: int,
-        cache_write: int,
-        output: int,
-        reasoning_output: int,
-        total_tokens: int,
-        call_count: int,
-        cost: Mapping[str, float],
-        model_key: str,
-        session_tool: str,
-    ) -> None:
-        if not _is_plausible_usage_time(when, reference_now):
-            return
-        date_key = when.date().isoformat()
-        row = rows.get(date_key)
-        if row is None:
-            return
-        _add_token_metrics(
-            row,
-            uncached_input,
-            cached_input,
-            cache_write,
-            output,
-            reasoning_output,
-            total_tokens,
-            call_count,
-            cost,
-        )
-        session_ids[date_key].add(session_key)
-        if model_days is not None:
-            _add_series_day(model_days, model_key, date_key, total_tokens, call_count, cost, cached_input=cached_input)
-        if tool_days is not None:
-            _add_series_day(tool_days, session_tool, date_key, total_tokens, call_count, cost)
-        if model_index is not None:
-            _add_model_metadata(model_index, model_key, session_tool)
-
     for session_index, session in enumerate(sessions):
         bounds = session.get("_usage_bounds")
         if bounds is not None and (bounds[1].astimezone(local_tz).date() < start_day or bounds[0].astimezone(local_tz).date() > end_day):
             continue
-        session_key = f"{session.get('tool', '')}:{session.get('id', f'session-{session_index}')}"
+        session_key = f"{session.get('tool', '')}:{session.get('id', session_index)}"
         session_tool = str(session.get("tool") or (tool if tool != "all" else "")).strip()
-        event_rows: list[tuple[dict[str, Any], datetime]] = []
-        fallback_event_time = _session_timestamp(session, local_tz)
-        raw_events = session.get("usage_events")
-        if isinstance(raw_events, _EVENT_SEQUENCES):
-            for event in raw_events:
-                if not isinstance(event, dict):
-                    continue
-                event_time = _event_timestamp(event, local_tz)
-                if event_time is None and fallback_event_time is not None:
-                    event = dict(event)
-                    event["timestamp"] = fallback_event_time.isoformat()
-                    event_time = fallback_event_time
-                if event_time is not None:
-                    event_rows.append((event, event_time))
-
-        if event_rows:
-            for event, event_time in event_rows:
-                if (
-                    event_time.date() < start_day
-                    or event_time.date() > end_day
-                    or not _is_plausible_usage_time(event_time, reference_now)
-                ):
-                    continue
-                event_uncached, event_cached, event_cache_write, event_output, event_reasoning, event_total = _event_metrics(event)
-                event_cost = _event_cost(
-                    session,
-                    event,
-                    event_uncached,
-                    event_cached,
-                    event_output,
-                    event_cache_write,
-                )
-                record_point(
-                    event_time,
-                    session_key,
-                    event_uncached,
-                    event_cached,
-                    event_cache_write,
-                    event_output,
-                    event_reasoning,
-                    event_total,
-                    _event_call_count(event),
-                    event_cost,
-                    _usage_model_key(session, event, tool, model_keys),
-                    session_tool,
-                )
-            continue
-
-        activity_time = _session_activity_time(session, local_tz)
-        session_cost = {
-            "cost_cached_usd": float(session.get("cost_cached_usd") or 0.0),
-            "cost_uncached_usd": float(session.get("cost_uncached_usd") or 0.0),
-            "savings_usd": float(session.get("savings_usd") or 0.0),
-        }
-        if activity_time is not None:
-            record_point(
-                activity_time,
-                session_key,
-                _as_int(session.get("uncached_input")),
-                _as_int(session.get("cached_input")),
-                _as_int(session.get("cache_write")),
-                _as_int(session.get("output")),
-                _as_int(session.get("reasoning_output")),
-                _as_int(session.get("total_tokens")),
-                _as_int(session.get("call_count")),
-                session_cost,
-                _usage_model_key(session, {}, tool, model_keys),
-                session_tool,
-            )
-            continue
-
-        date_key = _session_date(session, local_tz)
-        if date_key == "unknown":
-            continue
-        try:
-            parsed_day = date.fromisoformat(date_key)
-            dated = datetime(parsed_day.year, parsed_day.month, parsed_day.day, tzinfo=local_tz)
-        except ValueError:
-            continue
-        if start_day <= parsed_day <= end_day:
-            record_point(
-                dated,
-                session_key,
-                _as_int(session.get("uncached_input")),
-                _as_int(session.get("cached_input")),
-                _as_int(session.get("cache_write")),
-                _as_int(session.get("output")),
-                _as_int(session.get("reasoning_output")),
-                _as_int(session.get("total_tokens")),
-                _as_int(session.get("call_count")),
-                session_cost,
-                _usage_model_key(session, {}, tool, model_keys),
-                session_tool,
-            )
+        for point in _session_model_contributions(session):
+            when, _ = _contribution_time(session, point, local_tz)
+            if when is None or not start_day <= when.date() <= end_day or not _is_plausible_usage_time(when, reference_now):
+                continue
+            date_key = when.date().isoformat()
+            _add_token_metrics(rows[date_key], point)
+            session_ids[date_key].add(session_key)
+            tokens, calls, cost = point["total_tokens"], point["call_count"], point["cost"]
+            if model_days is not None or model_index is not None:
+                model_key = _usage_model_key(session, point, tool, model_keys)
+                if model_days is not None:
+                    _add_series_day(model_days, model_key, date_key, tokens, calls, cost, cached_input=point["cached_input"])
+                if model_index is not None:
+                    _add_model_metadata(model_index, model_key, session_tool)
+            if tool_days is not None:
+                _add_series_day(tool_days, session_tool, date_key, tokens, calls, cost)
 
     for date_key, row in rows.items():
         row["session_count"] = len(session_ids.get(date_key, set()))
@@ -3428,7 +3164,7 @@ def _memoize_serialized_costs(
         if model not in time_dependent_models:
             provider = _model_provider(model, provider_hint)
             time_dependent_models[model] = PRICING_CATALOG.resolve(model, provider).pricing_tier is not None
-        event_time = row.get("timestamp") or serialized.get("created_at") or serialized.get("start_time")
+        event_time = _price_time(serialized, row)
         priced_time = event.timestamp or session.created_at or session.start_time or session.end_time or session.activity_at
         priced_time = priced_time.isoformat() if priced_time is not None else None
         time_dependent = time_dependent_models[model] or (
@@ -3484,7 +3220,7 @@ def _finalize_serialized_events(
                 (row, _event_call_count(row), _event_timing(serialized, row), _event_ttft(serialized, row))
                 for row in rows
             ),
-            fallback_time=serialized.get("created_at") or serialized.get("start_time"),
+            fallback_time=_price_time(serialized, {}),
         )
     except (OverflowError, TypeError, ValueError):
         # A row outside the packed columns stays a plain dict list.

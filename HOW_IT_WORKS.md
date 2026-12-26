@@ -137,7 +137,7 @@ The current-month comparison uses month-to-date and compares it with the previou
 
 Writers replace full session snapshots rather than adding cumulative totals as calls. Event timestamps let the aggregator count calls inside `month`, `30d`, `7d`, `24h`, and custom windows even when the conversation started earlier. AGY events contain per-call usage (recorded by agy, or the writer's per-response estimates for sessions with no recorded counts); they are not apportioned from one session total by character weights. Records without events fall back to session timestamps.
 
-Model totals use each event's model. Sessions using multiple models can show `mixed`. User-only AGY transcripts produce no model-response events or tokens. Preset rolling ranges use instants; calendar-month and custom boundaries use the local timezone, including daylight saving. Set `AI_USAGE_TIMEZONE` to override it.
+Model and calendar totals use the same stream of priced calls. A session with a reported charge and no call detail contributes its own counts and charge at the session timestamp. Model totals use each event's model. Sessions using multiple models can show `mixed`. User-only AGY transcripts produce no model-response events or tokens. Preset rolling ranges use instants; calendar-month and custom boundaries use the local timezone, including daylight saving. Set `AI_USAGE_TIMEZONE` to override it.
 
 **Time to first token.** The TTFT column shows the median in the selected range, with the sample count below it. Positive timings up to 300 seconds count, including calls below the Speed thresholds.
 
