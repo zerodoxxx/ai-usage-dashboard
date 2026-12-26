@@ -1164,6 +1164,23 @@ def test_owned_writer_resolves_and_writes_under_one_transaction(tmp_path, monkey
     assert owner_b.cost.total_usd == b.events[1].cost.total_usd
 
 
+def test_stale_claude_copy_cannot_change_another_session(tmp_path):
+    from src.usage_store import write_owned_usage_sessions
+
+    db = tmp_path / "usage.db"
+    original = _session("claude-code", "original", mtime=100, source_hash="first")
+    resumed = _session("claude-code", "resumed", mtime=300, source_hash="second")
+    resumed.events[0].event_id = "unique"
+    write_owned_usage_sessions("claude-code", [original, resumed], db)
+    # A slower hook read the copied response before it was corrected away.
+    stale = _session("claude-code", "resumed", mtime=200, source_hash="second", output_tokens=500)
+    stale.events[0].timestamp = datetime(2026, 9, 21, 10, 1, tzinfo=timezone.utc)
+    assert write_owned_usage_sessions("claude-code", [stale], db) == []
+    sessions = {session.id: session for session in read_usage_sessions("claude-code", db)}
+    assert sessions["original"].usage == original.usage
+    assert sessions["resumed"].usage == resumed.usage
+
+
 def test_stale_shared_backfill_keeps_newer_response_revision(tmp_path):
     from copy import deepcopy
 
