@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -145,6 +146,66 @@ def test_resumed_transcript_does_not_recount_events_owned_by_another_session(tmp
     assert by_id["sess-1"].usage.total_tokens == MAIN_TOTAL
     assert by_id["sess-2"].usage.total_tokens == 131
     assert sum(s.usage.total_tokens for s in by_id.values()) == MAIN_TOTAL + 131
+
+
+@pytest.mark.parametrize("import_order", ["backfill", "hooks", "reversed"])
+def test_completed_copy_updates_one_response_without_moving_other_work(tmp_path, import_order):
+    claude = tmp_path / "claude"
+    original = _write_transcript(claude / "projects/p/a.jsonl", [
+        _user("original", "2026-09-01T10:00:00Z", "First session"),
+        _assistant("original", "own-a", "2026-09-01T10:00:02Z", out=10),
+        _assistant("original", "shared", "2026-09-01T10:00:05Z", out=5),
+    ])
+    resumed = _write_transcript(claude / "projects/p/b.jsonl", [
+        _user("resumed", "2026-09-01T10:00:00Z", "Second session"),
+        _assistant("resumed", "shared", "2026-09-01T10:00:06Z", out=50),
+        _assistant("resumed", "own-b", "2026-09-01T10:01:05Z", out=20),
+    ])
+    db = tmp_path / "usage.db"
+
+    def hook(path):
+        writer.process_hook_payload({"hook_event_name": "Stop", "transcript_path": str(path)}, db_path=db)
+
+    def check():
+        by_id = {s.id: s for s in read_usage_sessions(PROVIDER, db)}
+        owner = "resumed" if import_order == "reversed" else "original"
+        assert sum(s.usage.total_tokens for s in by_id.values()) == 140 + 180 + 150
+        assert sum(s.call_count for s in by_id.values()) == 3
+        assert {s.id: s.title for s in by_id.values()} == {
+            "original": "First session", "resumed": "Second session",
+        }
+        assert {e.event_id: (s.id, e.usage.output_tokens) for s in by_id.values() for e in s.events} == {
+            "shared": (owner, 50), "own-a": ("original", 10), "own-b": ("resumed", 20),
+        }
+        assert all(s.cost.total_usd == sum(e.cost.total_usd for e in s.events) for s in by_id.values())
+
+    if import_order == "backfill":
+        writer.backfill_claude_usage(claude_dir=claude, db_path=db)
+    else:
+        for path in ((original, resumed) if import_order == "hooks" else (resumed, original)):
+            hook(path)
+    check()
+    # A later hook may parse the unchanged earlier observation again.
+    hook(original)
+    check()
+    writer.backfill_claude_usage(claude_dir=claude, db_path=db)
+    check()
+
+
+def test_copied_response_accepts_same_timestamp_correction_from_its_source(tmp_path):
+    db = tmp_path / "usage.db"
+    original = _write_transcript(tmp_path / "projects/p/a.jsonl", [
+        _assistant("original", "shared", "2026-09-01T10:00:05Z", out=5),
+    ])
+    writer.process_hook_payload({"hook_event_name": "Stop", "transcript_path": str(original)}, db_path=db)
+    for revision, output in enumerate((50, 30), start=1):
+        resumed = _write_transcript(tmp_path / "projects/p/b.jsonl", [
+            _assistant("resumed", "shared", "2026-09-01T10:00:06Z", out=output),
+        ])
+        os.utime(resumed, (revision, revision))
+        writer.process_hook_payload({"hook_event_name": "Stop", "transcript_path": str(resumed)}, db_path=db)
+        [session] = read_usage_sessions(PROVIDER, db)
+        assert (session.id, session.call_count, session.usage.output_tokens) == ("original", 1, output)
 
 
 @pytest.mark.parametrize(

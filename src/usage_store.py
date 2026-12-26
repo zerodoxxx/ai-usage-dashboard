@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Collection, Iterable, Iterator
 from urllib.parse import quote
 
-from src.parsers.contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession
+from src.parsers.contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession, _timestamp
 
 DB_PATH_ENV_VAR = "AI_USAGE_DB_PATH"
 DEFAULT_DB_RELATIVE_PATH = Path(".local") / "share" / "ai-usage" / "usage.db"
@@ -1491,9 +1491,7 @@ def _source_manifest(metadata: dict[str, Any]) -> dict[str, dict[str, int]]:
     return manifest
 
 
-def _revision_tuple(value: dict[str, int] | None) -> tuple[int, int, int] | None:
-    if value is None:
-        return None
+def _revision_tuple(value: dict[str, int]) -> tuple[int, int, int]:
     return (
         value["capture_mtime_ns"],
         value["capture_ctime_ns"],
@@ -1539,11 +1537,16 @@ def _deduplicate_responses(
     of the event captured from the newest transcript revision.
     """
     def rank(event: UsageEvent) -> tuple[int, int, int]:
-        found = [
-            r for source in _event_sources(event)
-            if (r := _revision_tuple((revisions or {}).get(source))) is not None
-        ]
-        return max(found) if found else (-1, -1, -1)
+        # The other sources may only have seen an earlier streaming block.
+        # Their file mtimes cannot establish the revision of the winning block.
+        source = _source_hash(event.metadata.get("capture_source_hash"))
+        if source and revisions and source in revisions:
+            return _revision_tuple(revisions[source])
+        return max(
+            (_revision_tuple(revisions[source]) for source in _event_sources(event)
+             if revisions and source in revisions),
+            default=(-1, -1, -1),
+        )
 
     result: list[UsageEvent] = []
     positions: dict[str, int] = {}
@@ -1723,12 +1726,24 @@ def _time_bound(values: list[datetime | None], *, latest: bool) -> datetime | No
     return max(present) if latest else min(present)
 
 
+def _current_sources(
+    incoming: dict[str, dict[str, int]], stored: dict[str, dict[str, int]],
+) -> dict[str, dict[str, int]]:
+    """Reject stale transcript fragments before they can update any session."""
+    return {
+        source: revision for source, revision in incoming.items()
+        if source not in stored or _revision_tuple(revision) >= _revision_tuple(stored[source])
+    }
+
+
 def _merge_capture_snapshots(
     connection: sqlite3.Connection,
     provider: str,
     stored_id: str,
     incoming: UsageSession,
     stored_sources: dict[str, dict[str, int]],
+    *,
+    copied_responses: bool = False,
 ) -> UsageSession | None:
     """Replace only the source fragments revised by an incoming snapshot."""
     incoming_metadata = dict(incoming.metadata or {})
@@ -1746,13 +1761,7 @@ def _merge_capture_snapshots(
     old_session = _stored_session(connection, provider, stored_id)
     if old_session is None:
         return None
-    accepted_sources: dict[str, dict[str, int]] = {}
-    for source_hash, revision in incoming_sources.items():
-        old_revision = _revision_tuple(stored_sources.get(source_hash))
-        new_revision = _revision_tuple(revision)
-        if old_revision is not None and new_revision is not None and new_revision < old_revision:
-            continue
-        accepted_sources[source_hash] = revision
+    accepted_sources = _current_sources(incoming_sources, stored_sources)
     if not accepted_sources:
         return None
 
@@ -1761,7 +1770,9 @@ def _merge_capture_snapshots(
         event_sources = _event_sources(event)
         if not event_sources and len(stored_sources) == 1:
             event_sources = set(stored_sources)
-        remaining = event_sources - accepted_sources.keys()
+        # A resumed transcript can finish an earlier session's response,
+        # but it cannot tell us which other responses that session removed.
+        remaining = event_sources if copied_responses else event_sources - accepted_sources.keys()
         if remaining or not event_sources:
             _set_event_sources(event, remaining)
             events.append(event)
@@ -1849,13 +1860,17 @@ def _fold_antigravity_id(connection: sqlite3.Connection, session_id: str) -> Non
         )
 
 
-def _upsert_session(connection: sqlite3.Connection, provider: str, session: UsageSession) -> bool:
+def _upsert_session(
+    connection: sqlite3.Connection, provider: str, session: UsageSession, *, copied_responses: bool = False,
+) -> bool:
     session = _prepare_capture_session(session)
     values = _session_row(provider, session)
     existing = connection.execute(
         "SELECT metadata_json, call_count, total_tokens FROM sessions WHERE session_id = ? AND provider = ?",
         (values[0], provider),
     ).fetchone()
+    if copied_responses and existing is None:
+        return False
     if existing is not None:
         stored_metadata = _decode_metadata(existing["metadata_json"])
         incoming_metadata = dict(session.metadata or {})
@@ -1884,6 +1899,12 @@ def _upsert_session(connection: sqlite3.Connection, provider: str, session: Usag
                 replace_snapshot = True
         stored_sources = {} if replace_snapshot else _source_manifest(stored_metadata)
         incoming_sources = _source_manifest(incoming_metadata)
+        if copied_responses:
+            # A fragment must never replace an unrevisioned legacy snapshot.
+            if not stored_sources or not incoming_sources:
+                return False
+            if all(stored_sources.get(key) == revision for key, revision in incoming_sources.items()):
+                return False
         if replace_snapshot:
             stored_source = None
         stored_revision = _capture_revision(stored_metadata)
@@ -1900,6 +1921,7 @@ def _upsert_session(connection: sqlite3.Connection, provider: str, session: Usag
                 values[0],
                 session,
                 stored_sources,
+                copied_responses=copied_responses,
             )
             if merged_session is None:
                 return False
@@ -2046,22 +2068,55 @@ def _owned_snapshot(
 ) -> UsageSession | None:
     """Resolve response ownership while holding the snapshot writer's lock."""
     wanted = sorted({identity for event in session.events if (identity := _response_identity(event))})
-    owners: dict[str, str] = {}
+    stored_id = _namespaced_id(provider, session.id)
+    owners: dict[str, sqlite3.Row] = {}
     for offset in range(0, len(wanted), 500):
         batch = wanted[offset:offset + 500]
         marks = ",".join("?" for _ in batch)
         for row in connection.execute(
-            f"SELECT event_id, session_id FROM token_events WHERE provider=? AND event_id IN ({marks})",
-            (provider, *batch),
+            f"SELECT event_id, session_id, timestamp, timestamp_missing, metadata_json FROM token_events "
+            f"WHERE provider=? AND event_id IN ({marks}) AND session_id != ?",
+            (provider, *batch, stored_id),
         ):
-            owners.setdefault(str(row["event_id"]), str(row["session_id"]))
-    stored_id = _namespaced_id(provider, session.id)
-    kept = [event for event in session.events if owners.get(_response_identity(event), stored_id) == stored_id]
-    if len(kept) == len(session.events):
+            owners.setdefault(str(row["event_id"]), row)
+    if not owners:
         return session
-    if not kept and connection.execute(
-        "SELECT 1 FROM sessions WHERE provider=? AND session_id=?", (provider, stored_id),
-    ).fetchone() is None:
+
+    kept: list[UsageEvent] = []
+    updates: dict[str, list[UsageEvent]] = {}
+    for event in session.events:
+        identity = _response_identity(event)
+        owner = owners.get(identity) if identity else None
+        if owner is None:
+            kept.append(event)
+        elif provider == "claude-code" and event.timestamp is not None:
+            # Claude records cumulative usage for each message. The first
+            # session keeps ownership, even if a later copy finishes the call.
+            previous = None if owner["timestamp_missing"] else _timestamp(owner["timestamp"])
+            if previous is None or event.timestamp > previous or (
+                event.timestamp == previous
+                and _decode_metadata(owner["metadata_json"]).get("capture_source_hash") in _event_sources(event)
+            ):
+                updates.setdefault(owner["session_id"], []).append(event)
+
+    existing = connection.execute(
+        "SELECT metadata_json FROM sessions WHERE provider=? AND session_id=?", (provider, stored_id),
+    ).fetchone()
+    if updates:
+        stored = _source_manifest(_decode_metadata(existing["metadata_json"])) if existing else {}
+        sources = _current_sources(_source_manifest(session.metadata), stored)
+        for owner_id, events in updates.items():
+            observed_sources = {source for event in events for source in _event_sources(event)}
+            current = {key: sources[key] for key in observed_sources if key in sources}
+            if not current:
+                continue
+            fragment = UsageSession(
+                id=_original_id(provider, owner_id), tool=provider,
+                events=[event for event in events if _event_sources(event).intersection(current)],
+                metadata={"capture_sources": current},
+            )
+            _upsert_session(connection, provider, fragment, copied_responses=True)
+    if not kept and existing is None:
         return None
     return replace(
         session, events=kept, usage=_sum_event_usage(kept),
@@ -2088,7 +2143,8 @@ def write_owned_usage_sessions(
 ) -> list[UsageSession]:
     """Claim response IDs and write snapshots in one BEGIN IMMEDIATE transaction.
 
-    Existing owners keep copied responses. Earlier snapshots in this batch
+    Existing owners keep copied responses, including later Claude usage
+    observations for the same message. Earlier snapshots in this batch
     claim unowned responses before later snapshots can see them. Return the
     accepted incoming snapshots after filtering, for capture counts.
     """

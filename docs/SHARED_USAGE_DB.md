@@ -49,6 +49,8 @@ sessions = read_usage_sessions("claude-code")
 
 Writes replace full `UsageSession` snapshots and their event lists atomically; they are not token deltas. Replaying a snapshot cannot add the same session twice, and a shorter corrected snapshot removes old tail events. Stable event IDs support deduplication. Codex/Claude capture revisions prevent an older parse from replacing a newer snapshot; Claude additionally claims response ownership to avoid counting copied history twice.
 
+The first session to record a Claude response ID keeps that response. A resumed transcript can supply a later cumulative usage record for the same ID without moving the response to the resumed session. A newer revision of the winning transcript can also correct a count at the same response timestamp. These updates require transcript revisions on both sides. An unrevisioned legacy session cannot be replaced from a copied fragment.
+
 For AGY the store ranks snapshots by `token_origin`: `agy-conversation-db` above `agy-transcript-json` above none. A lower-ranked snapshot never replaces a higher-ranked one, and a snapshot with fewer calls, or the same number of calls with fewer total tokens, never replaces a real one of the same rank, because agy may prune old conversation databases. Replays are idempotent. To correct an overcounted session, restore a backup or delete its rows and re-run the AGY backfill; see the recovery steps and SQL in [How it works](../HOW_IT_WORKS.md#antigravity-agy).
 
 Capture state records backfill completion, not hook configuration or approval. Dashboard reads do not require `enabled=1`.
