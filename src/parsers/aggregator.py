@@ -3869,10 +3869,20 @@ def _read_priced_sessions(
     signature: tuple[Any, ...] | None = None,
     month_plan: _MonthCachePlan | None = None,
 ) -> list[dict[str, Any]]:
+    from src.usage_store import _usage_read_batch
+
     if incremental:
-        sessions = _read_priced_sessions_incremental(
-            sources, coverage_start=coverage_start, signature=signature, month_plan=month_plan,
-        )
+        with _usage_read_batch():
+            sessions = _read_priced_sessions_incremental(
+                sources, coverage_start=coverage_start, signature=signature, month_plan=month_plan,
+            )
+        if sessions is None and signature is not None and _store_signature(sources) != signature:
+            # Isolated workers cannot share an SQLite connection. If a write
+            # invalidated their results, retry once in a new serial snapshot.
+            with _usage_read_batch():
+                sessions = _read_priced_sessions_incremental(
+                    sources, coverage_start=coverage_start, allow_parallel=False,
+                )
         if sessions is not None:
             if achieved_coverage is not None:
                 achieved_coverage.append(coverage_start)
@@ -3880,15 +3890,16 @@ def _read_priced_sessions(
     extracted_sessions: list[UsageSession] = []
     # SQLite reads are faster sequentially on the real store (564ms vs 684ms
     # threaded); avoid thread contention and preserve source ordering.
-    for source in sources:
-        extracted = source.extract_sessions(roots.get(normalize_source_key(source.key)))
-        for session in extracted:
-            if not isinstance(session, UsageSession):
-                raise TypeError(
-                    "Usage sources must return UsageSession instances; "
-                    f"received {type(session).__name__}."
-                )
-            extracted_sessions.append(session)
+    with _usage_read_batch():
+        for source in sources:
+            extracted = source.extract_sessions(roots.get(normalize_source_key(source.key)))
+            for session in extracted:
+                if not isinstance(session, UsageSession):
+                    raise TypeError(
+                        "Usage sources must return UsageSession instances; "
+                        f"received {type(session).__name__}."
+                    )
+                extracted_sessions.append(session)
 
     merged_sessions = _merge_usage_sessions(extracted_sessions)
     used_models: set[tuple[str | None, str]] = set()
@@ -4004,6 +4015,7 @@ def _read_priced_sessions_incremental(
     coverage_start: datetime | None = None,
     signature: tuple[Any, ...] | None = None,
     month_plan: _MonthCachePlan | None = None,
+    allow_parallel: bool = True,
 ) -> list[dict[str, Any]] | None:
     """Serialize only sessions whose store marker or pricing context changed.
 
@@ -4177,6 +4189,11 @@ def _read_priced_sessions_incremental(
                 fingerprints.update((key, entry.usage_fingerprint) for key, entry in restored.items())
                 stale = [(key, stored_id) for key, stored_id in stale if key not in restored]
 
+    # Entries reused by revision must match the transaction pinned by
+    # the first marker query. Subsequent serial reads share that transaction.
+    if entries and _store_signature(sources) != signature:
+        return None
+
     def price_chunk(source: StoreUsageSource, chunk: list[tuple[_SessionEntryKey, str]]) -> bool:
         fetched = _fetch_stale_sessions(source, chunk)
         if fetched is None:
@@ -4215,11 +4232,13 @@ def _read_priced_sessions_incremental(
                 tasks.append((source, pinned, chunk))
         context = _session_entry_context()
         rows = None
-        if (all_models_loaded and len(tasks) >= _PARALLEL_MIN_CHUNKS
+        if (allow_parallel and all_models_loaded and len(tasks) >= _PARALLEL_MIN_CHUNKS
                 and all(source in _BUILTIN_STORE_SOURCES for source, _, _ in tasks)
                 and sum(markers[key][1] for key, _ in pending) >= _PARALLEL_MIN_EVENTS):
             rows = _parallel_price_chunks([(pinned, chunk) for _, pinned, chunk in tasks], context)
-        if rows is not None and _session_entry_context() == context and _store_signature(sources) == signature:
+        if rows is not None and _store_signature(sources) != signature:
+            return False
+        if rows is not None and _session_entry_context() == context:
             apply_used_model_rates({model for _, _, used, _, _ in rows for model in used})
             if _session_entry_context() == context:
                 for key, serialized, used, sort_key, fingerprint in rows:
@@ -4257,10 +4276,6 @@ def _read_priced_sessions_incremental(
             return None
 
     stable_store = _store_signature(sources) == signature
-    if not stable_store and (restored or needs_validation):
-        # The fingerprints and display rows were read separately from the
-        # marker query. Fall back if a concurrent write could have changed them.
-        return None
     if stable_store and _session_entry_context() == ctx_applied:
         for source, db_path, all_keys, _recent_keys in plans:
             prefix = (db_path, source.key)
