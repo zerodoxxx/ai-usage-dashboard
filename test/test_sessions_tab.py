@@ -168,6 +168,24 @@ async function run(scenario) {
   const respond = async (index, page) => { sessionCalls[index].pending.resolve(page); await flush(); };
   const steps = {};
 
+  if (scenario === 'search-debounce') {
+    usageScript.push(ok('A', '"A"'));
+    sandbox.ready();
+    await flush();
+    listeners['tab-sessions:click']();
+    typeSearch('new');
+    // A response can arrive after typing and before the debounce timer fires.
+    await respond(0, makePage('obsolete', 0));
+    steps.beforeDelay = renderedPages.map((page) => page.marker);
+    await fireSearchTimer();
+    await respond(1, makePage('matching', 0));
+    steps.final = renderedPages.at(-1);
+    typeSearch('other');
+    steps.pending = elementsById['sessions-table-body'].innerHTML;
+    steps.pagerHidden = elementsById['sessions-pager'].hidden;
+    return steps;
+  }
+
   if (scenario === 'init-failure') {
     // The first usage request fails, so no dashboard query is applied yet.
     usageScript.push(new Error('server down'));
@@ -504,6 +522,18 @@ def test_search_is_debounced_server_side_and_resets_to_the_first_page() -> None:
     assert steps["search"]["params"]["q"] == "claude"
     assert steps["search"]["params"]["offset"] == 0
     assert steps["searchRendered"] == {"marker": "S", "searchQuery": "claude"}
+
+
+def test_search_invalidates_older_results_before_debounce() -> None:
+    steps = _run_harness("search-debounce")
+    assert steps["beforeDelay"] == []
+    assert steps["final"] == {"marker": "matching", "searchQuery": "new"}
+
+
+def test_search_clears_rows_and_pager_from_previous_query() -> None:
+    steps = _run_harness("search-debounce")
+    assert "Loading sessions" in steps["pending"]
+    assert steps["pagerHidden"] is True
 
 
 def test_superseded_search_response_is_not_committed() -> None:

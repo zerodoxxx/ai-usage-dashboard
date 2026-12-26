@@ -2271,7 +2271,61 @@ async function scenarioStaleComparisonDroppedAfterPollCommitsNewerBill() {
   assert.doesNotMatch(h.elements['top-sessions-table-body'].innerHTML, /Superseded session data/);
 }
 
+async function scenarioFailedRangeRestoresBill() {
+  const h = createHarness();
+  await h.start();
+  h.fetchCalls[0].resolveJson(makeBillPayload());
+  await h.flushMicrotasks();
+  h.selectRange('7d');
+  assert.equal(h.fetchCalls[1].aborted, true);
+  h.fetchCalls[2].reject(new Error('offline'));
+  await h.flushMicrotasks();
+  assert.equal(h.elements['time-range-select'].value, 'month');
+  assert.equal(h.toasts.at(-1).type, 'error');
+  // The failed switch cancelled the calendar. It must resume for the visible bill.
+  assert.match(h.fetchCalls[3].url, /time_range=month/);
+  h.fetchCalls[3].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.openTab(1);
+  assert.match(h.fetchCalls.at(-1).url, /usage\/sessions\?.*time_range=month/);
+}
+
+async function scenarioFailedChangesRestoreCustomFilters() {
+  const h = createHarness();
+  await h.start();
+  h.fetchCalls[0].resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  h.selectRange('custom');
+  h.elements['custom-start-date'].value = '2026-09-12';
+  h.elements['custom-end-date'].value = '2026-09-15';
+  h.elements['custom-range-apply'].fire('click');
+  h.fetchCalls.at(-1).resolveJson(makeUsagePayload({ time_range: 'custom' }));
+  await h.flushMicrotasks();
+
+  h.selectTool(1);
+  h.fetchCalls.at(-1).resolveHttpError();
+  await h.flushMicrotasks();
+  assert.deepEqual(h.radios.map((r) => r.getAttribute('aria-checked')), ['true', 'false', 'false']);
+  assert.deepEqual(h.radios.map((r) => r.tabIndex), [0, -1, -1]);
+  h.elements['custom-range-edit'].fire('click');
+  h.elements['custom-start-date'].value = '2026-09-13';
+  h.elements['custom-range-apply'].fire('click');
+  h.fetchCalls.at(-1).resolveHttpError();
+  await h.flushMicrotasks();
+  h.selectRange('24h');
+  h.fetchCalls.at(-1).resolveHttpError();
+  await h.flushMicrotasks();
+  assert.equal(h.elements['time-range-select'].value, 'custom');
+  assert.equal(h.elements['custom-range-edit'].hidden, false);
+  h.manualRefresh();
+  const params = new URL(h.fetchCalls.at(-1).url, 'http://localhost').searchParams;
+  assert.deepEqual(['tool', 'time_range', 'start', 'end'].map((key) => params.get(key)),
+    ['all', 'custom', '2026-09-12', '2026-09-15']);
+}
+
 const scenarios = {
+  failedRangeRestoresBill: scenarioFailedRangeRestoresBill,
+  failedChangesRestoreCustomFilters: scenarioFailedChangesRestoreCustomFilters,
   billInsightsPricingCloseOnly: scenarioBillInsightsPricingCloseOnly,
   billInsightsPricingAfterClose: scenarioBillInsightsPricingAfterClose,
   billInsightsDetailsFirst: scenarioBillInsightsDetailsFirst,
@@ -2336,6 +2390,8 @@ scenarios[scenario]().then(
 @pytest.mark.parametrize(
     "scenario",
     [
+        "failedRangeRestoresBill",
+        "failedChangesRestoreCustomFilters",
         "billInsightsPricingCloseOnly",
         "billInsightsPricingAfterClose",
         "billInsightsDetailsFirst",
