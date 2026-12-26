@@ -673,10 +673,10 @@ def test_current_comparison_models_reused_until_window_membership_changes(
     original = aggregator._aggregate_models
     comparisons = []
 
-    def count_comparison_models(sessions, selected_tool, *, include_tier_details=False):
+    def count_comparison_models(sessions, selected_tool, *, include_tier_details=False, **kwargs):
         if include_tier_details:
             comparisons.append(tuple(session["id"] for session in sessions))
-        return original(sessions, selected_tool, include_tier_details=include_tier_details)
+        return original(sessions, selected_tool, include_tier_details=include_tier_details, **kwargs)
 
     monkeypatch.setattr(aggregator, "_aggregate_models", count_comparison_models)
     aggregator.get_tool_usage(tool, time_range="7d", now=now, defer=("comparison",))
