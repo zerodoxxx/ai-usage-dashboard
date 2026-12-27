@@ -2370,14 +2370,12 @@ async function scenarioFailedChangesRestoreCustomFilters() {
 }
 
 
-async function startLanding(options = {}) {
-  const h = createHarness({ useBillView: true, realLanding: true, ...options });
-  await h.start();
+function makeLandingBill() {
   const payload = makeUsagePayload();
   const modelName = 'claude-haiku-4-5';
   const key = `claude|${modelName}`;
   const model = { ...payload.models[0], key, model: modelName, provider: 'claude', tool: 'claude-code' };
-  const initial = {
+  return {
     ...makeBillView(),
     landing: {
       models: [model],
@@ -2386,10 +2384,16 @@ async function startLanding(options = {}) {
       model_index: { [key]: { model: modelName, tool: 'claude-code' } },
     },
   };
+}
+
+async function startLanding(options = {}) {
+  const h = createHarness({ useBillView: true, realLanding: true, ...options });
+  await h.start();
+  const initial = makeLandingBill();
   h.fetchCalls[0].resolveJson(initial);
   await h.flushMicrotasks();
   assert.equal(h.lines.children.length, 1, 'receipt visible together with meter');
-  assert.ok(h.lines.children[0].title.includes(modelName));
+  assert.ok(h.lines.children[0].title.includes(initial.landing.models[0].model));
   assert.ok(!h.lines.children[0].classList.contains('receipt__line--pending'));
   assert.deepEqual(h.odometerCalls.immediate, [12.5]);
   assert.equal(h.elements['readout-haiku'].textContent, '100.0%');
@@ -2399,6 +2403,22 @@ async function startLanding(options = {}) {
   assert.equal(h.fetchCalls.length, 1, 'no eager secondary request');
   assert.equal(h.spyCounts.updateCharts, 0);
   assert.equal(h.hasDelay(), true);
+  return h;
+}
+
+async function interactBeforeBill(action) {
+  const h = createHarness({ useBillView: true, realLanding: true });
+  await h.start();
+  action(h);
+  assert.equal(h.fetchCalls.length, 1, 'the initial bill keeps priority');
+  h.fetchCalls[0].resolveJson(makeLandingBill());
+  await h.flushMicrotasks();
+  assert.equal(h.hasDelay(), false, 'the user already asked for details');
+  const details = () => h.fetchCalls.filter((call) => /defer=comparison%2Csession_groups/.test(call.url));
+  assert.equal(details().length, 1);
+  h.scroll();
+  await h.flushMicrotasks();
+  assert.equal(details().length, 1, 'only one detail request');
   return h;
 }
 
@@ -2491,6 +2511,11 @@ async function scenarioLandingFirst() {
 
 
 const scenarios = {
+  scrollBeforeBill: () => interactBeforeBill((h) => h.scroll()),
+  insightsBeforeBill: async () => {
+    const h = await interactBeforeBill((h) => h.openTab(2));
+    assert.ok(h.fetchCalls.some((call) => /view=summary/.test(call.url) && !/defer=/.test(call.url)));
+  },
   landingFirst: scenarioLandingFirst,
   failedRangeRestoresBill: scenarioFailedRangeRestoresBill,
   failedChangesRestoreCustomFilters: scenarioFailedChangesRestoreCustomFilters,
@@ -2558,6 +2583,8 @@ scenarios[scenario]().then(
 @pytest.mark.parametrize(
     "scenario",
     [
+        "scrollBeforeBill",
+        "insightsBeforeBill",
         "landingFirst",
         "failedRangeRestoresBill",
         "failedChangesRestoreCustomFilters",

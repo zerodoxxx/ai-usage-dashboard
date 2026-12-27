@@ -2564,8 +2564,10 @@
     splitMode = loadChartChoice(SPLIT_STORAGE_KEY, Object.keys(SPLIT_MODES), 'cost-tool');
     syncSplitHeading();
     bindSegmentedControl(byId('split-mode'), 'mode', splitMode, setSplitMode);
-    haikuBasis = loadChartChoice(HAIKU_BASIS_STORAGE_KEY, HAIKU_BASES, 'include');
-    bindSegmentedControl(byId('haiku-basis'), 'basis', haikuBasis, setHaikuBasis);
+    if (!window.DashboardAllocationTargets) {
+      haikuBasis = loadChartChoice(HAIKU_BASIS_STORAGE_KEY, HAIKU_BASES, 'include');
+      bindSegmentedControl(byId('haiku-basis'), 'basis', haikuBasis, setHaikuBasis);
+    }
     document.addEventListener('themechange', refreshTheme);
     window.addEventListener('scroll', () => hideTooltip(), { passive: true });
     activateDashboardFont();

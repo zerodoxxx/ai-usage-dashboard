@@ -138,17 +138,21 @@
     });
   }
 
-  function syncModelChecklist(data, target) {
+  function syncModelChecklist(data, target, preserveDraft = false) {
     const listEl = byId('allocation-model-list');
     if (!listEl) return;
 
+    const draft = preserveDraft ? Array.from(listEl.querySelectorAll('input[type="checkbox"]')) : [];
+    const selectedSet = new Set(draft.length
+      ? draft.filter((box) => box.checked).map((box) => box.value)
+      : target.models);
     const tokenTotals = new Map();
     for (const row of (data && data.models) || []) {
       const name = String((row && row.model) || '').trim();
       if (!name) continue;
       tokenTotals.set(name, (tokenTotals.get(name) || 0) + num(row.total_tokens));
     }
-    for (const savedName of target.models) {
+    for (const savedName of selectedSet) {
       if (!tokenTotals.has(savedName)) tokenTotals.set(savedName, 0);
     }
 
@@ -156,7 +160,9 @@
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .map(([name]) => name);
 
-    const selectedSet = new Set(target.models);
+    // Keep the focused checkbox in place when the landing and detail lists agree.
+    if (preserveDraft && draft.length === sortedNames.length
+      && draft.every((box, index) => box.value === sortedNames[index])) return;
     const nodes = sortedNames.map((name) => {
       const label = document.createElement('label');
       label.className = 'allocation-model-option';
@@ -216,7 +222,7 @@
     lastPayload = payload;
     const target = getTarget();
 
-    syncModelChecklist(payload, target);
+    syncModelChecklist(payload, target, byId('allocation-target-panel')?.hidden === false);
 
     const valueEl = byId('readout-haiku');
     if (!valueEl) return;
@@ -353,7 +359,7 @@
     const cancelBtn = byId('allocation-target-cancel');
     const basis = byId('haiku-basis');
 
-    // The allocation readout is interactive before the charts module loads.
+    // Keep using the latest visible payload while the chart scripts and details arrive.
     if (basis) {
       const buttons = Array.from(basis.querySelectorAll('[data-basis]'));
       const select = (choice) => {
@@ -370,12 +376,10 @@
       try { stored = window.localStorage?.getItem(BASIS_STORAGE_KEY) || stored; } catch { /* unavailable */ }
       select(stored);
       basis.addEventListener('click', (event) => {
-        if (window.DashboardCharts) return;
         const button = event.target.closest('[data-basis]');
         if (button && basis.contains(button)) select(button.dataset.basis);
       });
       basis.addEventListener('keydown', (event) => {
-        if (window.DashboardCharts) return;
         const current = buttons.indexOf(event.target.closest('[data-basis]'));
         if (current < 0 || !buttons.length) return;
         let next = -1;
@@ -423,7 +427,6 @@
         if (toggle && typeof toggle.focus === 'function') toggle.focus();
       });
     }
-    // Basis toggles are owned by charts.js (setHaikuBasis), which forces one allocation render.
   }
 
   function init() {

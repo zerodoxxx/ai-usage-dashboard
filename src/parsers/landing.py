@@ -263,7 +263,8 @@ def _build_landing(selected, cutoff, current):
 # Accessed only under the priced-session cache lock. A later query can consume
 # these rows once, and only under the exact database, price and timezone revision.
 _preparing: tuple[tuple, tuple, list[Future]] | None = None
-_prepared: tuple[tuple, tuple, datetime, dict, ag._LandingCacheWrite | None] | None = None
+_LandingResult = tuple[dict, ag._LandingCacheWrite | None] | None
+_prepared: tuple[tuple, tuple, datetime, _LandingResult] | None = None
 
 
 def take_session_rows(signature, context):
@@ -366,7 +367,7 @@ def prewarm():
         read_landing(sources, cutoff, current, prewarming=True)
 
 
-def read_landing(sources, cutoff, current, *, prewarming=False):
+def read_landing(sources, cutoff, current, *, prewarming=False) -> _LandingResult:
     """Read a revision-guarded month, or let the caller use the full aggregator."""
     global _prepared, _preparing
     signature = ag._store_signature(sources)
@@ -374,11 +375,17 @@ def read_landing(sources, cutoff, current, *, prewarming=False):
             or current.year < ag._MIN_PLAUSIBLE_USAGE_YEAR):
         return None
     if _prepared is not None:
-        previous, ctx, saved, data, write = _prepared
+        previous, ctx, saved, result = _prepared
         _prepared = None
         if (signature == previous and ctx == ag._session_entry_context()
                 and current.date() == saved.date() and current.timestamp() >= saved.timestamp()):
-            return data, write
+            return result
+    # The normal read path can render an existing monthly history directly.
+    # It rechecks window membership and recalculates the projection at request time.
+    revision_key = (signature, ag.PRICING_CATALOG, ag.PRICING_CATALOG.version, ag.timezone_name(current.tzinfo))
+    matched = ag._find_matching_snapshot(revision_key, cutoff)
+    if matched is not None and ag._MONTH_HISTORY_KEY in matched[1].rolling_ranges:
+        return None
     path = Path(signature[0][1])
     stats = signature[0][2:]
     revision = hashlib.sha256(repr(stats).encode()).hexdigest()
@@ -398,16 +405,21 @@ def read_landing(sources, cutoff, current, *, prewarming=False):
             write = None
             jobs = []
             if data is None:
-                data, jobs = _scan_all(*markers.result(), path, cutoff, current, ctx)
-                write = ag._LandingCacheWrite(path, stats, cache, data, current)
+                try:
+                    data, jobs = _scan_all(*markers.result(), path, cutoff, current, ctx)
+                except _NeedsAggregation:
+                    # Hand off an unsupported month just like a successful scan.
+                    # Unexpected worker or database errors remain retryable.
+                    data = None
+                else:
+                    write = ag._LandingCacheWrite(path, stats, cache, data, current)
         if ag._store_signature(sources) == signature and ag._session_entry_context() == ctx:
             if jobs:
                 _preparing = signature, ctx, jobs
+            result = (data, write) if data is not None else None
             if prewarming:
-                _prepared = signature, ctx, current, data, write
-            return data, write
-    except _NeedsAggregation:
-        return None
+                _prepared = signature, ctx, current, result
+            return result
     except Exception:
         # Old schemas or an unavailable interpreter pool still have the normal read path.
         ag._LOGGER.debug("Monthly projection unavailable", exc_info=True)

@@ -67,8 +67,15 @@
   let insightsOpen = false;
   let stage2Controller = null;
   let cancelLandingDelay = null;
-  let promoteLanding = null;
+  let loadLandingDetails = null;
+  let detailsRequested = false;
   let visualsLoading = null;
+
+  function requestLandingDetails() {
+    // A scroll or tab selection may precede the first bill on a cold launch.
+    detailsRequested = true;
+    loadLandingDetails?.();
+  }
 
   function loadVisualizations() {
     if (visualsLoading) return visualsLoading;
@@ -1099,6 +1106,7 @@
       if (generation === 1 && !isUserInitiated && !isPoll
         && request.tool === 'all' && request.timeRange === DEFAULT_TIME_RANGE
         && typeof window.DashboardApi.requestMonthBill === 'function') {
+        window.addEventListener('scroll', requestLandingDetails, { passive: true, once: true });
         try {
           result = await window.DashboardApi.requestMonthBill();
         } catch {
@@ -1114,12 +1122,12 @@
             loadDeferredSections(first, generation, request)
               .catch((err) => console.error('Error fetching deferred usage sections:', err));
           };
-          if (first.landing) {
+          if (first.landing && !detailsRequested && !window.scrollY) {
             const cancel = () => {
               window.clearTimeout(timer);
-              window.removeEventListener('scroll', load, false);
+              window.removeEventListener('scroll', requestLandingDetails);
               if (cancelLandingDelay === cancel) cancelLandingDelay = null;
-              if (promoteLanding === load) promoteLanding = null;
+              if (loadLandingDetails === load) loadLandingDetails = null;
             };
             const load = () => {
               cancel();
@@ -1127,8 +1135,7 @@
             };
             const timer = window.setTimeout(load, 500);
             cancelLandingDelay = cancel;
-            promoteLanding = load;
-            window.addEventListener('scroll', load, { passive: true, once: true });
+            loadLandingDetails = load;
           } else {
             followUp();
           }
@@ -2382,7 +2389,7 @@
       const selectedPanel = tab.getAttribute('aria-controls');
       setSessionsOpen(selectedPanel === 'panel-sessions');
       setInsightsOpen(selectedPanel === 'panel-insights');
-      promoteLanding?.();
+      requestLandingDetails();
     };
 
     tabs.forEach((tab, index) => {

@@ -10,7 +10,8 @@ import pytest
 
 import src.app as app
 from scripts.benchmark_startup import BILL, DETAILS, landing_from_summary
-from src.parsers import aggregator
+from src import usage_store
+from src.parsers import aggregator, landing
 from src.parsers.contracts import TokenUsage, UsageEvent, UsageSession
 from src.usage_store import write_usage_sessions
 from test_bill_first_coverage import _freeze_clock, _seed_parity_fixture
@@ -27,6 +28,20 @@ def client(monkeypatch):
     with TestClient(app.app) as client:
         yield client
     aggregator._MONTH_CACHE_WRITER.submit(lambda: None).result(timeout=10)
+
+
+@pytest.fixture
+def usage_queries(monkeypatch):
+    queries = []
+    connect = usage_store._connect_read_only
+
+    def traced(path):
+        connection = connect(path)
+        connection.set_trace_callback(queries.append)
+        return connection
+
+    monkeypatch.setattr(usage_store, "_connect_read_only", traced)
+    return queries
 
 
 def _write_calls():
@@ -103,6 +118,49 @@ def test_cached_landing_recomputes_projection_when_clock_moves(client, monkeypat
     assert later["analytics"]["monthly_projection_usd"] < first["analytics"]["monthly_projection_usd"]
 
 
+def test_page_reload_reuses_month_history_across_minutes(client, monkeypatch, usage_queries):
+    _write_calls()
+    first = _assert_matches(client)
+    aggregator._MONTH_CACHE_WRITER.submit(lambda: None).result(timeout=10)
+    usage_queries.clear()
+    _freeze_clock(monkeypatch, NOW + timedelta(minutes=2), "Asia/Kolkata")
+    later = client.get(BILL).json()
+    assert later["summary"] == first["summary"]
+    assert later["landing"] == first["landing"]
+    assert later["analytics"]["monthly_projection_usd"] < first["analytics"]["monthly_projection_usd"]
+    assert not [sql for sql in usage_queries if "FROM token_events" in sql or "FROM sessions" in sql]
+
+
+def test_prewarm_passes_unsupported_month_to_regular_pricing_once(client, usage_queries):
+    _write_calls()
+    with sqlite3.connect(os.environ["AI_USAGE_DB_PATH"]) as connection:
+        connection.execute("UPDATE token_events SET metadata_json = ? WHERE event_id = 'resp_second'",
+                           ('{"service_tier":"unknown"}',))
+    landing.prewarm()
+    # The server must still read and price full records, but must not repeat
+    # the projected event reads that already found the unsupported call.
+    projected = {sql for sql in usage_queries if "FROM token_events " in sql and "step_index" in sql}
+    assert projected
+    usage_queries.clear()
+    app._prewarm_usage_caches()
+    assert projected.isdisjoint(usage_queries)
+    assert _assert_matches(client)["summary"]["call_count"] == 3
+
+
+def test_store_correction_between_prewarms_retries_projection(client):
+    _write_calls()
+    with sqlite3.connect(os.environ["AI_USAGE_DB_PATH"]) as connection:
+        connection.execute("UPDATE token_events SET metadata_json = ? WHERE event_id = 'resp_second'",
+                           ('{"service_tier":"unknown"}',))
+    landing.prewarm()
+    with sqlite3.connect(os.environ["AI_USAGE_DB_PATH"]) as connection:
+        connection.execute("UPDATE token_events SET metadata_json = '{}' WHERE event_id = 'resp_second'")
+    _assert_matches(client)
+    aggregator._MONTH_CACHE_WRITER.submit(lambda: None).result(timeout=10)
+    cache = Path(os.environ["XDG_CACHE_HOME"]) / "ai-usage-dashboard" / "priced-month.cache"
+    assert cache.read_bytes().startswith(b"landing-")
+
+
 def test_no_future_calls_can_enter_an_unchanged_restart_snapshot(client, monkeypatch):
     _write_calls()
     _freeze_clock(monkeypatch, NOW - timedelta(minutes=2), "Asia/Kolkata")
@@ -121,7 +179,6 @@ def test_empty_store_keeps_the_meter_and_calendar_consistent(client):
 
 def test_isolated_read_preserves_session_rows_and_revision(client, monkeypatch):
     import concurrent.futures
-    from src.parsers import landing
 
     _write_calls()
     # Use the exact same workload on interpreters and on older Python versions.
