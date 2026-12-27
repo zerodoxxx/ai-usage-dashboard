@@ -163,6 +163,8 @@ function makeHarness({
     getComputedStyle() { return { getPropertyValue() { return '#fff'; } }; },
   };
   if (chartInitiallyLoaded) context.Chart = Chart;
+  const sparklinePath = require('node:path').join(require('node:path').dirname(process.argv[1]), 'sparklines.js');
+  vm.runInNewContext(fs.readFileSync(sparklinePath, 'utf8'), context, { filename: 'sparklines.js' });
   vm.runInNewContext(source, context, { filename: 'charts.js' });
 
   assert.equal(intersectionObserver.targets.size, mountIds.length);

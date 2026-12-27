@@ -263,8 +263,8 @@ function createHarness({ storedRaw, brokenStorage = false, basis = 'include', lo
   });
 
   const scripts = loadDashboard
-    ? ['utils', 'api', 'charts', 'allocation-targets', 'dashboard']
-    : ['utils', 'charts', 'allocation-targets'];
+    ? ['utils', 'api', 'sparklines', 'charts', 'allocation-targets', 'dashboard']
+    : ['utils', 'sparklines', 'charts', 'allocation-targets'];
   for (const name of scripts) {
     vm.runInContext(fs.readFileSync(`${jsDir}/${name}.js`, 'utf8'), context, { filename: `${name}.js` });
   }

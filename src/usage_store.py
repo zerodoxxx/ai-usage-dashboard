@@ -515,7 +515,7 @@ def ensure_schema(db_path: str | Path | None = None, *, deadline: float | None =
 
 
 def _cost_from_row(
-    row: sqlite3.Row, prefix: str = "", *, keys: set[str] | None = None,
+    row: sqlite3.Row, prefix: str = "", *, keys: set[str] | frozenset[str] | None = None,
 ) -> CostEstimate | None:
     if keys is None:
         keys = set(row.keys())
@@ -545,7 +545,7 @@ def _cost_from_row(
     )
 
 
-def _usage_from_row_fields(row: sqlite3.Row, keys: set[str]) -> dict[str, int]:
+def _usage_from_row_fields(row: sqlite3.Row, keys: set[str] | frozenset[str]) -> dict[str, int]:
     """Return token fields for a row, normalizing embedded cache writes.
 
     Rows with ``cache_write_mode='embedded_in_input'`` (semantics version 1,
@@ -698,6 +698,34 @@ def _read_session_display_fields(
     return {}
 
 
+def _session_from_row(
+    row: sqlite3.Row, canonical: str, row_keys: set[str] | frozenset[str], session_metadata: dict[str, Any],
+    raw_events: list[UsageEvent],
+) -> UsageSession:
+    stored_id = str(row["session_id"] or "")
+    usage = TokenUsage(
+        **_usage_from_row_fields(row, row_keys),
+        preserve_total=True,
+    )
+    return UsageSession(
+        id=_original_id(canonical, stored_id),
+        tool=canonical,
+        provider=canonical,
+        model=row["model"],
+        title=row["title"] if "title" in row_keys else None,
+        created_at=row["created_at"] if "created_at" in row_keys else None,
+        start_time=row["start_time"] if "start_time" in row_keys else row["timestamp"],
+        end_time=row["end_time"] if "end_time" in row_keys else row["updated_at"] if "updated_at" in row_keys else None,
+        activity_at=row["activity_at"] if "activity_at" in row_keys else None,
+        reasoning_effort=row["reasoning_effort"] if "reasoning_effort" in row_keys else None,
+        usage=usage,
+        events=raw_events,
+        cost=_cost_from_row(row, keys=row_keys),
+        metadata=session_metadata,
+        call_count=row["call_count"] if "call_count" in row_keys else len(raw_events),
+    )
+
+
 def read_usage_sessions(
     provider: str,
     db_path: str | Path | None = None,
@@ -810,27 +838,7 @@ def read_usage_sessions(
                     metadata=metadata,
                 ))
 
-            usage = TokenUsage(
-                **_usage_from_row_fields(row, row_keys),
-                preserve_total=True,
-            )
-            sessions.append(UsageSession(
-                id=_original_id(canonical, stored_id),
-                tool=canonical,
-                provider=canonical,
-                model=row["model"],
-                title=row["title"] if "title" in row_keys else None,
-                created_at=row["created_at"] if "created_at" in row_keys else None,
-                start_time=row["start_time"] if "start_time" in row_keys else row["timestamp"],
-                end_time=row["end_time"] if "end_time" in row_keys else row["updated_at"] if "updated_at" in row_keys else None,
-                activity_at=row["activity_at"] if "activity_at" in row_keys else None,
-                reasoning_effort=row["reasoning_effort"] if "reasoning_effort" in row_keys else None,
-                usage=usage,
-                events=raw_events,
-                cost=_cost_from_row(row, keys=row_keys),
-                metadata=session_metadata,
-                call_count=row["call_count"] if "call_count" in row_keys else len(raw_events),
-            ))
+            sessions.append(_session_from_row(row, canonical, row_keys, session_metadata, raw_events))
         return sessions
     return []
 

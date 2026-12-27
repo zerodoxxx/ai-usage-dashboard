@@ -361,19 +361,44 @@ class CompactUsageEvents(Sequence):
         ):
             yield self._event(index, ints, floats, timestamp, model)
 
-    def _event_at(self, index: int) -> dict[str, Any]:
+    def _priced_contributions(self, catalog: Any, version: int) -> Iterator[tuple | dict[str, Any]]:
+        """Yield memoized metrics directly when their original price is reusable.
+
+        Complex rows fall back to the normal event representation. A selection
+        preserves the event order and any placed timestamp is left to the normal
+        decoder, which also handles time-dependent price validation.
+        """
+        if self._pricing_catalog is not catalog or self._pricing_version != version or self._placed:
+            yield from self
+            return
+        if self._selection is not None:
+            for index in self._selection:
+                yield self._event_at(index, catalog)
+            return
+        int_rows = zip(*[iter(self._ints)] * _INT_STRIDE)
+        float_rows = zip(*[iter(self._floats)] * _FLOAT_STRIDE)
+        for index, row in enumerate(zip(int_rows, float_rows, self._timestamps, self._models)):
+            yield self._event(index, *row, catalog)
+
+    def _event_at(self, index: int, project_for: Any = None) -> Any:
         ints = self._ints[index * _INT_STRIDE:(index + 1) * _INT_STRIDE]
         floats = self._floats[index * _FLOAT_STRIDE:(index + 1) * _FLOAT_STRIDE]
-        return self._event(index, ints, floats, self._timestamps[index], self._models[index])
+        return self._event(index, ints, floats, self._timestamps[index], self._models[index], project_for)
 
     def _event(
         self, index: int, ints: Iterable[int], floats: Iterable[float], timestamp: str | None, model: str | None,
-    ) -> dict[str, Any]:
+        project_for: Any = None,
+    ) -> dict[str, Any] | tuple:
         (input_tokens, cached, uncached, output, reasoning, total,
          cache_write, write_5m, write_1h, call_count, tps_output, request_input, flags) = ints
         (duration, ttft_seconds, cost_cached, cost_uncached, savings,
          cache_read_cost, cache_write_cost, input_cost, output_cost) = floats
-        event: dict[str, Any] = {
+        project = (
+            project_for is not None and project_for.version == self._pricing_version
+            and flags & _MEMO and not flags & _TIME_DEPENDENT and index not in self._reported
+            and min(input_tokens, cached, uncached, output, reasoning, total, cache_write, call_count) >= 0
+        )
+        event: dict[str, Any] = {} if project else {
             "input_tokens": input_tokens,
             "cached_input_tokens": cached,
             "uncached_input_tokens": uncached,
@@ -408,6 +433,14 @@ class CompactUsageEvents(Sequence):
             }
             if flags & _MEMO_SPLIT:
                 cost["_cost_split_usd"] = (cache_read_cost, cache_write_cost, input_cost, output_cost)
+            if project:
+                if timestamp is not None:
+                    event["timestamp"] = timestamp
+                inputs = input_tokens or uncached + cached
+                cached = min(inputs, cached)
+                metrics = (inputs - cached, cached, cache_write, output, reasoning,
+                           inputs + cache_write + output or total)
+                return event, model, metrics, call_count, cost
             event["_priced_cost"] = (
                 self._pricing_catalog, self._pricing_version,
                 ((timestamp or self._fallback_time),) if flags & _TIME_DEPENDENT else None,

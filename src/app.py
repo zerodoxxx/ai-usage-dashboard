@@ -225,7 +225,7 @@ def _build_usage_response(
     defer_options = {"defer": defer} if defer else {}
     payload = get_tool_usage(
         tool, time_range=time_range, start=start, end=end, include_sessions=include_sessions,
-        **breakdown_options, **defer_options, **({"_bill_only": True} if bill_only else {}),
+        **breakdown_options, **defer_options, **({"_bill_only": True, "_include_landing": True} if bill_only else {}),
     )
     # Aggregation can discover models and update the active rates.
     pricing = active_pricing_payload(refresh=False)

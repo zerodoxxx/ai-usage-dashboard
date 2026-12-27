@@ -54,3 +54,41 @@ def price_chunk(entries, version, tz_name, task):
             raise ValueError("Events could not be packed")
         result.append((key, serialized, used, sort_keys[key], fingerprints.get(stored_id)))
     return result
+
+
+# Private to one isolated interpreter. Raw source values never leave the worker.
+_landing_calls = []
+
+
+def prepare_landing(entries, version, tz_name, path, cutoff, current, tasks):
+    from .landing import _scan
+    import gc
+
+    # No cycles are built while collecting ordinary calls. This interpreter
+    # lives for a single scan and pack, so avoid repeatedly tracing every row.
+    gc.disable()
+    initialize(entries, version, tz_name)
+    results = {}
+    for source, targets in tasks:
+        pending = {}
+        rows = _scan(path, cutoff, current, (source, targets), pending)
+        results.update(((source.key, stored_id), row) for stored_id, row in rows.items())
+        _landing_calls.append((path, source, pending))
+    return results
+
+
+def finish_landing():
+    from .landing_sessions import materialize
+    from src.usage_store import _read_usage_fingerprints
+
+    results = {}
+    while _landing_calls:
+        path, source, pending = _landing_calls.pop()
+        fingerprints = _read_usage_fingerprints(source.store_provider, list(pending), db_path=path) or {}
+        for stored_id, (session, calls) in pending.items():
+            row = materialize(session, calls)
+            if row is not None:
+                serialized, used, sort_key = row
+                serialized["usage_events"]._pricing_catalog = None
+                results[path, source.key, session.id] = (serialized, used, sort_key, fingerprints.get(stored_id))
+    return results

@@ -9,8 +9,6 @@
   const STORAGE_KEY = 'aiud.allocationTarget';
   const BASIS_STORAGE_KEY = 'aiud.haikuShareCache';
   const SPARK_POINTS = 14;
-  const SPARK_WIDTH = 96;
-  const SPARK_HEIGHT = 28;
 
   let currentTarget = null;
   let lastPayload = {};
@@ -105,51 +103,6 @@
     const { modelTier } = utils();
     if (!modelTier) return true;
     return target.models.every((name) => Boolean(modelTier(name)));
-  }
-
-  function renderSparkline(mount, values, band) {
-    if (!mount) return;
-    const series = values.slice(-SPARK_POINTS).map((v) => (v === null ? null : num(v)));
-    if (!series.some((v) => v !== null)) {
-      mount.innerHTML = '';
-      return;
-    }
-    const padX = 3;
-    const padTop = 3.5;
-    const padBottom = 3.5;
-    const plotHeight = SPARK_HEIGHT - padTop - padBottom;
-    const step = series.length > 1 ? (SPARK_WIDTH - padX * 2) / (series.length - 1) : 0;
-    const y = (value) => padTop + plotHeight - value * plotHeight;
-
-    const segments = [];
-    let segment = [];
-    series.forEach((value, index) => {
-      if (value === null) {
-        segment = [];
-        return;
-      }
-      if (!segment.length) segments.push(segment);
-      const x = series.length > 1 ? padX + index * step : SPARK_WIDTH - padX;
-      segment.push([x.toFixed(2), y(value).toFixed(2)]);
-    });
-
-    const [lastX, lastY] = segments.at(-1).at(-1);
-    const lines = segments.filter((pts) => pts.length > 1).map((pts) => pts.join(' '));
-    const area = !series.includes(null) && lines.length
-      ? `<path d="M${segments[0][0][0]},${SPARK_HEIGHT} L${lines[0].replace(/ /g, ' L')} L${lastX},${SPARK_HEIGHT} Z" fill="currentColor" fill-opacity="0.1" stroke="none"></path>`
-      : '';
-    const targetBand = band
-      ? `<rect class="spark-band" y="${y(band[1]).toFixed(2)}" width="${SPARK_WIDTH}" height="${(y(band[0]) - y(band[1])).toFixed(2)}"></rect>`
-      : '';
-    const stroke = lines
-      .map((line) => `<polyline points="${line}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></polyline>`)
-      .join('');
-    const isolated = segments
-      .slice(0, -1)
-      .filter((pts) => pts.length === 1)
-      .map(([[cx, cy]]) => `<circle cx="${cx}" cy="${cy}" r="0.75" fill="currentColor"></circle>`)
-      .join('');
-    mount.innerHTML = `<svg class="spark-svg spark-svg--tokens" width="${SPARK_WIDTH}" height="${SPARK_HEIGHT}" viewBox="0 0 ${SPARK_WIDTH} ${SPARK_HEIGHT}" aria-hidden="true" focusable="false">${targetBand}${area}${stroke}${isolated}<circle cx="${lastX}" cy="${lastY}" r="2.5" fill="currentColor"></circle></svg>`;
   }
 
   function computeDailySeries(data, target, excludeCache, claudeOnly) {
@@ -352,7 +305,7 @@
     }
 
     const daily = denominator > 0 ? computeDailySeries(payload, target, excludeCache, claudeOnly) : [];
-    renderSparkline(byId('sparkline-haiku'), daily, band);
+    window.DashboardSparklines.renderSparkline(byId('sparkline-haiku'), daily, 'tokens', { max: 1, band, gaps: true });
   }
 
   function applyForm() {
@@ -398,6 +351,44 @@
     const form = byId('allocation-target-form');
     const resetBtn = byId('allocation-target-reset');
     const cancelBtn = byId('allocation-target-cancel');
+    const basis = byId('haiku-basis');
+
+    // The allocation readout is interactive before the charts module loads.
+    if (basis) {
+      const buttons = Array.from(basis.querySelectorAll('[data-basis]'));
+      const select = (choice) => {
+        if (choice !== 'include' && choice !== 'exclude') return;
+        for (const button of buttons) {
+          const selected = button.dataset.basis === choice;
+          button.setAttribute('aria-checked', selected ? 'true' : 'false');
+          button.tabIndex = selected ? 0 : -1;
+        }
+        try { window.localStorage?.setItem(BASIS_STORAGE_KEY, choice); } catch { /* unavailable */ }
+        render(lastPayload);
+      };
+      let stored = 'include';
+      try { stored = window.localStorage?.getItem(BASIS_STORAGE_KEY) || stored; } catch { /* unavailable */ }
+      select(stored);
+      basis.addEventListener('click', (event) => {
+        if (window.DashboardCharts) return;
+        const button = event.target.closest('[data-basis]');
+        if (button && basis.contains(button)) select(button.dataset.basis);
+      });
+      basis.addEventListener('keydown', (event) => {
+        if (window.DashboardCharts) return;
+        const current = buttons.indexOf(event.target.closest('[data-basis]'));
+        if (current < 0 || !buttons.length) return;
+        let next = -1;
+        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (current + 1) % buttons.length;
+        else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (current - 1 + buttons.length) % buttons.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = buttons.length - 1;
+        if (next < 0) return;
+        event.preventDefault();
+        buttons[next].focus();
+        select(buttons[next].dataset.basis);
+      });
+    }
 
     if (toggle && panel) {
       toggle.addEventListener('click', () => {
