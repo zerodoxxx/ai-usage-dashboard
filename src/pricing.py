@@ -1319,6 +1319,43 @@ def _round_usd(usd: float) -> float:
     return _rounded_microdollars(usd) / 1_000_000.0
 
 
+def _price_components(
+    u_in: int, c_in: int, out: int, generic_writes: int, generic_creations: int,
+    writes_5m: int, writes_1h: int, input_rate: float, read_rate: float,
+    output_rate: float, write_rate: float, creation_rate: float,
+    write_5m_rate: float, write_1h_rate: float, *, include_split: bool = True,
+) -> tuple[float, float, float, tuple[float, ...]]:
+    """Calculate unrounded dollars with one shared order of operations."""
+    input_cost = u_in * input_rate
+    read_cost = c_in * read_rate
+    output_cost = out * output_rate
+    write_cost = (
+        generic_writes * write_rate
+        + generic_creations * creation_rate
+        + writes_5m * write_5m_rate
+        + writes_1h * write_1h_rate
+    )
+    replacement_cost = (c_in + generic_writes + generic_creations + writes_5m + writes_1h) * input_rate
+    return (
+        (input_cost + read_cost + write_cost + output_cost) / 1_000_000.0,
+        (input_cost + replacement_cost + output_cost) / 1_000_000.0,
+        (replacement_cost - read_cost - write_cost) / 1_000_000.0,
+        ((read_cost / 1_000_000.0, write_cost / 1_000_000.0,
+          input_cost / 1_000_000.0, output_cost / 1_000_000.0) if include_split else ()),
+    )
+
+
+def _effective_write_rates(rates: PricingRates) -> tuple[float, float, float, float]:
+    generic_write = rates.cache_write if rates.cache_write is not None else rates.cache_creation
+    generic_creation = rates.cache_creation if rates.cache_creation is not None else rates.cache_write
+    return (
+        _rate_or(generic_write, rates.uncached_input),
+        _rate_or(generic_creation, rates.uncached_input),
+        _rate_or(rates.cache_write_5m if rates.cache_write_5m is not None else generic_write, rates.uncached_input),
+        _rate_or(rates.cache_write_1h if rates.cache_write_1h is not None else generic_creation, rates.uncached_input),
+    )
+
+
 def _calculate_with_rates(
     rates: PricingRates,
     uncached_input: int | None,
@@ -1332,49 +1369,18 @@ def _calculate_with_rates(
     cost_split: list[float] | None = None,
 ) -> dict[str, float]:
     u_in, c_in, out = _token_count(uncached_input), _token_count(cached_input), _token_count(output)
-    raw_writes = _token_count(cache_write)
-    raw_creations = _token_count(cache_creation)
-    writes_5m = _token_count(cache_write_5m)
-    writes_1h = _token_count(cache_write_1h)
+    writes_5m, writes_1h = _token_count(cache_write_5m), _token_count(cache_write_1h)
     ttl_writes = writes_5m + writes_1h
-
-    # Public callers may pass an aggregate write count together with its TTL
-    # components. Subtract those components before applying generic rates so the
-    # aggregate is not charged twice.
-    generic_writes = max(0, raw_writes - ttl_writes)
-    generic_creations = max(0, raw_creations - ttl_writes)
-    generic_write_rate = rates.cache_write if rates.cache_write is not None else rates.cache_creation
-    generic_creation_rate = rates.cache_creation if rates.cache_creation is not None else rates.cache_write
-    write_5m_rate = rates.cache_write_5m if rates.cache_write_5m is not None else generic_write_rate
-    write_1h_rate = rates.cache_write_1h if rates.cache_write_1h is not None else generic_creation_rate
-    # A write rate that is absent (None) means the provider publishes no separate
-    # write price, so written tokens are billed like regular input. An explicit
-    # rate, including 0.0, is always honoured as-is. ``rates`` is already the
-    # effective tier (e.g. DeepSeek peak/off-peak), so the fallback follows it.
-    fallback_rate = rates.uncached_input
-    # Rates are USD per million tokens, so the products below are in
-    # microdollars. Keep fractional microdollars for tier multipliers and
-    # aggregation. A single cache read can be worth much less than one.
-    input_cost = u_in * rates.uncached_input
-    read_cost = c_in * rates.cached_input
-    output_cost = out * rates.output
-    write_cost = (
-        generic_writes * _rate_or(generic_write_rate, fallback_rate)
-        + generic_creations * _rate_or(generic_creation_rate, fallback_rate)
-        + writes_5m * _rate_or(write_5m_rate, fallback_rate)
-        + writes_1h * _rate_or(write_1h_rate, fallback_rate)
+    generic_writes = max(0, _token_count(cache_write) - ttl_writes)
+    generic_creations = max(0, _token_count(cache_creation) - ttl_writes)
+    cost, baseline, savings, split = _price_components(
+        u_in, c_in, out, generic_writes, generic_creations, writes_5m, writes_1h,
+        rates.uncached_input, rates.cached_input, rates.output, *_effective_write_rates(rates),
+        include_split=cost_split is not None,
     )
     if cost_split is not None:
-        cost_split.extend(value / 1_000_000.0 for value in (read_cost, write_cost, input_cost, output_cost))
-
-    # The no-cache counterfactual replaces reads and writes with fresh input.
-    # Write premiums can make savings negative.
-    replacement_cost = (c_in + generic_writes + generic_creations + ttl_writes) * rates.uncached_input
-    return {
-        "cost_cached_usd": (input_cost + read_cost + write_cost + output_cost) / 1_000_000.0,
-        "cost_uncached_usd": (input_cost + replacement_cost + output_cost) / 1_000_000.0,
-        "savings_usd": (replacement_cost - read_cost - write_cost) / 1_000_000.0,
-    }
+        cost_split.extend(split)
+    return {"cost_cached_usd": cost, "cost_uncached_usd": baseline, "savings_usd": savings}
 
 
 def calculate_cost(
@@ -1471,6 +1477,69 @@ def codex_tier_multiplier(model: str | None, service_tier: str | None, timestamp
     return None
 
 
+def _event_tier_multiplier(
+    model: str | None, service_tier: str | None, request_input_tokens: int | None, timestamp: Any,
+) -> float | None:
+    if (request_input_tokens is not None and request_input_tokens > _CODEX_LONG_THRESHOLD
+            and _normalize(model) in {"gpt-5.5", "gpt-5.4"}
+            and _normalize(service_tier) in {"fast", "priority"}):
+        # The official Fast table lists no long rates for these models.
+        return None
+    return codex_tier_multiplier(model, service_tier, timestamp)
+
+
+@dataclass(frozen=True, slots=True)
+class _EventTariff:
+    """Resolved, time-independent rates for normalized event counters."""
+
+    model: str
+    rates: PricingRates
+    write_rates: tuple[float, float, float, float]
+    multiplier: float
+
+    def charge(
+        self, uncached: int, cached: int, output: int, writes: int, writes_5m: int, writes_1h: int,
+    ) -> tuple[float, float, float, tuple[float, ...]]:
+        cost, baseline, savings, split = _price_components(
+            uncached, cached, output, writes - writes_5m - writes_1h, 0, writes_5m, writes_1h,
+            self.rates.uncached_input, self.rates.cached_input, self.rates.output, *self.write_rates,
+        )
+        if self.multiplier != 1.0:
+            return (
+                cost * self.multiplier, baseline * self.multiplier, savings * self.multiplier,
+                tuple(value * self.multiplier for value in split),
+            )
+        return cost, baseline, savings, split
+
+
+def _event_tariff(
+    model_name: str | None, provider: str | None, service_tier: str | None,
+    request_input_tokens: int | None, timestamp: Any, *, catalog: PricingCatalog | None = None,
+) -> _EventTariff | None:
+    """Resolve a reusable tariff, excluding rates that depend on time or are unavailable."""
+    active = catalog or PRICING_CATALOG
+    resolution = active.resolve(model_name, provider, timestamp=timestamp)
+    if not resolution.priced or resolution.canonical_model is None or resolution.provider is None:
+        return None
+    entry = active.get_entry(resolution.provider, resolution.canonical_model)
+    if entry is None or entry.off_peak_rates is not None:
+        return None
+    is_codex = str(provider or "").strip().lower() == "codex"
+    if is_codex and _normalize(service_tier) == "ultrafast":
+        return None
+    multiplier = (
+        _event_tier_multiplier(resolution.canonical_model, service_tier, request_input_tokens, timestamp)
+        if is_codex else 1.0
+    )
+    if multiplier is None:
+        return None
+    rates = resolution.rates
+    assert rates is not None
+    if is_codex:
+        rates = codex_context_rates(resolution.canonical_model, rates, request_input_tokens)
+    return _EventTariff(resolution.canonical_model, rates, _effective_write_rates(rates), multiplier)
+
+
 def calculate_event_cost_strict(
     model_name: str | None, uncached_input: int | None, cached_input: int | None, output: int | None, *,
     provider: str | None = None, cache_write: int | None = None, cache_creation: int | None = None,
@@ -1484,15 +1553,9 @@ def calculate_event_cost_strict(
     result: dict[str, Any] = resolution.as_dict()
     is_codex = str(provider or "").strip().lower() == "codex"
     multiplier = (
-        codex_tier_multiplier(resolution.canonical_model, service_tier, timestamp)
+        _event_tier_multiplier(resolution.canonical_model, service_tier, request_input_tokens, timestamp)
         if is_codex else 1.0
     )
-    if (is_codex
-            and request_input_tokens is not None and request_input_tokens > _CODEX_LONG_THRESHOLD
-            and _normalize(resolution.canonical_model) in {"gpt-5.5", "gpt-5.4"}
-            and _normalize(service_tier) in {"fast", "priority"}):
-        # The official Fast table lists no long rates for these models.
-        multiplier = None
     if multiplier is None and resolution.rates is not None:
         result.update({"status": "unpriced", "priced": False, "cost_cached_usd": None,
                        "cost_uncached_usd": None, "savings_usd": None})

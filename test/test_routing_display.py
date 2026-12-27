@@ -388,7 +388,7 @@ function createHarness({ useLoader = false, restoredCapability = false } = {}) {
   vm.createContext(sandbox);
 
   const scripts = [
-    'utils', 'api', 'analytics', 'charts', 'skyline', 'linked',
+    'utils', 'api', 'analytics', 'sparklines', 'charts', 'skyline', 'linked',
     useLoader ? 'routing-simulator-loader' : 'routing-simulator',
     'dashboard',
   ];

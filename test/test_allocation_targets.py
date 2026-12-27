@@ -132,7 +132,7 @@ function createElement(tagName = 'div', fields = {}, htmlWrites = null) {
   return el;
 }
 
-function createHarness({ storedRaw, brokenStorage = false, basis = 'include', loadDashboard = false, fetchImpl = null } = {}) {
+function createHarness({ storedRaw, brokenStorage = false, basis = 'include', loadDashboard = false, fetchImpl = null, deferCharts = false } = {}) {
   const stored = new Map();
   if (storedRaw !== undefined) stored.set('aiud.allocationTarget', storedRaw);
   if (basis !== undefined) stored.set('aiud.haikuShareCache', basis);
@@ -262,12 +262,15 @@ function createHarness({ storedRaw, brokenStorage = false, basis = 'include', lo
     getComputedStyle() { return { getPropertyValue() { return '#fff'; } }; },
   });
 
-  const scripts = loadDashboard
-    ? ['utils', 'api', 'charts', 'allocation-targets', 'dashboard']
-    : ['utils', 'charts', 'allocation-targets'];
-  for (const name of scripts) {
+  function loadScript(name) {
     vm.runInContext(fs.readFileSync(`${jsDir}/${name}.js`, 'utf8'), context, { filename: `${name}.js` });
   }
+  loadScript('utils');
+  if (loadDashboard) loadScript('api');
+  loadScript('sparklines');
+  loadScript('allocation-targets');
+  if (!deferCharts) loadScript('charts');
+  if (loadDashboard) loadScript('dashboard');
 
   async function flushMicrotasks() {
     for (let i = 0; i < 4; i += 1) {
@@ -277,6 +280,7 @@ function createHarness({ storedRaw, brokenStorage = false, basis = 'include', lo
 
   return {
     window,
+    loadCharts: () => loadScript('charts'),
     mounts,
     stored,
     basisButtons,
@@ -312,6 +316,42 @@ function samplePayload() {
 }
 
 const scenarios = {
+  basisWhileLoadingDetails() {
+    const h = createHarness({ deferCharts: true });
+    h.window.DashboardSparklines.update(samplePayload());
+    assert.equal(h.mounts['readout-haiku'].textContent, '65.0%');
+    h.loadCharts();
+    h.mounts['haiku-basis'].fire('click', { target: h.basisButtons[1] });
+    assert.equal(h.mounts['readout-haiku'].textContent, '78.6%');
+    assert.match(h.mounts['sparkline-haiku'].innerHTML, /<svg/);
+    assert.equal(h.stored.get('aiud.haikuShareCache'), 'exclude');
+    h.window.DashboardCharts.updateCharts(samplePayload(), { tool: 'all' });
+    assert.equal(h.mounts['readout-haiku'].textContent, '78.6%');
+    h.mounts['haiku-basis'].fire('keydown', { target: h.basisButtons[1], key: 'ArrowLeft' });
+    assert.equal(h.mounts['readout-haiku'].textContent, '65.0%');
+    assert.equal(h.basisButtons[0].getAttribute('aria-checked'), 'true');
+  },
+
+  editingAcrossDetails() {
+    const h = createHarness({ deferCharts: true });
+    h.window.DashboardSparklines.update(samplePayload());
+    h.mounts['allocation-target-toggle'].fire('click');
+    const boxes = () => h.mounts['allocation-model-list'].querySelectorAll('input[type="checkbox"]');
+    const sonnet = boxes().find((box) => box.value === 'Claude Sonnet 4');
+    sonnet.checked = true;
+    h.mounts['allocation-min-input'].value = '20';
+    h.mounts['allocation-max-input'].value = '40';
+    h.loadCharts();
+    h.window.DashboardCharts.updateCharts(samplePayload(), { tool: 'all' });
+    assert.equal(boxes().find((box) => box.value === sonnet.value).checked, true);
+    assert.equal(h.stored.has('aiud.allocationTarget'), false);
+    h.mounts['allocation-target-form'].fire('submit');
+    assert.deepEqual(JSON.parse(h.stored.get('aiud.allocationTarget')), {
+      preset: 'custom', models: ['Claude Sonnet 4'], minPct: 20, maxPct: 40,
+    });
+    assert.equal(h.mounts['readout-haiku'].textContent, '35.0%');
+  },
+
   defaultHaiku() {
     const h = createHarness();
     const draws = () => h.htmlWrites.filter((w) => w.id === 'sparkline-haiku').length;
@@ -695,6 +735,14 @@ def _run_node(scenario: str) -> None:
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_cache_toggle_uses_the_landing_data_while_waiting_for_details() -> None:
+    _run_node("basisWhileLoadingDetails")
+
+
+def test_open_allocation_form_keeps_its_draft_when_details_arrive() -> None:
+    _run_node("editingAcrossDetails")
 
 
 def test_default_haiku_target_and_denominator() -> None:

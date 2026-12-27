@@ -114,7 +114,7 @@ function chartHarness(initialMode, { spark = false, basis, daily = false } = {})
     console: { error(...args) { throw new Error(args.join(' ')); } },
     getComputedStyle() { return { getPropertyValue() { return '#fff'; } }; },
   });
-  for (const name of ['utils', 'charts', 'linked', 'tables']) vm.runInContext(fs.readFileSync(`${jsDir}/${name}.js`, 'utf8'), context);
+  for (const name of ['utils', 'sparklines', 'charts', 'linked', 'tables']) vm.runInContext(fs.readFileSync(`${jsDir}/${name}.js`, 'utf8'), context);
   return {
     ...window, mounts, frame, buttons, basisButtons, stored, drawn,
     ledger(key) {

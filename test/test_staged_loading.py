@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import subprocess
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -136,7 +137,7 @@ function makeElement(id, tag = 'div', extra = {}) {
   return el;
 }
 
-function createHarness({ useBillView = false } = {}) {
+function createHarness({ useBillView = false, lazy = false, withoutCharts = false, stored = {}, realLanding = false } = {}) {
   const elements = {};
   const elementIds = [
     'topbar', 'tool-filter', 'range-control', 'range-popover', 'time-range-select',
@@ -349,18 +350,46 @@ function createHarness({ useBillView = false } = {}) {
     },
   };
 
+  const receipt = elements.receipt = makeElement('receipt', 'section');
+  const paper = makeElement('paper');
+  const lines = makeElement('lines', 'ol');
+  const summary = makeElement('summary');
+  const rule = makeElement('rule');
+  summary.querySelector = (selector) => selector === '.receipt__rule' ? rule : null;
+  const empty = makeElement('empty');
+  const pieces = {
+    '.receipt__paper': paper, '.receipt__lines': lines,
+    '.receipt__summary': summary, '.receipt__empty': empty,
+  };
+  receipt.querySelector = (key) => pieces[key] || null;
+  const scrollHandlers = new Set();
+  const lazyScripts = [];
+  const placeholders = lazy ? ['/static/js/charts.js?v=1', '/static/js/skyline.js?v=2'].map((url) => ({
+    removed: false,
+    getAttribute: () => url,
+    remove() { this.removed = true; },
+  })) : [];
   const document = {
     readyState: 'loading',
     documentElement: makeElement('html', 'html'),
     body: makeElement('body', 'body'),
+    head: { appendChild(script) { lazyScripts.push(script); } },
     activeElement: null,
     addEventListener(type, fn) {
       (docListeners[type] ||= []).push(fn);
     },
     getElementById: (id) => elements[id] || null,
     querySelector: (sel) => (sel === '.tray--heatmap' ? trayHeatmap : null),
-    querySelectorAll: (sel) => (sel === '.details-tab' ? tabs : []),
-    createElement: (tag) => makeElement(`created-${tag}`, tag),
+    querySelectorAll: (sel) => {
+      if (sel === '.details-tab') return tabs;
+      if (sel === 'script[type="application/x-dashboard-lazy"]') return placeholders.filter((item) => !item.removed);
+      return [];
+    },
+    createElement: (tag) => {
+      const node = makeElement('node', tag);
+      Object.defineProperty(node, 'firstElementChild', { get: () => node.children[0] || makeElement('dot') });
+      return node;
+    },
     dispatchEvent() {},
   };
 
@@ -372,8 +401,14 @@ function createHarness({ useBillView = false } = {}) {
     innerHeight: 800,
     scrollY: 0,
     console,
+    localStorage: {
+      getItem(key) { return Object.hasOwn(stored, key) ? stored[key] : null; },
+      setItem(key, value) { stored[key] = String(value); },
+      removeItem(key) { delete stored[key]; },
+    },
     matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
-    addEventListener() {},
+    addEventListener(type, fn) { if (type === 'scroll') scrollHandlers.add(fn); },
+    removeEventListener(type, fn) { if (type === 'scroll') scrollHandlers.delete(fn); },
     requestIdleCallback(cb) { idleQueue.push(cb); },
     requestAnimationFrame(cb) { idleQueue.push(cb); return 1; },
     cancelAnimationFrame() {},
@@ -399,18 +434,21 @@ function createHarness({ useBillView = false } = {}) {
   sandbox.document = document;
   vm.createContext(sandbox);
 
-  for (const name of ['utils', 'api', 'analytics', 'charts', 'skyline', 'linked']) {
+  const scripts = ['utils', 'api', 'analytics', 'sparklines', 'charts', 'skyline', 'linked'];
+  if (realLanding) scripts.push('receipt', 'allocation-targets');
+  for (const name of scripts) {
+    if (withoutCharts && name === 'charts') continue;
     vm.runInContext(fs.readFileSync(`${jsDir}/${name}.js`, 'utf8'), sandbox, { filename: `${name}.js` });
   }
   // Keep the existing scenarios focused on the legacy staged summary.
   if (!useBillView) delete window.DashboardApi.requestMonthBill;
 
   // Wrap public entry points to count invocations without replacing real implementations.
-  const origUpdateCharts = window.DashboardCharts.updateCharts;
-  window.DashboardCharts.updateCharts = (...args) => { spyCounts.updateCharts += 1; return origUpdateCharts(...args); };
-  const origUpdateHeatmap = window.DashboardCharts.updateHeatmap;
+  const origUpdateCharts = window.DashboardCharts?.updateCharts;
+  if (origUpdateCharts) window.DashboardCharts.updateCharts = (...args) => { spyCounts.updateCharts += 1; return origUpdateCharts(...args); };
+  const origUpdateHeatmap = window.DashboardCharts?.updateHeatmap;
   const heatmapRenders = [];
-  window.DashboardCharts.updateHeatmap = (...args) => {
+  if (origUpdateHeatmap) window.DashboardCharts.updateHeatmap = (...args) => {
     spyCounts.updateHeatmap += 1;
     heatmapRenders.push(args[0].heatmap_daily);
     return origUpdateHeatmap(...args);
@@ -456,6 +494,8 @@ function createHarness({ useBillView = false } = {}) {
   }
 
   return {
+    window,
+    basisButtons,
     elements,
     radios,
     tabs,
@@ -475,6 +515,12 @@ function createHarness({ useBillView = false } = {}) {
     flushIdle,
     firePoll,
     fireTimer,
+    lazyScripts,
+    placeholders,
+    lines,
+    summary,
+    scroll() { for (const handler of [...scrollHandlers]) handler(); },
+    hasDelay() { return [...timers.values()].some((timer) => timer.delay === 500); },
     selectTool(index) { radios[index].fire('click'); },
     selectRange(value) {
       elements['time-range-select'].value = value;
@@ -2323,7 +2369,154 @@ async function scenarioFailedChangesRestoreCustomFilters() {
     ['all', 'custom', '2026-09-12', '2026-09-15']);
 }
 
+
+function makeLandingBill() {
+  const payload = makeUsagePayload();
+  const modelName = 'claude-haiku-4-5';
+  const key = `claude|${modelName}`;
+  const model = { ...payload.models[0], key, model: modelName, provider: 'claude', tool: 'claude-code' };
+  return {
+    ...makeBillView(),
+    landing: {
+      models: [model],
+      timeline: payload.timeline,
+      timeline_by_model: { [key]: [{ total_tokens: 1500, cached_input: 300 }] },
+      model_index: { [key]: { model: modelName, tool: 'claude-code' } },
+    },
+  };
+}
+
+async function startLanding(options = {}) {
+  const h = createHarness({ useBillView: true, realLanding: true, ...options });
+  await h.start();
+  const initial = makeLandingBill();
+  h.fetchCalls[0].resolveJson(initial);
+  await h.flushMicrotasks();
+  assert.equal(h.lines.children.length, 1, 'receipt visible together with meter');
+  assert.ok(h.lines.children[0].title.includes(initial.landing.models[0].model));
+  assert.ok(!h.lines.children[0].classList.contains('receipt__line--pending'));
+  assert.deepEqual(h.odometerCalls.immediate, [12.5]);
+  assert.equal(h.elements['readout-haiku'].textContent, '100.0%');
+  for (const name of ['haiku', 'tokens', 'calls', 'burn']) {
+    assert.match(h.elements[`sparkline-${name}`].innerHTML, /<svg/);
+  }
+  assert.equal(h.fetchCalls.length, 1, 'no eager secondary request');
+  assert.equal(h.spyCounts.updateCharts, 0);
+  assert.equal(h.hasDelay(), true);
+  return h;
+}
+
+async function interactBeforeBill(action) {
+  const h = createHarness({ useBillView: true, realLanding: true });
+  await h.start();
+  action(h);
+  assert.equal(h.fetchCalls.length, 1, 'the initial bill keeps priority');
+  h.fetchCalls[0].resolveJson(makeLandingBill());
+  await h.flushMicrotasks();
+  assert.equal(h.hasDelay(), false, 'the user already asked for details');
+  const details = () => h.fetchCalls.filter((call) => /defer=comparison%2Csession_groups/.test(call.url));
+  assert.equal(details().length, 1);
+  h.scroll();
+  await h.flushMicrotasks();
+  assert.equal(details().length, 1, 'only one detail request');
+  return h;
+}
+
+async function scenarioLandingFirst() {
+  let h = await startLanding();
+  await h.fireTimer((timer) => timer.delay === 500);
+  assert.equal(h.fetchCalls.length, 2);
+  assert.match(h.fetchCalls[1].url, /view=summary/);
+  assert.equal(h.elements['readout-haiku'].textContent, '100.0%');
+
+  h = await startLanding();
+  h.scroll();
+  await h.flushMicrotasks();
+  assert.equal(h.fetchCalls.length, 2, 'scroll promotes the detail load immediately');
+  assert.equal(h.hasDelay(), false);
+
+  h = await startLanding();
+  h.selectRange('7d');
+  await h.flushMicrotasks();
+  assert.equal(h.hasDelay(), false, 'filter invalidates the pending startup delay');
+  assert.equal(h.fetchCalls.length, 2);
+  assert.match(h.fetchCalls[1].url, /time_range=7d/);
+
+  h = await startLanding();
+  h.openTab(1);
+  await h.flushMicrotasks();
+  assert.match(h.fetchCalls[1].url, /usage\/sessions/);
+
+  h = await startLanding({ lazy: true });
+  assert.equal(h.lazyScripts.length, 0, 'visualization scripts wait for the landing view');
+  await h.fireTimer((timer) => timer.delay === 500);
+  assert.deepEqual(h.lazyScripts.map((script) => script.src), [
+    '/static/js/charts.js?v=1', '/static/js/skyline.js?v=2',
+  ]);
+  assert.equal(h.fetchCalls.length, 2, 'details start while scripts load');
+  h.fetchCalls[1].resolveJson(makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }));
+  await h.flushMicrotasks();
+  assert.equal(h.spyCounts.updateCharts, 0, 'render waits for visualization scripts');
+  h.lazyScripts.forEach((script) => script.onload());
+  await h.flushMicrotasks();
+  assert.equal(h.spyCounts.updateCharts, 1);
+  assert.ok(h.placeholders.every((placeholder) => placeholder.removed));
+
+  h = await startLanding({ lazy: true });
+  await h.fireTimer((timer) => timer.delay === 500);
+  h.fetchCalls[1].resolveJson(makeBillPayload({ ...makeHeatmapFields(), deferred: ['comparison', 'session_groups'] }));
+  h.lazyScripts[0].onerror();
+  h.lazyScripts[1].onload();
+  await h.flushMicrotasks();
+  assert.equal(h.spyCounts.updateCharts, 1, 'available views still render after a script load failure');
+  assert.equal(h.placeholders[0].removed, false);
+  h.selectRange('7d');
+  await h.flushMicrotasks();
+  h.fetchCalls.at(-1).resolveJson(makeUsagePayload());
+  await h.flushMicrotasks();
+  assert.equal(h.lazyScripts.length, 3, 'the next request retries the failed script');
+  h.lazyScripts[2].onload();
+  await h.flushMicrotasks();
+  assert.ok(h.placeholders.every((placeholder) => placeholder.removed));
+
+  h = await startLanding({ withoutCharts: true });
+  const models = [
+    { model: 'Claude Haiku 4.5', total_tokens: 130, cached_input: 20 },
+    { model: 'Claude Sonnet 4', total_tokens: 70, cached_input: 40 },
+  ];
+  h.window.DashboardAllocationTargets.render({ models });
+  assert.equal(h.elements['readout-haiku'].textContent, '65.0%');
+  h.basisButtons[1].closest = () => h.basisButtons[1];
+  h.elements['haiku-basis'].contains = (node) => h.basisButtons.includes(node);
+  h.elements['haiku-basis'].fire('click', { target: h.basisButtons[1] });
+  assert.equal(h.elements['readout-haiku'].textContent, '78.6%', 'cache toggle works before chart scripts load');
+
+  h = createHarness({
+    useBillView: true, realLanding: true, withoutCharts: true,
+    stored: {
+      'aiud.haikuShareCache': 'exclude',
+      'aiud.allocationTarget': JSON.stringify({
+        preset: 'custom', models: ['Claude Sonnet 4'], minPct: 20, maxPct: 40,
+      }),
+    },
+  });
+  await h.start();
+  h.fetchCalls[0].resolveJson({
+    ...makeBillView(),
+    landing: { models, timeline: [], timeline_by_model: {}, model_index: {} },
+  });
+  await h.flushMicrotasks();
+  assert.equal(h.elements['readout-haiku'].textContent, '21.4%', 'saved allocation and cache basis apply on landing');
+}
+
+
 const scenarios = {
+  scrollBeforeBill: () => interactBeforeBill((h) => h.scroll()),
+  insightsBeforeBill: async () => {
+    const h = await interactBeforeBill((h) => h.openTab(2));
+    assert.ok(h.fetchCalls.some((call) => /view=summary/.test(call.url) && !/defer=/.test(call.url)));
+  },
+  landingFirst: scenarioLandingFirst,
   failedRangeRestoresBill: scenarioFailedRangeRestoresBill,
   failedChangesRestoreCustomFilters: scenarioFailedChangesRestoreCustomFilters,
   billInsightsPricingCloseOnly: scenarioBillInsightsPricingCloseOnly,
@@ -2390,6 +2583,9 @@ scenarios[scenario]().then(
 @pytest.mark.parametrize(
     "scenario",
     [
+        "scrollBeforeBill",
+        "insightsBeforeBill",
+        "landingFirst",
         "failedRangeRestoresBill",
         "failedChangesRestoreCustomFilters",
         "billInsightsPricingCloseOnly",
@@ -2466,3 +2662,24 @@ def test_insights_averages_show_placeholders_before_usage_loads() -> None:
         average = re.search(rf'<dd\b[^>]*\bid="{field}"[^>]*>([^<]*)</dd>', html)
         assert average is not None
         assert average.group(1).strip() == "–"
+
+
+def test_large_visualizations_are_deferred_and_versioned() -> None:
+    from src.app import version_static_assets
+
+    root = Path(__file__).resolve().parents[1]
+    html = version_static_assets((root / "src/templates/index.html").read_text(encoding="utf-8"))
+    scripts = []
+
+    class ScriptParser(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag == "script":
+                scripts.append(dict(attrs))
+
+    ScriptParser().feed(html)
+    for name in ("charts.js", "skyline.js"):
+        lazy = [script for script in scripts if name in script.get("data-src", "")]
+        assert len(lazy) == 1
+        assert lazy[0]["type"] == "application/x-dashboard-lazy"
+        assert "?v=" in lazy[0]["data-src"]
+        assert not any(name in script.get("src", "") for script in scripts)

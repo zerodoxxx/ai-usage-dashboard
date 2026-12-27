@@ -15,6 +15,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const [chartsPath, linkedPath, scenario] = process.argv.slice(1);
 const chartsSource = fs.readFileSync(chartsPath, 'utf8');
+const sparklinesSource = fs.readFileSync(require('node:path').join(require('node:path').dirname(chartsPath), 'sparklines.js'), 'utf8');
 const linkedSource = fs.readFileSync(linkedPath, 'utf8');
 
 // Arrays built inside a vm context carry another realm's prototype, so compare plain copies.
@@ -37,10 +38,9 @@ function loadCharts() {
     addEventListener() {},
     getElementById() { return null; },
   };
-  vm.runInNewContext(chartsSource, {
-    window, document, console,
-    getComputedStyle() { return { getPropertyValue() { return '#fff'; } }; },
-  }, { filename: 'charts.js' });
+  const context = { window, document, console, getComputedStyle() { return { getPropertyValue() { return '#fff'; } }; } };
+  vm.runInNewContext(sparklinesSource, context, { filename: 'sparklines.js' });
+  vm.runInNewContext(chartsSource, context, { filename: 'charts.js' });
   return window.DashboardCharts;
 }
 

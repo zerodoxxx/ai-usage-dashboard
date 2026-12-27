@@ -36,7 +36,7 @@ from ..timezones import local_timezone, timezone_name
 from .compact_events import CompactUsageEvents
 from .contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession, UsageSource, cache_hit_rate
 from .estimate_coverage import build_estimate_coverage
-from .restart_cache import MonthCache
+from .restart_cache import LandingCache, MonthCache
 from .spend_decomposition import decompose_spend
 from .source_registry import SOURCE_REGISTRY, SourceRegistry, normalize_source_key
 from .store_source import (
@@ -1305,15 +1305,25 @@ def _session_model_contributions(session: Mapping[str, Any]) -> Iterator[dict[st
     raw_events = session.get("usage_events")
     has_events = False
     if isinstance(raw_events, _EVENT_SEQUENCES):
-        for event in raw_events:
-            if not isinstance(event, dict):
+        events = (
+            raw_events._priced_contributions(PRICING_CATALOG, PRICING_CATALOG.version)
+            if isinstance(raw_events, CompactUsageEvents) else raw_events
+        )
+        for item in events:
+            if isinstance(raw_events, CompactUsageEvents) and isinstance(item, tuple):
+                event, model, metrics, calls, cost = item
+                uncached, cached, writes, output, reasoning, total = metrics
+            elif isinstance(item, dict):
+                event = item
+                model = event.get("model")
+                uncached, cached, writes, output, reasoning, total = _event_metrics(event)
+                calls = _event_call_count(event)
+                cost = _event_cost(session, event, uncached, cached, output, writes)
+            else:
                 continue
             has_events = True
-            uncached, cached, writes, output, reasoning, total = _event_metrics(event)
-            calls = _event_call_count(event)
-            cost = _event_cost(session, event, uncached, cached, output, writes)
             point = {
-                "model": str(event.get("model") or session.get("model") or "unknown"),
+                "model": str(model or session.get("model") or "unknown"),
                 "uncached_input": uncached, "cached_input": cached, "cache_write": writes,
                 "output": output, "reasoning_output": reasoning, "total_tokens": total,
                 "call_count": calls, "cost": cost, "_event": event,
@@ -3235,6 +3245,24 @@ def _finalize_serialized_events(
         pass
 
 
+def _session_fields(
+    session: UsageSession, cost_split: _CostSplit | None, *, include_events: bool,
+) -> dict[str, Any]:
+    serialized = session.to_legacy_dict(include_events=include_events)
+    if cost_split is not None:
+        serialized["_cost_split_usd"] = cost_split
+    component_total = int(session.usage.total_input + session.usage.output_tokens)
+    reported_total = int(session.usage.total_tokens)
+    serialized["total_tokens"] = component_total or reported_total
+    if component_total and component_total != reported_total:
+        serialized["reported_total_tokens"] = reported_total
+    estimated = bool(session.metadata.get("estimated"))
+    token_source = str(session.metadata.get("token_source") or ("estimated" if estimated else "reported"))
+    serialized["estimated"] = estimated
+    serialized["token_source"] = token_source
+    return serialized
+
+
 def _serialize_extracted_session(session: UsageSession) -> dict[str, Any]:
     """Convert a normalized session into the dashboard's stable JSON shape.
 
@@ -3248,18 +3276,7 @@ def _serialize_extracted_session(session: UsageSession) -> dict[str, Any]:
     counts, while ``cost_source``/``pricing_status`` describe cost.
     """
     cost_split, event_cost_splits = _refresh_estimated_session_cost(session)
-    serialized = session.to_legacy_dict(include_events=True)
-    if cost_split is not None:
-        serialized["_cost_split_usd"] = cost_split
-    component_total = int(session.usage.total_input + session.usage.output_tokens)
-    reported_total = int(session.usage.total_tokens)
-    serialized["total_tokens"] = component_total or reported_total
-    if component_total and component_total != reported_total:
-        serialized["reported_total_tokens"] = reported_total
-    estimated = bool(session.metadata.get("estimated"))
-    token_source = str(session.metadata.get("token_source") or ("estimated" if estimated else "reported"))
-    serialized["estimated"] = estimated
-    serialized["token_source"] = token_source
+    serialized = _session_fields(session, cost_split, include_events=True)
     partial_cost = (
         session.cost is not None and session.cost.reported_usd is None
         and str(session.tool or session.provider or "").lower() == "codex"
@@ -3390,26 +3407,23 @@ _SessionEntryKey = tuple[str, str, str]
 _MonthCacheState = tuple[tuple[Any, ...], str, dict[_MonthEntryKey, tuple] | None]
 
 
-class _MonthCacheWrite(NamedTuple):
-    sequence: int
-    cache: MonthCache
+@dataclass
+class _PendingCacheWrite:
     path: Path
     stats: tuple[Any, ...]
-    entries: dict[_MonthEntryKey, _SessionEntry]
-    state: _MonthCacheState
+    sequence: int = field(default_factory=lambda: next(_MONTH_CACHE_WRITE_SEQUENCE), init=False)
+
+    def save(self) -> bool:
+        raise NotImplementedError
+
+    def discard(self) -> None:
+        """Subclasses may release a reservation for a future write."""
 
     def is_current(self) -> bool:
         try:
             return _store_file_stats(self.path) == self.stats
         except OSError:
             return False
-
-    def discard(self) -> None:
-        global _MONTH_CACHE_CHECKED
-        with _MONTH_CACHE_WRITE_LOCK:
-            if _MONTH_CACHE_CHECKED is self.state:
-                # Allow a later rebuild to try again without reloading old disk data.
-                _MONTH_CACHE_CHECKED = (self.state[0], self.state[1], None)
 
     def enqueue(self) -> None:
         if not self.is_current():
@@ -3420,6 +3434,33 @@ class _MonthCacheWrite(NamedTuple):
         except Exception:
             self.discard()
             _LOGGER.exception("Could not schedule a priced month cache write")
+
+
+@dataclass
+class _LandingCacheWrite(_PendingCacheWrite):
+    cache: LandingCache
+    data: dict[str, Any]
+    now: datetime
+
+    def save(self) -> bool:
+        return self.cache.save(self.data, self.now, is_current=self.is_current)
+
+
+@dataclass
+class _MonthCacheWrite(_PendingCacheWrite):
+    cache: MonthCache
+    entries: dict[_MonthEntryKey, _SessionEntry]
+    state: _MonthCacheState
+
+    def save(self) -> bool:
+        return self.cache.save(self.entries, is_current=self.is_current)
+
+    def discard(self) -> None:
+        global _MONTH_CACHE_CHECKED
+        with _MONTH_CACHE_WRITE_LOCK:
+            if _MONTH_CACHE_CHECKED is self.state:
+                # Allow a later rebuild to try again without reloading old disk data.
+                _MONTH_CACHE_CHECKED = (self.state[0], self.state[1], None)
 
 
 @dataclass
@@ -3435,19 +3476,19 @@ _MONTH_CACHE_WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="usag
 _MONTH_CACHE_WRITE_LOCK = Lock()
 _MONTH_CACHE_WRITE_SEQUENCE = count(1)
 _MONTH_CACHE_LAST_QUEUED = 0
-_MONTH_CACHE_PENDING: _MonthCacheWrite | None = None
+_MONTH_CACHE_PENDING: _PendingCacheWrite | None = None
 _MONTH_CACHE_WRITING = False
 # The latest monthly marker set checked against disk or scheduled for publication.
 _MONTH_CACHE_CHECKED: _MonthCacheState | None = None
-_DEFERRED_MONTH_CACHE_WRITE: ContextVar[list[_MonthCacheWrite] | None] = ContextVar(
+_DEFERRED_MONTH_CACHE_WRITE: ContextVar[list[_PendingCacheWrite] | None] = ContextVar(
     "deferred_month_cache_write", default=None,
 )
 
 
 @contextmanager
-def _hold_month_cache_write() -> Iterator[list[_MonthCacheWrite]]:
+def _hold_month_cache_write() -> Iterator[list[_PendingCacheWrite]]:
     """Capture the latest write for a response job to submit after publication."""
-    pending: list[_MonthCacheWrite] = []
+    pending: list[_PendingCacheWrite] = []
     token = _DEFERRED_MONTH_CACHE_WRITE.set(pending)
     try:
         yield pending
@@ -3457,7 +3498,7 @@ def _hold_month_cache_write() -> Iterator[list[_MonthCacheWrite]]:
             pending.pop().discard()
 
 
-def _submit_or_hold_month_cache_write(write: _MonthCacheWrite) -> None:
+def _submit_or_hold_month_cache_write(write: _PendingCacheWrite) -> None:
     pending = _DEFERRED_MONTH_CACHE_WRITE.get()
     if pending is None:
         write.enqueue()
@@ -3477,14 +3518,14 @@ def _write_month_cache() -> None:
                 return
         saved = False
         try:
-            saved = write.is_current() and write.cache.save(write.entries, is_current=write.is_current)
+            saved = write.is_current() and write.save()
         except Exception:
             _LOGGER.exception("Could not write the priced month cache")
         if not saved:
             write.discard()
 
 
-def _queue_month_cache_write(write: _MonthCacheWrite) -> None:
+def _queue_month_cache_write(write: _PendingCacheWrite) -> None:
     global _MONTH_CACHE_LAST_QUEUED, _MONTH_CACHE_PENDING, _MONTH_CACHE_WRITING
     with _MONTH_CACHE_WRITE_LOCK:
         if write.sequence <= _MONTH_CACHE_LAST_QUEUED:
@@ -3897,6 +3938,23 @@ def _read_priced_sessions_incremental(
                 provider = str(source.provider or source.session_tool or "") or None
                 apply_used_model_rates({(_model_provider(model, provider), model) for model in models})
 
+    if stale and all_models_loaded:
+        from .landing import take_session_rows
+
+        context = _session_entry_context()
+        prepared = take_session_rows(signature, context)
+        if prepared and _store_signature(sources) == signature and _session_entry_context() == context:
+            for key, _ in stale:
+                if key in prepared:
+                    serialized, used, sort_key, fingerprint = prepared[key]
+                    serialized["usage_events"]._pricing_catalog = PRICING_CATALOG
+                    entries[key] = _SessionEntry(
+                        markers[key], context, serialized, used, sort_key, identities[key[0]],
+                        revisions[key[0]], fingerprint,
+                    )
+                    fingerprints[key] = fingerprint
+            stale = [(key, stored_id) for key, stored_id in stale if key not in entries]
+
     month_path = next(iter(identities)) if month_plan is not None and recent_since and len(identities) == 1 else None
     month_cache = None
     month_markers: dict[_MonthEntryKey, tuple] = {}
@@ -4053,7 +4111,7 @@ def _read_priced_sessions_incremental(
                 # Prepare a replacement even on a full priced hit. Current
                 # window validation may still reject the saved aggregate.
                 month_plan.write = _MonthCacheWrite(
-                    next(_MONTH_CACHE_WRITE_SEQUENCE), month_cache, Path(month_path), signature[0][2:],
+                    Path(month_path), signature[0][2:], month_cache,
                     {(key[1], key[2]): entry for key, entry in entries.items()}, state,
                 )
 
@@ -4268,11 +4326,15 @@ def _month_bill(
             if cached is None or cached[0].start != cutoff or not cached[0].matches(cutoff, current):
                 cached = snapshot.month_bill = build()
             summary = deepcopy(cached[1])
+    return _render_month_bill(summary, cutoff, current)
+
+
+def _render_month_bill(summary: dict[str, Any], cutoff: datetime, current: datetime) -> dict[str, Any]:
     current_cost = float(summary["cost_cached_usd"] or 0.0)
     period_days = _filter_period_days(cutoff, current, [])
     return {
         "view": "bill", "tool": "all", "time_range": "month", "timezone": timezone_name(current.tzinfo),
-        "summary": _round_cost_fields(summary),
+        "summary": _round_cost_fields(summary.copy()),
         "analytics": {
             "monthly_projection_usd": _projected_cost(current_cost, period_days, float(monthrange(current.year, current.month)[1])),
             "projected_30d_usd": _projected_30d_cost(current_cost, period_days),
@@ -4297,6 +4359,7 @@ def get_tool_usage(
     defer: Iterable[str] = (),
     now: datetime | None = None,
     _bill_only: bool = False,
+    _include_landing: bool = False,
 ) -> dict[str, Any]:
     """Extract and aggregate usage through registered provider adapters.
 
@@ -4343,6 +4406,19 @@ def get_tool_usage(
         and all(source in _BUILTIN_STORE_SOURCES for source in sources)
     ):
         month_plan = _MonthCachePlan()
+        if _bill_only and _include_landing and health["readable"] and _BOUNDED_READS:
+            from .landing import read_landing
+
+            with _SESSION_CACHE_LOCK:
+                projected = read_landing(sources, coverage_start, current_now)
+            if projected is not None:
+                data, write = projected
+                result = _render_month_bill(data["summary"], coverage_start, current_now)
+                result["landing"] = data["landing"]
+                result["store"] = _dashboard_store_status(health)
+                if write is not None:
+                    _submit_or_hold_month_cache_write(write)
+                return result
     sessions, snapshot = _read_cached_priced_sessions(
         sources, roots, store_readable=health["readable"], coverage_start=coverage_start,
         month_plan=month_plan,
@@ -4350,7 +4426,7 @@ def get_tool_usage(
     month_write = month_plan.write if month_plan is not None else None
 
     try:
-        if _bill_only:
+        if _bill_only and not _include_landing:
             result = _month_bill(sessions, snapshot, current_now)
         else:
             result = _filter_usage_data(
@@ -4364,6 +4440,10 @@ def get_tool_usage(
                 include_cost_breakdown=include_cost_breakdown,
                 defer=normalized_defer,
             )
+            if _bill_only:
+                from .landing import bill_from_summary
+
+                result = bill_from_summary(result)
         result["store"] = _dashboard_store_status(health)
     except BaseException:
         if month_write is not None:

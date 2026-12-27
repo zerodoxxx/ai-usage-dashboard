@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import logging
+import os
 import sys
 import threading
 import webbrowser
@@ -160,11 +162,23 @@ def _serve_with_browser(host: str, port: int, *, reload_enabled: bool, display_h
         stop.set()
 
 
+def _start_month_read() -> None:
+    try:
+        from src.parsers.landing import prewarm
+
+        prewarm()
+    except Exception:
+        logging.getLogger(__name__).debug("Early month read unavailable", exc_info=True)
+
+
 def main() -> None:
     """Run the server."""
     args = parse_args()
     reload_enabled = not args.no_reload
     display_host = _browser_host(args.host)
+    if (not reload_enabled and os.environ.get("WEB_CONCURRENCY", "1") == "1"
+            and os.environ.get("AI_USAGE_PREWARM", "1") != "0" and os.environ.get("AI_USAGE_STAGED", "1") != "0"):
+        threading.Thread(target=_start_month_read, name="month-read", daemon=True).start()
 
     print_banner(
         host=args.host,

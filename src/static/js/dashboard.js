@@ -66,6 +66,36 @@
   ];
   let insightsOpen = false;
   let stage2Controller = null;
+  let cancelLandingDelay = null;
+  let loadLandingDetails = null;
+  let detailsRequested = false;
+  let visualsLoading = null;
+
+  function requestLandingDetails() {
+    // A scroll or tab selection may precede the first bill on a cold launch.
+    detailsRequested = true;
+    loadLandingDetails?.();
+  }
+
+  function loadVisualizations() {
+    if (visualsLoading) return visualsLoading;
+    const placeholders = Array.from(document.querySelectorAll('script[type="application/x-dashboard-lazy"]'));
+    if (!placeholders.length) return Promise.resolve();
+    visualsLoading = Promise.allSettled(placeholders.map((placeholder) => new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = placeholder.getAttribute('data-src');
+      script.onload = () => { placeholder.remove(); resolve(); };
+      script.onerror = () => { script.remove(); reject(new Error(`Could not load ${script.src}`)); };
+      document.head.appendChild(script);
+    }))).then((results) => {
+      const failures = results.filter((result) => result.status === 'rejected');
+      if (failures.length) {
+        visualsLoading = null;
+        for (const failure of failures) console.error('Failed to load dashboard visualizations:', failure.reason);
+      }
+    });
+    return visualsLoading;
+  }
   let insightsController = null;
   let insightsFetchState = null;
   let committedSnapshotId = 0;
@@ -196,6 +226,7 @@
   }
 
   function abortSecondaryUsageRequests() {
+    cancelLandingDelay?.();
     if (stage2Controller) {
       stage2Controller.abort();
       stage2Controller = null;
@@ -719,6 +750,7 @@
   async function runStage2Usage(generation, request) {
     if (!isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
     if (!window.DashboardApi || typeof window.DashboardApi.requestUsageStage !== 'function') return;
+    const visuals = loadVisualizations();
     const snapshotId = committedSnapshotId;
     const isBillView = state.currentUsageData?.view === 'bill';
     if (!isBillView && !deferredSections(state.currentUsageData).includes('heatmap')) return;
@@ -738,6 +770,7 @@
 
         try {
           const result = await requestStage2UsageAttempt(request, controller.signal);
+          await visuals;
           if (controller.signal.aborted || !isCurrentUsageRequest(generation) || !activeFilterMatches(request) || snapshotId !== committedSnapshotId) return;
           if (result.status !== 'ok') return;
           if (!isBillView && !deferredSections(state.currentUsageData).includes('heatmap')) return;
@@ -936,6 +969,7 @@
         patchInsightsConsumers(patched, request, { sessionGroups: sessionGroupsChanged });
       } else {
         // This full response now owns dashboard completion, even if Insights closes.
+        await loadVisualizations();
         await applyFullFallbackPayload(data, request, generation, result.etag || null);
       }
     } catch (err) {
@@ -1072,6 +1106,7 @@
       if (generation === 1 && !isUserInitiated && !isPoll
         && request.tool === 'all' && request.timeRange === DEFAULT_TIME_RANGE
         && typeof window.DashboardApi.requestMonthBill === 'function') {
+        window.addEventListener('scroll', requestLandingDetails, { passive: true, once: true });
         try {
           result = await window.DashboardApi.requestMonthBill();
         } catch {
@@ -1081,8 +1116,29 @@
         if (result?.status === 'ok' && result.data.view === 'bill') {
           renderMonthBill(result.data, request);
           setupAutoRefresh();
-          loadDeferredSections(result.data, generation, request)
-            .catch((err) => console.error('Error fetching deferred usage sections:', err));
+          const first = result.data;
+          const followUp = () => {
+            if (first !== state.currentUsageData || !isCurrentUsageRequest(generation) || !activeFilterMatches(request)) return;
+            loadDeferredSections(first, generation, request)
+              .catch((err) => console.error('Error fetching deferred usage sections:', err));
+          };
+          if (first.landing && !detailsRequested && !window.scrollY) {
+            const cancel = () => {
+              window.clearTimeout(timer);
+              window.removeEventListener('scroll', requestLandingDetails);
+              if (cancelLandingDelay === cancel) cancelLandingDelay = null;
+              if (loadLandingDetails === load) loadLandingDetails = null;
+            };
+            const load = () => {
+              cancel();
+              followUp();
+            };
+            const timer = window.setTimeout(load, 500);
+            cancelLandingDelay = cancel;
+            loadLandingDetails = load;
+          } else {
+            followUp();
+          }
           return;
         }
       }
@@ -1139,6 +1195,8 @@
       }
 
       const data = result.data;
+      await loadVisualizations();
+      if (!isCurrentUsageRequest(generation)) return;
       const hasUsagePricing = applyUsagePricing(data, generation);
       if (!hasUsagePricing) {
         // Older servers still expose /api/pricing as a separate endpoint.
@@ -1190,7 +1248,9 @@
   }
 
   function setBillModelStatus(message) {
-    for (const element of [elements.modelsCountBadge, elements.cardHaikuSubtext]) {
+    const labels = state.currentUsageData?.landing
+      ? [elements.modelsCountBadge] : [elements.modelsCountBadge, elements.cardHaikuSubtext];
+    for (const element of labels) {
       if (element) element.textContent = message;
     }
   }
@@ -1203,6 +1263,13 @@
     resetSessionsScopeIfChanged(request);
     updateStoreHealth(data.store);
     updateMeter(data.summary || {}, data.analytics || {}, request, { immediate: true });
+    if (data.landing && Array.isArray(data.landing.models)) {
+      const top = { ...data, ...data.landing };
+      if (elements.storeHealthBanner?.hidden !== false) {
+        window.DashboardReceipt?.update(top, buildRenderContext(request, false));
+      }
+      window.DashboardSparklines?.update(top);
+    }
     updateSessionsBadgeFromSummary(data.summary || {});
     markUsageSynced(data.timezone || '');
     refreshSessionsAfterUsage();
@@ -2322,6 +2389,7 @@
       const selectedPanel = tab.getAttribute('aria-controls');
       setSessionsOpen(selectedPanel === 'panel-sessions');
       setInsightsOpen(selectedPanel === 'panel-insights');
+      requestLandingDetails();
     };
 
     tabs.forEach((tab, index) => {

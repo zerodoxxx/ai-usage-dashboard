@@ -11,7 +11,7 @@ import sqlite3
 import stat
 from collections.abc import Callable, Collection
 from contextlib import closing
-from datetime import datetime, tzinfo
+from datetime import date, datetime, timedelta, tzinfo
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
@@ -238,7 +238,9 @@ class MonthCache:
             and self._catalog.version == self._version
         )
 
-    def _read_body(self) -> bytes | None:
+    def _read_body(self, *, max_bytes: int | None = None) -> bytes | None:
+        if max_bytes is None:
+            max_bytes = _MAX_CACHE_BYTES
         if not _private_directory(self._path.parent):
             return None
         fd = os.open(self._path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -248,14 +250,14 @@ class MonthCache:
                 not stat.S_ISREG(info.st_mode)
                 or info.st_uid != os.geteuid()
                 or stat.S_IMODE(info.st_mode) != 0o600
-                or info.st_size > _MAX_CACHE_BYTES
+                or info.st_size > max_bytes
             ):
                 return None
             header = stream.readline(_HEADER_BYTES)
             if not header.startswith(self._prefix):
                 return None
-            body = stream.read(_MAX_CACHE_BYTES - len(header) + 1)
-            if len(body) + len(header) > _MAX_CACHE_BYTES:
+            body = stream.read(max_bytes - len(header) + 1)
+            if len(body) + len(header) > max_bytes:
                 return None
             return body if header == self._prefix + _digest(body) + b"\n" else None
 
@@ -444,3 +446,139 @@ class MonthCache:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+
+
+_LANDING_MAX_BYTES = 512 * 1024
+_LANDING_SUMMARY = {
+    "total_tokens", "uncached_input", "cached_input", "total_input", "cache_write", "output",
+    "reasoning_output", "cost_cached_usd", "cost_uncached_usd", "savings_usd", "total_cost_usd",
+    "cache_hit_rate", "session_count", "call_count", "unpriced_model_count", "cost_complete",
+    "unpriced_models", "estimate_coverage", "cost_split_usd",
+}
+_LANDING_MODEL = {
+    "key", "model", "tool", "provider", "total_tokens", "cached_input", "call_count",
+    "est_cost_cached_usd", "estimated", "token_source", "unpriced", "priced", "cost_available", "tools",
+}
+
+
+def _valid_landing(data: Any) -> bool:
+    """Accept only the fields needed by the visible dashboard."""
+    if not isinstance(data, dict) or data.keys() != {"summary", "landing"}:
+        return False
+    summary, landing = data["summary"], data["landing"]
+    if not isinstance(summary, dict) or summary.keys() != _LANDING_SUMMARY:
+        return False
+    scalar = _LANDING_SUMMARY - {"cost_complete", "unpriced_models", "estimate_coverage", "cost_split_usd"}
+    if not all(_number(summary[key]) for key in scalar) or type(summary["cost_complete"]) is not bool:
+        return False
+    if not isinstance(summary["unpriced_models"], list) or not all(type(x) is str for x in summary["unpriced_models"]):
+        return False
+    coverage = summary["estimate_coverage"]
+    if not isinstance(coverage, dict) or coverage.keys() != {"estimated_tokens", "total_tokens", "estimated_pct", "unknown_tokens"}:
+        return False
+    if not all(_number(coverage[k]) for k in ("estimated_tokens", "total_tokens", "unknown_tokens")):
+        return False
+    if coverage["estimated_pct"] is not None and not _number(coverage["estimated_pct"]):
+        return False
+    split = summary["cost_split_usd"]
+    if not isinstance(split, dict) or split.keys() != {"cache_read", "cache_write", "input", "output"} or not all(map(_number, split.values())):
+        return False
+    if not isinstance(landing, dict) or landing.keys() != {"models", "timeline", "timeline_by_model", "model_index"}:
+        return False
+    models, timeline, series, index = (landing[k] for k in ("models", "timeline", "timeline_by_model", "model_index"))
+    if not isinstance(models, list) or not isinstance(timeline, list) or not isinstance(series, dict) or not isinstance(index, dict):
+        return False
+    for model in models:
+        if not isinstance(model, dict) or model.keys() != _LANDING_MODEL:
+            return False
+        if not all(type(model[k]) is str for k in ("key", "model", "tool", "provider", "token_source")):
+            return False
+        if not all(type(model[k]) is bool for k in ("estimated", "unpriced", "priced", "cost_available")):
+            return False
+        if not all(_number(model[k]) for k in ("total_tokens", "cached_input", "call_count", "est_cost_cached_usd")):
+            return False
+        if not isinstance(model["tools"], list):
+            return False
+        for tool in model["tools"]:
+            if not isinstance(tool, dict) or tool.keys() != {"tool", "total_tokens", "cost_cached_usd", "call_count"}:
+                return False
+            if type(tool["tool"]) is not str or not all(_number(tool[k]) for k in ("total_tokens", "cost_cached_usd", "call_count")):
+                return False
+    keys = {model["key"] for model in models}
+    if len(keys) != len(models) or keys != series.keys() or keys != index.keys():
+        return False
+    for day in timeline:
+        if not isinstance(day, dict) or day.keys() != {"date", "total_tokens", "call_count", "cost_cached_usd"}:
+            return False
+        if type(day["date"]) is not str or not all(_number(day[k]) for k in ("total_tokens", "call_count", "cost_cached_usd")):
+            return False
+    for key in keys:
+        item = index[key]
+        if not isinstance(item, dict) or item.keys() != {"tool", "model"} or not all(type(v) is str for v in item.values()):
+            return False
+        days = series[key]
+        if not isinstance(days, list) or len(days) != len(timeline):
+            return False
+        if any(not isinstance(day, dict) or day.keys() != {"total_tokens", "cached_input"} or not all(map(_number, day.values())) for day in days):
+            return False
+    return True
+
+
+def _valid_landing_dates(data: dict[str, Any], as_of: datetime) -> bool:
+    """A cached monthly series must cover the local month through its saved day."""
+    days = data["landing"]["timeline"]
+    first = as_of.date().replace(day=1)
+    try:
+        return len(days) == as_of.day and all(
+            date.fromisoformat(row["date"]) == first + timedelta(days=index)
+            for index, row in enumerate(days)
+        )
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+class LandingCache:
+    """A small private monthly snapshot for an unchanged store revision."""
+
+    def __init__(self, db_path: Path, catalog: PricingCatalog, version: int, tz: tzinfo, *, store_revision: str) -> None:
+        self._cache = MonthCache(db_path, catalog, version, tz, store_revision=store_revision)
+        if self._cache._prefix and isinstance(store_revision, str) and store_revision:
+            self._cache._prefix = b"landing-1 " + self._cache._prefix
+        else:
+            self._cache._prefix = b""
+
+    def load(self, now: datetime) -> dict[str, Any] | None:
+        cache = self._cache
+        if not cache._prefix or now.tzinfo is None:
+            return None
+        try:
+            body = cache._read_body(max_bytes=_LANDING_MAX_BYTES)
+            if body is None or not cache._current():
+                return None
+            record = json.loads(body, parse_float=_json_float, parse_constant=_json_float)
+            if not isinstance(record, dict) or record.keys() != {"revision", "as_of", "data"}:
+                return None
+            saved = _aware_datetime(record["as_of"]).astimezone(cache._tz)
+            current = now.astimezone(cache._tz)
+            if (record["revision"] != cache._store_revision or saved.date() != current.date()
+                    or current.timestamp() < saved.timestamp() or not _valid_landing(record["data"])
+                    or not _valid_landing_dates(record["data"], saved)):
+                return None
+            return record["data"] if cache._current() else None
+        except (*_IO_ERRORS, *_DATA_ERRORS):
+            return None
+
+    def save(self, data: dict[str, Any], now: datetime, *, is_current: Callable[[], bool]) -> bool:
+        cache = self._cache
+        if not cache._prefix or now.tzinfo is None:
+            return False
+        try:
+            if not _valid_landing(data) or not _valid_landing_dates(data, now.astimezone(cache._tz)):
+                return False
+            body = _json_bytes({"revision": cache._store_revision, "as_of": now.astimezone(cache._tz).isoformat(), "data": data})
+            if len(body) + _HEADER_BYTES > _LANDING_MAX_BYTES or not cache._current(timeout=_WRITE_BUSY_TIMEOUT):
+                return False
+            cache._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            return _private_directory(cache._path.parent) and cache._publish(bytearray(body), is_current)
+        except (*_IO_ERRORS, *_DATA_ERRORS):
+            return False
