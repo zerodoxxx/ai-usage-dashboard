@@ -29,6 +29,8 @@ Codex and Claude accept epoch seconds and milliseconds as numbers or numeric str
 
 `codex-hook` reads the named rollout and local thread metadata. It handles modern per-response usage and older token-count records. It uses the agent transcript for `SubagentStop`. A later hook can retry incomplete input or a missed deadline. If Codex reports only a total or a total above the sum of its components, the hook preserves the unexplained portion without assigning it to input or output. The routing simulator includes those tokens in the applicable routed, untouched or excluded total. Pricing by component cannot estimate a charge for that portion.
 
+A total-only status can indicate context-window capacity. When a separate cumulative breakdown accounts for missing usage, the hook keeps the exact responses and records the difference without adding a call. It assigns no price to any remaining unexplained count.
+
 A recorded turn start fixes its service tier once the initial setting is known. A subsequent thread setting applies to the next turn, even when usage arrives late. A response-specific tier takes precedence. An explicit unrecognized tier stays unpriced.
 
 ### Claude Code
@@ -99,7 +101,7 @@ net savings = cost without caching − cost with caching
 
 Reasoning tokens are a subset of output. Claude 5-minute and 1-hour cache writes are retained separately and priced at 1.25× and 2× input rates; writes can make net savings negative. Cache writes without a specific write rate use the regular input rate.
 
-The cache hit rate is `cache read / (uncached input + cache read + cache write)`, as a percentage. Providers without cache writes (Codex, AGY) reduce to cache read / (uncached input + cache read). Claude previously showed about 100% because cache writes were left out of the denominator; with them included, the overall figure for the author's data is about 96%. The SQL views `provider_daily_summary` and `provider_model_summary` (and the legacy AGY-only `daily_summary` and `model_summary`) use the same definition, counting `cache_write_tokens` only for rows whose `cache_write_mode` is `additive`. Writers create missing views and update recognized historical definitions in the write transaction. Custom definitions and `PRAGMA user_version` stay unchanged.
+The cache hit rate is `cache read / (uncached input + cache read + cache write)`, as a percentage. When a record has zero cache writes, this reduces to cache read / (uncached input + cache read). Claude previously showed about 100% because cache writes were left out of the denominator; with them included, the overall figure for the author's data is about 96%. The SQL views `provider_daily_summary` and `provider_model_summary` (and the legacy AGY-only `daily_summary` and `model_summary`) use the same definition, counting `cache_write_tokens` only for rows whose `cache_write_mode` is `additive`. Writers create missing views and update recognized historical definitions in the write transaction. Custom definitions and `PRAGMA user_version` stay unchanged.
 
 Legacy AGY `embedded_in_input` cache-write counts are diagnostic and are zeroed on read to avoid counting them twice. New AGY snapshots have zero additive writes because no cache-write field has been observed in agy's recorded usage. Token provenance (`estimated`/`token_source`) is separate from cost provenance (`cost_source`/`pricing_status`); token provenance is stored at session level, with finer provenance on events where available.
 

@@ -55,6 +55,10 @@ impl Usage {
             ..Tokens::default()
         }
     }
+    fn apply(self, event: &mut Call) {
+        event.tokens = self.tokens();
+        event.note_codex_total(self.0[5]);
+    }
     fn delta(self, old: Self) -> Self {
         if self.0.iter().zip(old.0).any(|(a, b)| *a < b) {
             return self;
@@ -167,6 +171,7 @@ impl Stream {
             .saturating_add(target.0[2])
             .saturating_add(target.0[4]);
         let excess = target.0[5].saturating_sub(classified).max(0);
+        let writes_outside_total = target.0[5] == target.0[0].saturating_add(target.0[2]);
         for (usage, extra) in self
             .metrics
             .iter_mut()
@@ -174,12 +179,12 @@ impl Stream {
         {
             usage.0[5] = usage.0[0]
                 .saturating_add(usage.0[2])
-                .saturating_add(usage.0[4])
+                .saturating_add(if writes_outside_total { 0 } else { usage.0[4] })
                 .saturating_add(extra);
         }
         for (event, usage) in self.events.iter_mut().zip(self.metrics.iter_mut()) {
             usage.0[1] = usage.0[0].min(usage.0[1]);
-            event.tokens = usage.tokens();
+            usage.apply(event);
             let m = event.metadata.as_object_mut().unwrap();
             m.insert("tps_trustworthy".into(), json!(false));
             m.remove("ttft_seconds");
@@ -226,12 +231,13 @@ impl Timing {
         }
         self.start = None;
         self.end = None;
-        Call {
+        let mut event = Call {
             at: end.or(fallback),
-            tokens: usage.tokens(),
             metadata: meta,
             ..Default::default()
-        }
+        };
+        usage.apply(&mut event);
+        event
     }
 }
 
@@ -628,22 +634,30 @@ pub(super) fn parse(path: &Path, deadline: Deadline) -> Result<Snapshot, String>
                 && stream.sum.has_components()
                 && total.0[5] >= stream.sum.0[5]
             {
-                // A cumulative record with no components says nothing about the
-                // already-observed breakdown. Keep those calls intact, and
-                // represent any additional count separately without pricing it.
+                // A context-window status can supply just a total. Preserve
+                // exact responses and use only independently known cumulative
+                // components for the gap. Never price the capacity itself.
                 let mut events = stream.events;
-                let known = events.iter().map(|e| e.tokens.total()).sum::<i64>();
+                let known = events.iter().map(Call::codex_total).sum::<i64>();
                 let remainder = total.0[5].saturating_sub(known);
                 if remainder > 0 {
-                    events.push(Call {
+                    let mut extra = Call {
                         at: last.or(first),
-                        tokens: Tokens {
-                            unclassified: remainder,
-                            ..Tokens::default()
-                        },
                         metadata: json!({"synthetic": true, "call_count": 0}),
                         ..Call::default()
-                    });
+                    };
+                    let delta = total.delta(stream.sum);
+                    delta.apply(&mut extra);
+                    if extra.codex_total() != remainder
+                        || delta.0[1] > delta.0[0]
+                        || delta.0[3] > delta.0[2]
+                    {
+                        extra.tokens = Tokens {
+                            unclassified: remainder,
+                            ..Default::default()
+                        };
+                    }
+                    events.push(extra);
                 }
                 events
             } else if stream.sum == total {
@@ -652,15 +666,23 @@ pub(super) fn parse(path: &Path, deadline: Deadline) -> Result<Snapshot, String>
                 stream.reconcile(total).events
             }
         }
-        None if !total.empty() => vec![Call {
-            at: last.or(first),
-            tokens: total.tokens(),
-            metadata: json!({}),
-            ..Default::default()
-        }],
+        None if !total.empty() => {
+            let mut event = Call {
+                at: last.or(first),
+                metadata: json!({}),
+                ..Default::default()
+            };
+            total.apply(&mut event);
+            vec![event]
+        }
         None => vec![],
     };
-    let snapshot_tokens = total.tokens();
+    let mut snapshot_tokens = total.tokens();
+    if snapshot_tokens.writes > 0 {
+        // An excluded write on one response must not consume an unclassified
+        // count supplied by a different response in the same session.
+        snapshot_tokens.unclassified = events.iter().map(|e| e.tokens.unclassified).sum();
+    }
     Ok(Snapshot {
         model: if ctx.active_model.is_empty() {
             ctx.model

@@ -122,3 +122,59 @@ fn agy_recorded_and_estimated_timestamps_use_dashboard_timezone() {
         assert_eq!(timestamp, expected, "{id}");
     }
 }
+
+#[test]
+fn claude_copied_response_orders_stored_wall_times_in_the_dashboard_zone() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("usage.db");
+    let capture = |id: &str, timestamp: &str, input: i64| {
+        let path = dir.path().join(format!("{id}.jsonl"));
+        fs::write(&path, json!({
+            "type":"assistant","sessionId":id,"timestamp":timestamp,
+            "message":{"id":"msg_shared","model":"claude-opus-5-5","usage":{"input_tokens":input}}
+        }).to_string()).unwrap();
+        let mut hook = Command::new(env!("CARGO_BIN_EXE_ai-usage-dashboard"))
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("AI_USAGE_OFFLINE", "1")
+            .env("AI_USAGE_TIMEZONE", "Asia/Kolkata")
+            .args(["claude-hook", "--db"])
+            .arg(&db)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            hook.stdin.take().unwrap(),
+            "{}",
+            json!({"hook_event_name":"Stop","session_id":id,"transcript_path":path})
+        )
+        .unwrap();
+        assert!(hook.wait_with_output().unwrap().status.success());
+    };
+    capture("original", "2026-12-01T10:00:00", 100);
+    let conn = Connection::open(&db).unwrap();
+    let read = || {
+        conn.query_row("SELECT session_id,total_tokens,timestamp,(SELECT count(*) FROM token_events) FROM token_events",
+        [],|r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?))).unwrap()
+    };
+    assert_eq!(read().2, "2026-12-01T04:30:00+00:00");
+    // Only a nonstandard database writer would have stored the bare wall time.
+    conn.execute(
+        "UPDATE token_events SET timestamp='2026-12-01 10:00:00'",
+        [],
+    )
+    .unwrap();
+    capture("resumed", "2026-12-01T05:00:00Z", 150);
+    assert_eq!(
+        read(),
+        (
+            "claude-code:original".into(),
+            150,
+            "2026-12-01T05:00:00+00:00".into(),
+            1
+        )
+    );
+    capture("older", "2026-12-01T04:45:00Z", 90);
+    assert_eq!(read().1, 150);
+}

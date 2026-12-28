@@ -658,6 +658,7 @@ fn session_row(
     let mut mixed = false;
     let mut events = Vec::new();
     let mut totals = Totals::default();
+    let mut excluded_writes = 0;
     if let Some(stmt) = stmt {
         let mut raw = if paired.is_some() {
             stmt.query(rusqlite::params![id, format!("antigravity:{id}"), tool])?
@@ -672,6 +673,9 @@ fn session_row(
             }
             .or(fallback);
             let t = usage(row, tool);
+            if t.writes > 0 && tool == "codex" {
+                excluded_writes += t.codex_excluded_writes(count(row, 17));
+            }
             let raw_meta = text(row, 11);
             let legacy;
             let em = match serde_json::from_str::<Meta<'_>>(raw_meta) {
@@ -862,6 +866,17 @@ fn session_row(
     let mut reported_total = count(header, 17).max(paired.map_or(0, |h| count(h, 17)));
     if header_usage.total() > 0 || reported_total > 0 {
         let mut authoritative = header_usage;
+        // An excluded write can mask another call's unclassified tokens
+        // in the header. Restore them only when all other counters agree.
+        if excluded_writes > 0
+            && totals.tokens.total() - excluded_writes == reported_total
+            && (Tokens {
+                unclassified: totals.tokens.unclassified,
+                ..header_usage
+            }) == totals.tokens
+        {
+            authoritative.unclassified = totals.tokens.unclassified;
+        }
         if reported_total > 0 && authoritative.unclassified == 0 {
             authoritative.unclassified = totals
                 .tokens

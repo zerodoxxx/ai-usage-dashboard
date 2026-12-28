@@ -75,7 +75,7 @@ Remove `--dry-run` for each provider you want to install. Each installer stores 
 
 Codex runs `$CODEX_HOME/usage-publisher/launch.py` directly (by default, `~/.codex/usage-publisher/launch.py`). Despite its historical name this file is a native executable. The installer backs up the recognized Python launcher and refuses to replace an unknown file or symlink.
 
-The installer recognizes a symlink to the Codex home and the four matching definitions from the old installer, including custom Python wrappers. It never runs a wrapper to identify it. If an unrecognized hook still invokes the Python launcher, migration stops before replacing it. Inspect the command in `hooks.json` and update that hook before reinstalling.
+The installer recognizes a symlink to the Codex home and the four matching definitions from the old installer, including custom Python wrappers. It never runs a wrapper to identify it. If an unrecognized hook still invokes the Python launcher, migration stops before replacing it. This check covers customized launcher paths starting with `~/`, `$HOME` or `$CODEX_HOME`. Inspect the command in `hooks.json` and update that hook before reinstalling.
 
 On first install or migration from Python or a versioned Rust command, review the four changed definitions in `/hooks`, then start a fresh session or reopen Codex Desktop. Later binary-only installs switch the executable atomically and leave `hooks.json` untouched. Changes to the hook command, including the database path, still require review. A service restart alone does not update installed hooks. Check the [writer reference](SHARED_USAGE_DB.md#writers-and-hooks) for provider paths, backfill and status commands.
 

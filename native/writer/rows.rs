@@ -36,7 +36,14 @@ pub(super) fn metadata(text: Option<String>) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 pub(super) fn parse_time(text: Option<String>) -> Option<Time> {
-    crate::period::parse_timestamp_str(&text?, chrono_tz::UTC)
+    let raw = text?;
+    // Native and historical publishers write an explicit offset. Only
+    // resolve the dashboard zone for less common, externally written rows.
+    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(raw.trim()) {
+        return Some(at.with_timezone(&chrono_tz::UTC));
+    }
+    crate::period::parse_timestamp_str(&raw, crate::period::timezone())
+        .map(|at| at.with_timezone(&chrono_tz::UTC))
 }
 fn safe(value: &Value, fields: &[&str]) -> String {
     let mut out = json!({});
@@ -112,7 +119,7 @@ fn read_events(db: &Connection, provider: &str, id: &str) -> DbResult<Vec<Call>>
         // Internal marker identifying the exact stored row if this event wins
         // reconciliation. The marker is removed by the metadata allowlist.
         meta["_retained_row_id"] = json!(r.get::<_, i64>("id")?);
-        Ok(Call {
+        let mut event = Call {
             id: r.get::<_, Option<String>>("event_id")?.unwrap_or_default(),
             at: if r.get::<_, bool>("timestamp_missing")? {
                 None
@@ -124,7 +131,11 @@ fn read_events(db: &Connection, provider: &str, id: &str) -> DbResult<Vec<Call>>
             cost: cost(r)?,
             reported: r.get("reported_cost_usd")?,
             metadata: meta,
-        })
+        };
+        if provider == "codex" && event.tokens.writes > 0 {
+            event.note_codex_total(r.get("total_tokens")?);
+        }
+        Ok(event)
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -350,7 +361,11 @@ fn persist(
             t.output,
             t.writes,
             t.reasoning,
-            t.total(),
+            if provider == "codex" {
+                s.codex_total()
+            } else {
+                t.total()
+            },
             s.calls,
             steps,
             s.reported.unwrap_or(c.usd),
@@ -441,7 +456,11 @@ fn persist(
             t.output,
             t.writes,
             t.reasoning,
-            t.total(),
+            if provider == "codex" {
+                e.codex_total()
+            } else {
+                t.total()
+            },
             e.reported.unwrap_or(c.usd),
             provider,
             t.w5,

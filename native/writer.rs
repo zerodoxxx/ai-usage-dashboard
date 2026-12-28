@@ -19,6 +19,31 @@ pub struct Call {
     pub reported: Option<f64>,
     pub metadata: Value,
 }
+
+impl Call {
+    // Some Codex responses include cache-write detail but report input +
+    // output as the total. Carry the convention through deduplication. This
+    // marker is internal, never part of the stored metadata allowlist.
+    pub(crate) fn note_codex_total(&mut self, total: i64) {
+        if self.tokens.writes > 0 {
+            self.metadata["_writes_outside_total"] =
+                (self.tokens.codex_excluded_writes(total) > 0).into();
+        }
+    }
+
+    fn writes_outside_total(&self) -> i64 {
+        if self.tokens.writes > 0 && self.metadata["_writes_outside_total"] == true {
+            self.tokens.writes
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn codex_total(&self) -> i64 {
+        self.tokens.total() - self.writes_outside_total()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub id: String,
@@ -37,6 +62,23 @@ pub struct Snapshot {
     pub reported: Option<f64>,
     pub events: Vec<Call>,
     pub metadata: Value,
+}
+
+impl Snapshot {
+    pub(crate) fn codex_total(&self) -> i64 {
+        let t = self.tokens;
+        if t.writes == 0 {
+            return t.total();
+        }
+        // Different fragments can use different conventions. Count each
+        // surviving response once, even if it was also seen in a replay.
+        let excluded = self
+            .events
+            .iter()
+            .map(Call::writes_outside_total)
+            .sum::<i64>();
+        t.total() - excluded.min(t.writes)
+    }
 }
 #[path = "writer/legacy.rs"]
 mod legacy;

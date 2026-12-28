@@ -315,7 +315,7 @@ fn merge(mut parts: Vec<Snapshot>) -> Result<Snapshot, String> {
                 t.output,
                 t.reasoning,
                 t.writes,
-                t.unclassified,
+                e.codex_total(),
             );
             if !e.id.is_empty()
                 && known
@@ -357,7 +357,7 @@ fn merge(mut parts: Vec<Snapshot>) -> Result<Snapshot, String> {
                     t.output,
                     t.reasoning,
                     t.writes,
-                    t.unclassified,
+                    e.codex_total(),
                 );
                 if let Some(&i) = seen.get(&sig) {
                     let old: &mut Call = &mut events[i];
@@ -549,7 +549,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let capture = stdin_snapshot(root, deadline).and_then(|snapshot| {
         let Some(s) = snapshot else { return Ok(None) };
         check(deadline)?;
-        let total = s.tokens.total();
+        let total = s.codex_total();
         let accepted = writer::write(&db, "codex", &[s], deadline)?;
         Ok((!accepted.is_empty()).then_some(total))
     });

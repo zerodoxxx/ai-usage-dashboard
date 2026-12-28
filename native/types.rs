@@ -25,6 +25,15 @@ impl Tokens {
     pub fn input(&self) -> i64 {
         self.uncached + self.cached + self.writes
     }
+    /// Codex can report cache writes as detail within input, or add them
+    /// to the provider total. Only recognize the former on an exact match.
+    pub(crate) fn codex_excluded_writes(&self, reported: i64) -> i64 {
+        if reported > 0 && reported == self.uncached + self.cached + self.output {
+            self.writes
+        } else {
+            0
+        }
+    }
 }
 impl std::ops::AddAssign for Tokens {
     fn add_assign(&mut self, other: Self) {

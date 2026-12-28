@@ -195,12 +195,33 @@ fn shell_quote(s: &str) -> String {
 }
 
 fn shell_words(s: &str) -> Option<Vec<String>> {
+    shell_words_with_roots(s, &[])
+}
+
+// Only the check for possible launcher consumers supplies path aliases.
+// Hook ownership always requires the literal command written by the installer.
+fn shell_words_with_roots(s: &str, roots: &[(&str, &str)]) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut part = String::new();
     let mut state = 0;
     let mut active = false;
     let mut iter = s.chars();
-    while let Some(c) = iter.next() {
+    while !iter.as_str().is_empty() {
+        let rest = iter.as_str();
+        let c = iter.next()?;
+        if part.is_empty()
+            && (c == '$' && state != 1 || c == '~' && !active)
+            && let Some((tail, root)) = roots.iter().find_map(|(alias, root)| {
+                let tail = rest.strip_prefix(alias)?;
+                (tail.starts_with('/') || state == 2 && tail.starts_with('"'))
+                    .then_some((tail, root))
+            })
+        {
+            part.push_str(root);
+            active = true;
+            iter = tail.chars();
+            continue;
+        }
         match state {
             0 => match c {
                 '\'' => {
@@ -502,6 +523,15 @@ fn has_unrecognized_codex_launcher_consumer(doc: &Value, publisher: &Path) -> bo
     let Some(events) = doc.get("hooks").and_then(Value::as_object) else {
         return false;
     };
+    let home = std::env::var("HOME").ok();
+    let mut roots = Vec::new();
+    if let Some(path) = home.as_deref().filter(|s| !s.is_empty()) {
+        roots.extend([("~", path), ("$HOME", path), ("${HOME}", path)]);
+    }
+    // CODEX_HOME may only be set at hook runtime when installing with --codex-home.
+    if let Some(path) = publisher.parent().and_then(Path::to_str) {
+        roots.extend([("$CODEX_HOME", path), ("${CODEX_HOME}", path)]);
+    }
     events
         .iter()
         .flat_map(|(event, groups)| {
@@ -522,14 +552,23 @@ fn has_unrecognized_codex_launcher_consumer(doc: &Value, publisher: &Path) -> bo
             let Some(command) = handler.get("command").and_then(Value::as_str) else {
                 return false;
             };
-            let Some(words) = shell_words(command) else {
+            let Some(words) = shell_words_with_roots(command, &roots) else {
+                // A compound shell expression cannot be parsed safely. Check
+                // for a launcher reference conservatively, without running it.
+                let mut expanded = command.to_owned();
+                for (alias, path) in &roots {
+                    expanded = expanded.replace(alias, path);
+                }
                 let configured = publisher.join(launcher::NAME);
                 let canonical = fs::canonicalize(publisher)
                     .ok()
                     .map(|path| path.join(launcher::NAME));
                 return std::iter::once(&configured)
                     .chain(canonical.iter())
-                    .any(|path| path.to_str().is_some_and(|path| command.contains(path)));
+                    .any(|path| {
+                        path.to_str()
+                            .is_some_and(|path| command.contains(path) || expanded.contains(path))
+                    });
             };
             let mut index = usize::from(words.first().is_some_and(|word| word == "env"));
             while words
