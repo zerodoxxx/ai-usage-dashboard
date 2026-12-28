@@ -400,9 +400,6 @@ impl Catalog {
     }
     pub(crate) fn observed(&self) -> Vec<(String, String)> {
         let db = self.0.lock().unwrap();
-        if db.index.is_empty() {
-            return vec![];
-        }
         db.memo
             .iter()
             .flat_map(|(provider, names)| {

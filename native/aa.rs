@@ -12,7 +12,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
-use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::{
+    Deserialize, Serialize,
+    de::{Deserializer, MapAccess, SeqAccess, Visitor},
+};
 use serde_json::{Map, Number, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -22,7 +25,7 @@ const MAX_PAGES: u64 = 50;
 const BUDGET: Duration = Duration::from_secs(8);
 const ENDPOINT: &str = "https://artificialanalysis.ai/api/v2/language/models/free";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Catalog {
     pub status: String,
     pub rows: Vec<Value>,

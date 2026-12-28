@@ -108,7 +108,31 @@ fn classify(s: &Session, parents: Option<&Parents>) -> &'static str {
     }
 }
 
+/// Resolve the optional benchmark in the long-lived HTTP process. Capability
+/// options use the bundled snapshot and require no lookup. Capability scenarios
+/// may read a cached legacy catalog but must never schedule a network refresh.
+pub(crate) fn benchmark(p: &Params) -> Option<aa::Catalog> {
+    let capable = enabled(p);
+    if capable && !p.contains_key("source_model") {
+        None
+    } else if capable {
+        Some(aa::get_cached_catalog())
+    } else {
+        Some(aa::get_catalog())
+    }
+}
+
 pub fn query(p: &Params, sessions: &[Session], catalog: &Catalog) -> Result<Value, String> {
+    validate(p)?;
+    query_with_benchmark(p, sessions, catalog, benchmark(p))
+}
+
+pub(crate) fn query_with_benchmark(
+    p: &Params,
+    sessions: &[Session],
+    catalog: &Catalog,
+    benchmark: Option<aa::Catalog>,
+) -> Result<Value, String> {
     validate(p)?;
     let links = if sessions.is_empty() {
         Parents::new()
@@ -127,11 +151,7 @@ pub fn query(p: &Params, sessions: &[Session], catalog: &Catalog) -> Result<Valu
     let mut legacy = None;
     let mut rows = Vec::new();
     if !capable || scenario {
-        let data = if capable {
-            aa::get_cached_catalog()
-        } else {
-            aa::get_catalog()
-        };
+        let data = benchmark.ok_or("Missing benchmark catalog")?;
         let info =
             json!({"status":data.status,"version":data.version,"fetched_at":data.fetched_at});
         if capable {

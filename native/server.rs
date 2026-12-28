@@ -7,7 +7,7 @@ use crate::{
     routing, store,
     types::*,
     views::Query,
-    worker::{Action, Error, Worker},
+    worker::{Action, Error, Reply, Worker},
 };
 use axum::{
     Json, Router,
@@ -117,9 +117,9 @@ impl Dashboard {
         })
     }
     fn prices(&self) -> Catalog {
+        let mut guard = self.rate_state.lock().unwrap();
         let file = cache::stamp(&pricing::cache_path());
         let generation = pricing::generation();
-        let mut guard = self.rate_state.lock().unwrap();
         if let Some((stamp, loaded, prices)) = &*guard
             && *stamp == file
             && *loaded == generation
@@ -127,10 +127,28 @@ impl Dashboard {
             return prices.clone();
         }
         let prices = Catalog::load();
+        if let Some((_, _, previous)) = &*guard {
+            for (provider, model) in previous.observed() {
+                prices.observe(&provider, &model);
+            }
+        }
         *guard = Some((file, generation, prices.clone()));
         prices
     }
-    fn refresh(self: &Arc<Self>) {
+    fn compute(&self, q: &Query, action: Action, current: Time) -> Api<Reply> {
+        let mut reply = self
+            .analytics
+            .compute(q, action, current, &self.prices())
+            .map_err(process_error)?;
+        // The pricing endpoint may have reloaded the catalog during the scan.
+        if let Some((_, _, catalog)) = &*self.rate_state.lock().unwrap() {
+            for (provider, model) in reply.observed.drain(..) {
+                catalog.observe(&provider, &model);
+            }
+        }
+        Ok(reply)
+    }
+    fn refresh(&self) {
         if env::var("AI_USAGE_OFFLINE").as_deref() == Ok("1") {
             return;
         }
@@ -139,14 +157,15 @@ impl Dashboard {
             return;
         }
         *last = Some(Instant::now());
-        let app = self.clone();
-        tokio::task::spawn_blocking(move || {
-            if pricing::refresh().is_err() {
-                *app.rate_state.lock().unwrap() = None;
-            }
+        tokio::task::spawn_blocking(|| {
+            // Both success and failure publish metadata under a new generation.
+            let _ = pricing::refresh();
         });
     }
     fn rebuild(&self, q: &Query) -> Api<Body> {
+        self.rebuild_with(q, |current| self.compute(q, Action::Usage, current))
+    }
+    fn rebuild_with(&self, q: &Query, mut read: impl FnMut(Time) -> Api<Reply>) -> Api<Body> {
         for attempt in 0..3 {
             let current = now();
             let revision = Revision::current(&self.db, current);
@@ -154,26 +173,24 @@ impl Dashboard {
                 return Ok(cached);
             }
             q.window(current).map_err(invalid)?;
-            let reply = self
-                .analytics
-                .compute(q, Action::Usage, current, &self.prices())
-                .map_err(process_error)?;
+            let reply = read(current)?;
             let result = reply.bill.unwrap_or_else(|| reply.body.clone());
-            if revision != Revision::current(&self.db, now()) {
-                if attempt < 2 {
-                    continue;
-                }
-                // A pinned read is consistent on its own, but no longer current for the cache.
-                return Ok(result);
+            let end = Revision::current(&self.db, now());
+            let changed = revision != end;
+            if !reply.cacheable {
+                self.cache.lock().unwrap().clear();
             }
-            if reply.cacheable {
+            if changed && attempt < 2 {
+                continue;
+            }
+            // A consistent read under sustained writes still advances automatic
+            // polls. A fresh request must re-read, even if the WAL cycles back.
+            if reply.cacheable && revision.compatible(&end) {
                 let mut cache = self.cache.lock().unwrap();
                 if q.view == "bill" {
-                    cache.put(q.details(), revision.clone(), reply.body);
-                    cache.put(q.clone(), revision, result.clone())
-                } else {
-                    cache.put(q.clone(), revision, reply.body);
+                    cache.put(q.details(), revision.clone(), reply.body, changed);
                 }
+                cache.put(q.clone(), revision, result.clone(), changed);
             }
             return Ok(result);
         }
@@ -185,12 +202,16 @@ impl Dashboard {
         let hit = self.cache.lock().unwrap().get(&q, &revision, stale);
         let app = self.clone();
         if let Some((body, refresh)) = hit {
-            if refresh && let Ok(permit) = self.worker.clone().try_lock_owned() {
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    if app.rebuild(&q).is_err() {
-                        app.cache.lock().unwrap().failure(&q)
-                    }
+            if refresh {
+                tokio::spawn(async move {
+                    let _permit = app.worker.lock().await;
+                    let reader = app.clone();
+                    let query = q.clone();
+                    let result = tokio::task::spawn_blocking(move || reader.rebuild(&query)).await;
+                    app.cache
+                        .lock()
+                        .unwrap()
+                        .finish_refresh(&q, !matches!(result, Ok(Ok(_))));
                 });
             }
             return Ok(body);
@@ -264,10 +285,7 @@ async fn secondary(app: App, mut p: Params, simulation: bool) -> Api<Response> {
         } else {
             Action::Page(p)
         };
-        let reply = app
-            .analytics
-            .compute(&q, action, current, &app.prices())
-            .map_err(process_error)?;
+        let reply = app.compute(&q, action, current)?;
         Ok((
             [(header::CONTENT_TYPE, "application/json")],
             reply.body.bytes,
@@ -386,3 +404,6 @@ pub async fn run(host: &str, port: u16, open: bool) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())
 }
+
+#[cfg(test)]
+mod tests;

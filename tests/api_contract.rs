@@ -233,3 +233,86 @@ fn removed_and_replaced_store_does_not_serve_a_warm_response() {
     let _db = server.seed();
     assert_eq!(server.json(url)["summary"]["total_tokens"], 120);
 }
+
+#[test]
+fn stale_poll_cannot_revive_a_store_found_unreadable_by_another_view() {
+    let server = Server::new();
+    drop(server.seed());
+    let url = "/api/usage?time_range=all&view=summary";
+    let (_, headers, _) = server.fetch(url, "");
+    fs::write(server.root.path().join("usage.db"), b"unreadable store").unwrap();
+    assert_eq!(
+        server.json("/api/usage?time_range=all")["store"]["readable"],
+        false
+    );
+    let (code, _, body) = server.fetch(
+        &format!("{url}&allow_stale=true"),
+        &format!("If-None-Match: {}\r\n", etag(&headers)),
+    );
+    assert_eq!(code, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["store"]["readable"],
+        false
+    );
+}
+
+#[test]
+fn replacing_the_database_never_leaks_previous_usage_on_a_stale_poll() {
+    let server = Server::new();
+    drop(server.seed());
+    let url = "/api/usage?time_range=all&view=summary";
+    assert_eq!(server.json(url)["summary"]["total_tokens"], 120);
+    let replacement = server.root.path().join("replacement.db");
+    let db = Connection::open(&replacement).unwrap();
+    db.execute_batch("CREATE TABLE marker (id INTEGER);")
+        .unwrap();
+    drop(db);
+    fs::rename(replacement, server.root.path().join("usage.db")).unwrap();
+    let usage = server.json(&format!("{url}&allow_stale=true"));
+    assert_eq!(usage["store"]["readable"], true);
+    assert_eq!(usage["summary"]["total_tokens"], 0);
+}
+
+fn write_rate(server: &Server, rate: f64) {
+    let dir = server.root.path().join(".cache/ai-usage-dashboard");
+    fs::create_dir_all(&dir).unwrap();
+    let mut index = json!({});
+    for i in 0..21 {
+        let name = if i == 0 {
+            "gpt-5.5".to_owned()
+        } else {
+            format!("test-{i}")
+        };
+        index[name] = json!({"litellm_provider":(["openai","anthropic","gemini"][i%3]),
+            "uncached_input":rate,"cached_input":0.5,"output":2.0});
+    }
+    let feed = json!({"source":"litellm","schema_version":1,"fetched_at":"2026-01-01T00:00:00Z",
+        "source_url":"https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json","index":index});
+    fs::write(dir.join("new"), feed.to_string()).unwrap();
+    fs::rename(dir.join("new"), dir.join("litellm-pricing.json")).unwrap();
+}
+
+#[test]
+fn pricing_refresh_reapplies_discovery_without_another_usage_request() {
+    for start_with_feed in [true, false] {
+        let server = Server::new();
+        let _db = server.seed();
+        if start_with_feed {
+            write_rate(&server, 7.);
+        }
+        let url = "/api/usage?time_range=all&view=summary";
+        assert_eq!(server.json(url)["summary"]["total_tokens"], 120);
+        let first = server.json("/api/pricing");
+        assert_eq!(
+            first["gpt-5.5"]["uncached_input"],
+            if start_with_feed { 7. } else { 5. }
+        );
+        write_rate(&server, 9.);
+        let updated = server.json("/api/pricing");
+        assert_eq!(updated["__meta__"]["source"], "litellm-cache");
+        assert_eq!(updated["gpt-5.5"]["uncached_input"], 9.);
+        assert!(updated.get("test-3").is_none());
+        let second = server.json(&format!("{url}&allow_stale=true"));
+        assert_eq!(second, server.json(url));
+    }
+}

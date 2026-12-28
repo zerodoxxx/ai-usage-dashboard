@@ -2,6 +2,7 @@
 //! Its only connection is a pair of anonymous pipes. Closing stdin also shuts it down
 //! if the launcher stops the parent while the worker is still warm.
 use crate::{
+    aa,
     cache::{Body, Revision},
     groups, period,
     pricing::Catalog,
@@ -31,6 +32,7 @@ pub enum Action {
 struct Request {
     query: Query,
     action: Action,
+    benchmark: Option<aa::Catalog>,
     micros: i64,
 }
 #[derive(Serialize, Deserialize, Debug)]
@@ -50,6 +52,7 @@ struct Meta {
     bill: Option<Value>,
 }
 pub struct Reply {
+    pub observed: Vec<(String, String)>,
     pub body: Body,
     pub bill: Option<Body>,
     pub cacheable: bool,
@@ -108,11 +111,8 @@ impl Process {
             Err(e) => return Ok(Err(e)),
         };
         let body = Body::from_bytes(line(&mut self.output)?);
-        // Preserve discovery across idle worker exits and for /api/pricing.
-        for (provider, model) in meta.observed {
-            self.prices.observe(&provider, &model);
-        }
         Ok(Ok(Reply {
+            observed: meta.observed,
             body,
             bill: meta.bill.as_ref().map(Body::new),
             cacheable: meta.cacheable,
@@ -131,9 +131,16 @@ impl Worker {
         prices: &Catalog,
     ) -> Result<Reply, Error> {
         let mut guard = self.0.lock().unwrap();
+        // This method runs on the parent's blocking pool. The catalog's refresh
+        // and retry state must outlive an idle analytics subprocess.
+        let benchmark = match &action {
+            Action::Simulation(params) => routing::benchmark(params),
+            _ => None,
+        };
         let req = Request {
             query: q.clone(),
             action,
+            benchmark,
             micros: now.timestamp_micros(),
         };
         if guard
@@ -232,7 +239,8 @@ impl Pages {
                 } else {
                     vec![]
                 };
-                routing::query(&params, &sessions, prices).map_err(Error::Invalid)?
+                routing::query_with_benchmark(&params, &sessions, prices, req.benchmark)
+                    .map_err(Error::Invalid)?
             }
             Action::Page(mut params) => {
                 params.insert("tool".into(), q.tool.clone());

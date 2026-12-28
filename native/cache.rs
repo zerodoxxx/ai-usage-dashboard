@@ -38,6 +38,7 @@ pub struct Revision {
     rates: Option<FileStamp>,
     generation: u64,
     minute: i64,
+    day: chrono::NaiveDate,
     timezone: chrono_tz::Tz,
 }
 impl Revision {
@@ -51,11 +52,25 @@ impl Revision {
             rates: stamp(&pricing::cache_path()),
             generation: pricing::generation(),
             minute: now.timestamp().div_euclid(60),
+            day: now.date_naive(),
             timezone: now.timezone(),
         }
     }
-    pub fn exists(&self) -> bool {
-        self.db.is_some()
+    // A poll can lag ordinary writes, but must not reuse a different store,
+    // a different calendar window or a total computed under different rates.
+    pub fn compatible(&self, other: &Self) -> bool {
+        let (Some(a), Some(b)) = (&self.db, &other.db) else {
+            return false;
+        };
+        #[cfg(unix)]
+        let same_file = (a.identity.0, a.identity.1) == (b.identity.0, b.identity.1);
+        #[cfg(not(unix))]
+        let same_file = a == b;
+        same_file
+            && self.day == other.day
+            && self.timezone == other.timezone
+            && self.rates == other.rates
+            && self.generation == other.generation
     }
 }
 #[derive(Clone)]
@@ -87,34 +102,54 @@ struct Entry {
     rev: Revision,
     body: Body,
     failed: Option<Instant>,
+    stale_only: bool,
 }
 #[derive(Default)]
 pub struct Cache {
     entries: VecDeque<Entry>,
     size: usize,
+    refreshing: Vec<Query>,
 }
 impl Cache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.size = 0;
+    }
+    // A true second element reserves one refresh, including time spent
+    // waiting behind another view. Keep reservations bounded across evictions.
     pub fn get(&mut self, q: &Query, rev: &Revision, allow_stale: bool) -> Option<(Body, bool)> {
-        if !rev.exists() {
+        if rev.db.is_none() {
+            self.clear();
             return None;
         }
         let idx = self.entries.iter().position(|e| e.query == *q)?;
         let entry = self.entries.remove(idx)?;
-        let stale = entry.rev != *rev;
+        if !entry.rev.compatible(rev) {
+            self.size -= entry.body.bytes.len();
+            return None;
+        }
+        let stale = entry.stale_only || entry.rev != *rev;
         let retry = stale
+            && allow_stale
+            && self.refreshing.len() < MAX_VIEWS
+            && !self.refreshing.contains(q)
             && entry
                 .failed
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if retry {
+            self.refreshing.push(q.clone());
+        }
         let answer = (!stale || allow_stale).then(|| (entry.body.clone(), retry));
         self.entries.push_back(entry);
         answer
     }
-    pub fn failure(&mut self, q: &Query) {
-        if let Some(e) = self.entries.iter_mut().find(|e| e.query == *q) {
+    pub fn finish_refresh(&mut self, q: &Query, failed: bool) {
+        self.refreshing.retain(|pending| pending != q);
+        if failed && let Some(e) = self.entries.iter_mut().find(|e| e.query == *q) {
             e.failed = Some(Instant::now());
         }
     }
-    pub fn put(&mut self, query: Query, rev: Revision, body: Body) {
+    pub fn put(&mut self, query: Query, rev: Revision, body: Body, stale_only: bool) {
         if let Some(i) = self.entries.iter().position(|e| e.query == query) {
             self.size -= self.entries.remove(i).unwrap().body.bytes.len();
         }
@@ -127,6 +162,7 @@ impl Cache {
             rev,
             body,
             failed: None,
+            stale_only,
         });
         while self.entries.len() > MAX_VIEWS || self.size > MAX_BYTES {
             self.size -= self.entries.pop_front().unwrap().body.bytes.len();
