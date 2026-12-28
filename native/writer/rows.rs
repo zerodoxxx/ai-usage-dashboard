@@ -65,7 +65,7 @@ fn cost(r: &Row) -> rusqlite::Result<Option<Cost>> {
 }
 fn tokens(r: &Row) -> rusqlite::Result<Tokens> {
     let cached = r.get("cached_input_tokens")?;
-    Ok(Tokens {
+    let mut tokens = Tokens {
         uncached: r.get::<_, i64>("input_tokens")? - cached,
         cached,
         output: r.get("output_tokens")?,
@@ -73,7 +73,12 @@ fn tokens(r: &Row) -> rusqlite::Result<Tokens> {
         writes: r.get("cache_write_tokens")?,
         w5: r.get("cache_write_5m_tokens")?,
         w1: r.get("cache_write_1h_tokens")?,
-    })
+        ..Tokens::default()
+    };
+    if tokens.uncached == 0 && tokens.cached == 0 && tokens.output == 0 && tokens.writes == 0 {
+        tokens.unclassified = r.get::<_, i64>("total_tokens")?.max(0);
+    }
+    Ok(tokens)
 }
 fn read_session(r: &Row) -> rusqlite::Result<Snapshot> {
     Ok(Snapshot {

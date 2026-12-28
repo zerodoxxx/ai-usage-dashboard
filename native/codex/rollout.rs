@@ -31,14 +31,19 @@ impl Usage {
     fn empty(self) -> bool {
         self == Self::default()
     }
+    fn has_components(self) -> bool {
+        let [input, _, output, _, writes, _] = self.0;
+        input > 0 || output > 0 || writes > 0
+    }
     fn tokens(self) -> Tokens {
-        let [input, cached, output, reasoning, writes, _] = self.0;
+        let [input, cached, output, reasoning, writes, total] = self.0;
         Tokens {
             uncached: (input - cached).max(0),
             cached,
             output,
             reasoning,
             writes,
+            unclassified: if self.has_components() { 0 } else { total },
             ..Tokens::default()
         }
     }
@@ -95,24 +100,65 @@ impl Stream {
     }
     fn reconcile(mut self, target: Usage) -> Self {
         let mut inputs = Vec::new();
+        let unknown: Vec<bool> = self
+            .metrics
+            .iter()
+            .map(|u| !u.has_components() && u.0[5] > 0)
+            .collect();
+        let preserve_unknown =
+            unknown.iter().any(|v| *v) && unknown.iter().any(|v| !*v) && target.has_components();
+        if preserve_unknown {
+            let weights: Vec<_> = self
+                .metrics
+                .iter()
+                .zip(&unknown)
+                .map(|(u, is_unknown)| if *is_unknown { u.0[5] } else { 0 })
+                .collect();
+            let known_total = target.0[0]
+                .saturating_add(target.0[2])
+                .saturating_add(target.0[4]);
+            let budget = target.0[5].saturating_sub(known_total).max(0);
+            let unknown_total = weights.iter().copied().sum::<i64>().min(budget);
+            for (u, total) in self
+                .metrics
+                .iter_mut()
+                .zip(allocate(unknown_total, &weights))
+            {
+                u.0[5] = total;
+            }
+        }
+        // Distribute a cumulative total without guessing input/output amounts.
+        if !target.has_components() {
+            let weights: Vec<_> = self.metrics.iter().map(|u| u.0[5]).collect();
+            let totals = allocate(target.0[5], &weights);
+            for (value, total) in self.metrics.iter_mut().zip(totals) {
+                *value = Usage([0, 0, 0, 0, 0, total]);
+            }
+        }
         for field in 0..5 {
             let values = if field == 1 {
                 allocate(target.0[1], &inputs)
             } else {
-                allocate(
-                    target.0[field],
-                    &self
-                        .metrics
-                        .iter()
-                        .map(|u| {
-                            if field == 0 && u.0[0] == 0 {
-                                u.0[5]
-                            } else {
-                                u.0[field]
-                            }
-                        })
-                        .collect::<Vec<_>>(),
-                )
+                let mut weights = self
+                    .metrics
+                    .iter()
+                    .zip(&unknown)
+                    .map(|(u, is_unknown)| {
+                        if preserve_unknown && *is_unknown {
+                            0
+                        } else if field == 0 && u.0[0] == 0 {
+                            u.0[5]
+                        } else {
+                            u.0[field]
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                if preserve_unknown && weights.iter().all(|v| *v == 0) {
+                    for (weight, is_unknown) in weights.iter_mut().zip(&unknown) {
+                        *weight = i64::from(!*is_unknown);
+                    }
+                }
+                allocate(target.0[field], &weights)
             };
             for (v, val) in self.metrics.iter_mut().zip(&values) {
                 v.0[field] = *val;
@@ -394,7 +440,7 @@ pub(super) fn parse(path: &Path, deadline: Deadline) -> Result<Snapshot, String>
     let (mut total, mut previous) = (Usage::default(), Usage::default());
     let mut turns = HashMap::<String, Usage>::new();
     let mut ids = HashSet::new();
-    let (mut trigger, mut thread_total) = (false, false);
+    let (mut trigger, mut thread_total, mut total_only_thread) = (false, false, false);
     let (mut first, mut last) = (None, None);
     let mut records = 0;
     let f = fs::File::open(path).map_err(|_| "cannot open rollout")?;
@@ -482,6 +528,9 @@ pub(super) fn parse(path: &Path, deadline: Deadline) -> Result<Snapshot, String>
                 }
                 let cumulative = Usage::read(&p["thread_token_usage"]);
                 thread_total |= !cumulative.empty();
+                if !cumulative.empty() {
+                    total_only_thread = !cumulative.has_components();
+                }
                 total.advance(u, cumulative);
                 let turn = text(&p["turn_id"]);
                 let k = if turn.is_empty() {
@@ -562,7 +611,31 @@ pub(super) fn parse(path: &Path, deadline: Deadline) -> Result<Snapshot, String>
     let events = match choice {
         Some(i) => {
             let stream = std::mem::take(&mut streams[i]);
-            if stream.sum == total {
+            let status_only_total = !previous.empty() && !previous.has_components();
+            let target_only_total = !total.has_components();
+            if (target_only_total || status_only_total || total_only_thread)
+                && stream.sum.has_components()
+                && total.0[5] >= stream.sum.0[5]
+            {
+                // A cumulative record with no components says nothing about the
+                // already-observed breakdown. Keep those calls intact, and
+                // represent any additional count separately without pricing it.
+                let mut events = stream.events;
+                let known = events.iter().map(|e| e.tokens.total()).sum::<i64>();
+                let remainder = total.0[5].saturating_sub(known);
+                if remainder > 0 {
+                    events.push(Call {
+                        at: last.or(first),
+                        tokens: Tokens {
+                            unclassified: remainder,
+                            ..Tokens::default()
+                        },
+                        metadata: json!({"synthetic": true, "call_count": 0}),
+                        ..Call::default()
+                    });
+                }
+                events
+            } else if stream.sum == total {
                 stream.events
             } else {
                 stream.reconcile(total).events
@@ -576,17 +649,27 @@ pub(super) fn parse(path: &Path, deadline: Deadline) -> Result<Snapshot, String>
         }],
         None => vec![],
     };
+    let mut snapshot_tokens = total.tokens();
+    if snapshot_tokens.unclassified == 0 {
+        // Only observed total-only calls can contribute an unclassified amount.
+        let observed = events.iter().map(|e| e.tokens.unclassified).sum::<i64>();
+        snapshot_tokens.unclassified =
+            observed.min(total.0[5].saturating_sub(snapshot_tokens.total()).max(0));
+    }
     Ok(Snapshot {
         model: if ctx.active_model.is_empty() {
             ctx.model
         } else {
             ctx.active_model
         },
-        tokens: total.tokens(),
+        tokens: snapshot_tokens,
         calls: if records > 0 && choice.is_none() {
             records
         } else {
-            events.len() as i64
+            events
+                .iter()
+                .map(|e| e.metadata["call_count"].as_i64().unwrap_or(1).max(0))
+                .sum()
         },
         events,
         start_time: first,

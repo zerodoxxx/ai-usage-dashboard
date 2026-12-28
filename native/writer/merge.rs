@@ -175,6 +175,7 @@ fn sum(s: &mut Snapshot, replace_header: bool) {
         t.reasoning += e.tokens.reasoning;
         t.w5 += e.tokens.w5;
         t.w1 += e.tokens.w1;
+        t.unclassified += e.tokens.unclassified;
         if let Some(cost) = e.cost {
             let combined = total.get_or_insert_with(Cost::default);
             combined.usd += cost.usd;
@@ -190,9 +191,19 @@ fn sum(s: &mut Snapshot, replace_header: bool) {
         s.tokens.w5 = t.w5;
         s.tokens.w1 = t.w1;
     }
-    let n = s.events.len() as i64;
+    let n = s
+        .events
+        .iter()
+        .map(|event| {
+            if event.metadata["synthetic"] == true {
+                event.metadata["call_count"].as_i64().unwrap_or(1).max(0)
+            } else {
+                1
+            }
+        })
+        .sum::<i64>();
     s.calls = if replace_header { n } else { s.calls.max(n) };
-    if n > 0
+    if !s.events.is_empty()
         && (replace_header
             || (s.cost.is_none()
                 && s.reported.is_none()

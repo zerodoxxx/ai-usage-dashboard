@@ -331,6 +331,7 @@ fn merge(mut parts: Vec<Snapshot>) -> Result<Snapshot, String> {
                 t.output,
                 t.reasoning,
                 t.writes,
+                t.unclassified,
             );
             if !e.id.is_empty()
                 && known
@@ -372,6 +373,7 @@ fn merge(mut parts: Vec<Snapshot>) -> Result<Snapshot, String> {
                     t.output,
                     t.reasoning,
                     t.writes,
+                    t.unclassified,
                 );
                 if let Some(&i) = seen.get(&sig) {
                     let old: &mut Call = &mut events[i];
@@ -520,6 +522,7 @@ fn stdin_snapshot(root: PathBuf, deadline: Deadline) -> Result<Option<Snapshot>,
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut db = crate::store::db_path();
     let mut root = env::var_os("CODEX_HOME")
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| expand("~/.codex"));
     let mut deadline = None;

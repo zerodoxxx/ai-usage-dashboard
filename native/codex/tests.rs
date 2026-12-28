@@ -67,6 +67,51 @@ fn desktop_setting_only_changes_following_turn() {
         ["priority", "priority", "default"]
     );
 }
+
+#[test]
+fn cumulative_total_without_components_preserves_observed_calls() {
+    let s = sample(&[
+        ("session_meta", json!({"id":"child"})),
+        ("turn_context", json!({"turn_id":"a","model":"gpt-5.5"})),
+        (
+            "token_usage_record",
+            json!({"thread_id":"child","turn_id":"a","response_id":"resp_a","usage":{"input_tokens":90,"output_tokens":10,"total_tokens":100}}),
+        ),
+        (
+            "event_msg",
+            json!({"type":"token_count","info":{"total_token_usage":{"total_tokens":120}}}),
+        ),
+    ]);
+    assert_eq!(s.tokens.total(), 120);
+    assert_eq!(s.events.iter().map(|e| e.tokens.total()).sum::<i64>(), 120);
+    assert_eq!(s.events[0].tokens.uncached, 90);
+    assert_eq!(s.events[0].tokens.output, 10);
+    assert_eq!(
+        s.events.iter().map(|e| e.tokens.unclassified).sum::<i64>(),
+        20
+    );
+}
+
+#[test]
+fn reconciliation_keeps_unknown_calls_unclassified() {
+    let s = sample(&[
+        ("session_meta", json!({"id":"child"})),
+        ("turn_context", json!({"turn_id":"a","model":"gpt-5.5"})),
+        (
+            "token_usage_record",
+            json!({"thread_id":"child","turn_id":"a","response_id":"known","usage":{"input_tokens":90,"output_tokens":10,"total_tokens":100}}),
+        ),
+        (
+            "token_usage_record",
+            json!({"thread_id":"child","turn_id":"a","response_id":"unknown","usage":{"total_tokens":214},"thread_token_usage":{"input_tokens":120,"output_tokens":10,"total_tokens":344}}),
+        ),
+    ]);
+    assert_eq!(s.tokens.total(), 344);
+    assert_eq!(s.events.iter().map(|e| e.tokens.total()).sum::<i64>(), 344);
+    let unknown = s.events.iter().find(|e| e.id == "unknown").unwrap();
+    assert_eq!(unknown.tokens.unclassified, 214);
+    assert_eq!(unknown.tokens.input(), 0);
+}
 #[test]
 fn fork_ignores_parent_cumulative_and_attaches_ttft() {
     let s = sample(&[

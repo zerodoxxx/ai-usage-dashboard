@@ -298,3 +298,329 @@ fn unpriced_retained_calls_prevent_pricing_the_whole_session_as_one_fragment() {
     write(&path, "codex", &[second], None).unwrap();
     assert_eq!(header(), (0.0, "unpriced".into()));
 }
+
+#[test]
+fn legacy_status_reads_providerless_history_without_writing() {
+    let (_t, path) = db();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions (session_id TEXT PRIMARY KEY,total_tokens INTEGER,updated_at TEXT);
+        CREATE TABLE token_events(session_id TEXT,total_tokens INTEGER);
+        INSERT INTO sessions VALUES('old',13,'2026-01-01T00:00:00Z');
+        INSERT INTO token_events VALUES ('old',8),('old',5);",
+    )
+    .unwrap();
+    let before: Vec<(String, String)> = db
+        .prepare("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let result = status(&path).unwrap();
+    assert_eq!(result["schema_version"], 0);
+    assert!(result.get("read_error").is_none());
+    assert_eq!(
+        result["providers"]["antigravity"],
+        json!({"sessions":1,"events":2,"total_tokens":13,"last_write_at":"2026-01-01T00:00:00Z","capture_enabled":false,"backfill_completed_at":null})
+    );
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let after: Vec<(String, String)> = db
+        .prepare("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(before, after);
+    assert!(write(&path, "antigravity", &[fixture("x", "a", 1, 7)], None).is_err());
+}
+
+#[test]
+fn v1_writes_repair_summary_views_without_rewriting_history() {
+    let (_t, path) = db();
+    ensure_schema(&path).unwrap();
+    let c = Connection::open(&path).unwrap();
+    let legacy = legacy_view("provider_model_summary");
+    c.execute_batch(&format!("DROP VIEW provider_model_summary; {legacy};"))
+        .unwrap();
+    c.execute_batch("CREATE VIEW unrelated_summary AS SELECT count(*) AS n FROM sessions;
+      INSERT INTO sessions(session_id,timestamp,date,model,provider,updated_at,input_tokens,cached_input_tokens,cache_write_tokens,cache_write_mode) VALUES('claude-code:existing','2026-01-01','2026-01-01','m','claude-code','2026-01-01',100,90,10,'additive');").unwrap();
+    let original: (i64,i64,i64) = c.query_row("SELECT input_tokens,cached_input_tokens,cache_write_tokens FROM sessions WHERE session_id='claude-code:existing'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    write(&path, "codex", &[fixture("new", "source", 1, 7)], None).unwrap();
+    assert_eq!(
+        c.query_row(
+            "SELECT cache_hit_rate FROM provider_model_summary WHERE provider='claude-code'",
+            [],
+            |r| r.get::<_, f64>(0)
+        )
+        .unwrap(),
+        81.82
+    );
+    assert_eq!(original,c.query_row("SELECT input_tokens,cached_input_tokens,cache_write_tokens FROM sessions WHERE session_id='claude-code:existing'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap());
+    assert_eq!(
+        c.query_row("SELECT n FROM unrelated_summary", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    let version: i64 = c
+        .pragma_query_value(None, "schema_version", |r| r.get(0))
+        .unwrap();
+    write(&path, "codex", &[fixture("next", "source", 2, 7)], None).unwrap();
+    assert_eq!(
+        version,
+        c.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))
+            .unwrap()
+    );
+}
+
+#[test]
+fn stale_view_repairs_roll_back_with_failed_batch() {
+    let (_t, path) = db();
+    ensure_schema(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    let legacy = legacy_view("daily_summary");
+    db.execute_batch(&format!("DROP VIEW daily_summary; {legacy};
+      CREATE TRIGGER reject_event BEFORE INSERT ON token_events BEGIN SELECT RAISE(ABORT,'rejected'); END;")).unwrap();
+    let before: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='daily_summary'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(write(&path, "codex", &[fixture("x", "a", 1, 7)], None).is_err());
+    let after: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='daily_summary'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(before, after);
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn status_handles_missing_tables_and_providerless_events() {
+    let (_t, path) = db();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA user_version=4; CREATE TABLE sessions(session_id TEXT,provider TEXT);
+      CREATE TABLE token_events(session_id TEXT);
+      INSERT INTO sessions VALUES('a','codex'),('b','claude-code');
+      INSERT INTO token_events VALUES('a'),('a'),('b'),('missing');",
+    )
+    .unwrap();
+    let result = status(&path).unwrap();
+    assert_eq!(result["schema_version"], 4);
+    assert_eq!(result["providers"]["codex"]["sessions"], 1);
+    assert_eq!(result["providers"]["codex"]["events"], 2);
+    assert_eq!(result["providers"]["claude-code"]["events"], 1);
+    assert_eq!(result["providers"]["None"]["events"], 1);
+    assert_eq!(result["providers"]["codex"]["total_tokens"], 0);
+    assert!(result.get("read_error").is_none());
+    db.execute_batch("DROP TABLE sessions; DROP TABLE token_events; CREATE TABLE usage_capture_state(provider TEXT,enabled INTEGER); INSERT INTO usage_capture_state VALUES('codex',1)").unwrap();
+    let result = status(&path).unwrap();
+    assert_eq!(result["schema_version"], 4);
+    assert_eq!(result["providers"]["codex"]["capture_enabled"], true);
+    assert_eq!(
+        result["providers"]["codex"]["backfill_completed_at"],
+        Value::Null
+    );
+}
+
+#[test]
+fn empty_providerless_events_do_not_add_a_provider() {
+    let (_t, path) = db();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE token_events(session_id TEXT)")
+        .unwrap();
+    let result = status(&path).unwrap();
+    assert!(result["providers"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn repair_never_drops_conflicting_tables() {
+    let (_t, path) = db();
+    ensure_schema(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP VIEW daily_summary; CREATE TABLE daily_summary(value TEXT); INSERT INTO daily_summary VALUES ('keep')").unwrap();
+    ensure_schema(&path).unwrap();
+    write(&path, "codex", &[fixture("x", "a", 1, 1)], None).unwrap();
+    assert_eq!(
+        db.query_row("SELECT value FROM daily_summary", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "keep"
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn status_retains_version_when_optional_content_is_unreadable() {
+    let (_t, path) = db();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA user_version=1; CREATE TABLE usage_capture_state(provider TEXT,enabled TEXT); INSERT INTO usage_capture_state VALUES ('codex','invalid');").unwrap();
+    let result = status(&path).unwrap();
+    assert_eq!(result["schema_version"], 1);
+    assert_eq!(result["read_error"], true);
+    assert!(result["providers"].as_object().unwrap().is_empty());
+}
+
+fn legacy_view(name: &str) -> String {
+    let create = format!("CREATE VIEW {name} AS");
+    include_str!("schema.sql")
+        .split(';')
+        .map(str::trim)
+        .find(|s| s.starts_with(&create))
+        .unwrap()
+        .replace("SUM((input_tokens + CASE WHEN cache_write_mode = 'additive' THEN cache_write_tokens ELSE 0 END))", "SUM(input_tokens)")
+}
+
+#[test]
+fn summary_view_preserves_custom_sql() {
+    let (_t, path) = db();
+    ensure_schema(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP VIEW daily_summary; CREATE VIEW daily_summary AS SELECT 42 AS value;")
+        .unwrap();
+    let before: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='daily_summary'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    write(&path, "codex", &[fixture("x", "a", 1, 1)], None).unwrap();
+    let after: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='daily_summary'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(before, after);
+    assert_eq!(
+        db.query_row("SELECT value FROM daily_summary", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        42
+    );
+}
+
+#[test]
+fn concurrent_writes_repair_legacy_view_once_and_keep_both_sessions() {
+    let (_t, path) = db();
+    ensure_schema(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(&format!(
+        "DROP VIEW daily_summary; {};",
+        legacy_view("daily_summary")
+    ))
+    .unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let mut writers = Vec::new();
+    for name in ["first", "second"] {
+        let path = path.clone();
+        let barrier = barrier.clone();
+        writers.push(std::thread::spawn(move || {
+            barrier.wait();
+            write(&path, "codex", &[fixture(name, "source", 1, 7)], None)
+        }));
+    }
+    barrier.wait();
+    for writer in writers {
+        writer.join().unwrap().unwrap();
+    }
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    let sql: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='daily_summary'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(sql.contains("CASE WHEN cache_write_mode = 'additive'"));
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn ensure_schema_restores_missing_view_without_repeated_schema_writes() {
+    let (_t, path) = db();
+    ensure_schema(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP VIEW daily_summary").unwrap();
+    ensure_schema(&path).unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM daily_summary", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let version: i64 = db
+        .pragma_query_value(None, "schema_version", |r| r.get(0))
+        .unwrap();
+    ensure_schema(&path).unwrap();
+    assert_eq!(
+        version,
+        db.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))
+            .unwrap()
+    );
+}
+
+#[test]
+fn capture_preserves_a_case_insensitive_table_collision() {
+    let (_t, path) = db();
+    ensure_schema(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "DROP VIEW daily_summary;
+        CREATE TABLE Daily_Summary (marker TEXT);
+        INSERT INTO Daily_Summary VALUES ('custom');",
+    )
+    .unwrap();
+    write(&path, "codex", &[fixture("x", "a", 1, 1)], None).unwrap();
+    assert_eq!(
+        db.query_row("SELECT marker FROM Daily_Summary", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "custom"
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}

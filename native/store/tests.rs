@@ -282,3 +282,196 @@ fn malformed_request_size_cannot_hide_an_unknown_tier() {
     assert_eq!(event.request_size, None);
     assert_eq!(event.cost.usd, 0.0);
 }
+
+#[test]
+fn numeric_real_and_text_counters_keep_the_event_date() {
+    let dir = tempdir().unwrap();
+    let p = dir.path().join("db");
+    let db = fixture(&p);
+    db.execute_batch("UPDATE sessions SET input_tokens=1000000,cached_input_tokens=0,output_tokens=0,call_count=1,model='gpt-5.5'; UPDATE token_events SET input_tokens=1000000.25,cached_input_tokens='0',output_tokens='0',model='gpt-5.5',reported_cost_usd=NULL;").unwrap();
+    let later = Window {
+        start: parse("2026-01-05T00:00:00Z", chrono_tz::UTC),
+        ..all()
+    };
+    let result = load(&p, "codex", &later, &Catalog::bundled()).unwrap();
+    assert_eq!(result[0].row["total_tokens"], 1_000_000);
+    assert_eq!(result[0].row["cost_cached_usd"], 10.0);
+}
+
+#[test]
+fn reported_header_residual_does_not_add_estimated_cost() {
+    let dir = tempdir().unwrap();
+    let p = dir.path().join("db");
+    let db = fixture(&p);
+    db.execute_batch("ALTER TABLE sessions ADD COLUMN reported_cost_usd REAL; UPDATE sessions SET input_tokens=1000000,cached_input_tokens=0,output_tokens=0,call_count=1,model='gpt-5.5',reported_cost_usd=10; UPDATE token_events SET input_tokens=400000,cached_input_tokens=0,output_tokens=0,model='gpt-5.5',reported_cost_usd=10;").unwrap();
+    let result = load(&p, "codex", &all(), &Catalog::bundled()).unwrap();
+    assert_eq!(result[0].row["cost_cached_usd"], 10.0);
+    let later = Window {
+        start: parse("2026-01-05T00:00:00Z", chrono_tz::UTC),
+        ..all()
+    };
+    assert_eq!(
+        load(&p, "codex", &later, &Catalog::bundled()).unwrap()[0].row["cost_cached_usd"],
+        10.0
+    );
+}
+
+#[test]
+fn duplicate_antigravity_ids_do_not_double_count() {
+    let dir = tempdir().unwrap();
+    let p = dir.path().join("db");
+    let db = Connection::open(&p).unwrap();
+    db.execute_batch("CREATE TABLE sessions(session_id TEXT PRIMARY KEY,provider TEXT,timestamp TEXT,model TEXT,input_tokens INTEGER,output_tokens INTEGER,call_count INTEGER,metadata_json TEXT,cache_write_mode TEXT); CREATE TABLE token_events(session_id TEXT,provider TEXT,timestamp TEXT,step_index INTEGER,model TEXT,input_tokens INTEGER,output_tokens INTEGER,event_id TEXT); INSERT INTO sessions VALUES ('abc','antigravity','2026-01-05T00:00:00Z','gemini-2.5-pro',200,40,1,'{}','additive'),('antigravity:abc','antigravity','2026-01-05T00:00:00Z','gemini-2.5-pro',200,40,1,'{}','additive'); INSERT INTO token_events VALUES ('abc','antigravity','2026-01-05T00:00:00Z',0,'gemini-2.5-pro',200,40,'call-1'),('antigravity:abc','antigravity','2026-01-05T00:00:00Z',0,'gemini-2.5-pro',200,40,'call-1');").unwrap();
+    let sessions = load(&p, "all", &all(), &Catalog::bundled()).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].row["total_tokens"], 240);
+    assert_eq!(sessions[0].events.len(), 1);
+    assert_eq!(
+        load_rows(&p, "all", &all(), &Catalog::bundled())
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn total_only_events_remain_on_the_event_date() {
+    let dir = tempdir().unwrap();
+    let p = dir.path().join("db");
+    let db = fixture(&p);
+    db.execute_batch("ALTER TABLE sessions ADD COLUMN total_tokens INTEGER; ALTER TABLE token_events ADD COLUMN total_tokens INTEGER; UPDATE sessions SET input_tokens=0, cached_input_tokens=0,output_tokens=0,total_tokens=214,call_count=1; UPDATE token_events SET input_tokens=0,cached_input_tokens=0,output_tokens=0,total_tokens=214,reported_cost_usd=NULL;").unwrap();
+    let later = Window {
+        start: parse("2026-01-05T00:00:00Z", chrono_tz::UTC),
+        ..all()
+    };
+    let rows = load(&p, "codex", &later, &Catalog::bundled()).unwrap();
+    assert_eq!(rows[0].row["total_tokens"], 214);
+    assert_eq!(rows[0].events[0].tokens.total(), 214);
+    assert_eq!(rows[0].events[0].tokens.input(), 0);
+}
+
+#[test]
+fn total_only_overlap_does_not_double_count_a_mixed_breakdown() {
+    let dir = tempdir().unwrap();
+    let p = dir.path().join("db");
+    let db = fixture(&p);
+    db.execute_batch("ALTER TABLE sessions ADD COLUMN total_tokens INTEGER; ALTER TABLE token_events ADD COLUMN total_tokens INTEGER; UPDATE sessions SET input_tokens=100,cached_input_tokens=0,output_tokens=0,total_tokens=100,call_count=1; UPDATE token_events SET input_tokens=0,cached_input_tokens=0,output_tokens=0,total_tokens=100;").unwrap();
+    let rows = load(&p, "codex", &all(), &Catalog::bundled()).unwrap();
+    assert_eq!(rows[0].row["total_tokens"], 100);
+    assert_eq!(
+        rows[0].events.iter().map(|e| e.tokens.total()).sum::<i64>(),
+        100
+    );
+    db.execute_batch("UPDATE sessions SET input_tokens=0,total_tokens=100; UPDATE token_events SET input_tokens=100,total_tokens=100;").unwrap();
+    let rows = load(&p, "codex", &all(), &Catalog::bundled()).unwrap();
+    assert_eq!(rows[0].row["total_tokens"], 100);
+    assert_eq!(
+        rows[0].events.iter().map(|e| e.tokens.total()).sum::<i64>(),
+        100
+    );
+}
+
+#[test]
+fn duplicate_antigravity_ids_merge_disjoint_and_overlapping_events_in_each_window() {
+    let dir = tempdir().unwrap();
+    let p = dir.path().join("db");
+    let db = Connection::open(&p).unwrap();
+    db.execute_batch("CREATE TABLE sessions(session_id TEXT PRIMARY KEY,provider TEXT,timestamp TEXT,model TEXT,input_tokens INTEGER,output_tokens INTEGER,call_count INTEGER,metadata_json TEXT,cache_write_mode TEXT); CREATE TABLE token_events(session_id TEXT,provider TEXT,timestamp TEXT,step_index INTEGER,model TEXT,input_tokens INTEGER,output_tokens INTEGER,event_id TEXT); INSERT INTO sessions VALUES ('abc','antigravity','2026-01-01T00:00:00Z','gemini-2.5-pro',100,10,1,'{}','additive'),('antigravity:abc','antigravity','2026-01-10T00:00:00Z','gemini-2.5-pro',300,30,2,'{}','additive'); INSERT INTO token_events VALUES ('abc','antigravity','2026-01-01T00:00:00Z',0,'gemini-2.5-pro',100,10,'same'),('antigravity:abc','antigravity','2026-01-01T00:00:00Z',0,'gemini-2.5-pro',100,10,'same'),('antigravity:abc','antigravity','2026-01-10T00:00:00Z',1,'gemini-2.5-pro',200,20,'new');").unwrap();
+    let cat = Catalog::bundled();
+    let rows = load(&p, "all", &all(), &cat).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].row["total_tokens"], 330);
+    assert_eq!(rows[0].row["call_count"], 2);
+    assert_eq!(rows[0].events.len(), 2);
+    let jan10 = Window {
+        start: parse("2026-01-10T00:00:00Z", chrono_tz::UTC),
+        ..all()
+    };
+    let rows = load(&p, "all", &jan10, &cat).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].row["total_tokens"], 220);
+    assert_eq!(rows[0].row["call_count"], 1);
+    assert_eq!(
+        load_rows(&p, "all", &jan10, &cat).unwrap()[0]["total_tokens"],
+        220
+    );
+}
+
+#[test]
+fn reported_header_with_lower_event_charge_and_missing_calls() {
+    let dir = tempdir().unwrap();
+    let p = dir.path().join("db");
+    let db = fixture(&p);
+    db.execute_batch("ALTER TABLE sessions ADD COLUMN reported_cost_usd REAL; UPDATE sessions SET input_tokens=1000000,cached_input_tokens=0,output_tokens=0,call_count=3,model='gpt-5.5',reported_cost_usd=10; UPDATE token_events SET input_tokens=400000,cached_input_tokens=0,output_tokens=0,model='gpt-5.5',reported_cost_usd=4;").unwrap();
+    let cat = Catalog::bundled();
+    let current = load(&p, "codex", &all(), &cat).unwrap();
+    assert_eq!(current[0].row["total_tokens"], 1000000);
+    assert_eq!(current[0].row["cost_cached_usd"], 10.0);
+    let later = Window {
+        start: parse("2026-01-05T00:00:00Z", chrono_tz::UTC),
+        ..all()
+    };
+    let selected = load(&p, "codex", &later, &cat).unwrap();
+    assert_eq!(selected[0].row["total_tokens"], 400000);
+    assert_eq!(selected[0].row["cost_cached_usd"], 4.0);
+    let earlier = Window {
+        start: parse("2026-01-04T00:00:00Z", chrono_tz::UTC),
+        end: later.start.unwrap(),
+        inclusive: false,
+    };
+    let selected = load(&p, "codex", &earlier, &cat).unwrap();
+    assert_eq!(selected[0].row["total_tokens"], 0);
+    assert_eq!(selected[0].row["call_count"], 2);
+    assert_eq!(selected[0].row["cost_cached_usd"], 0.0);
+}
+
+#[test]
+fn duplicate_antigravity_reported_headers_charge_only_unique_overlap() {
+    let dir = tempdir().unwrap();
+    let p = dir.path().join("db");
+    let db = Connection::open(&p).unwrap();
+    db.execute_batch("CREATE TABLE sessions(session_id TEXT PRIMARY KEY,provider TEXT,timestamp TEXT,model TEXT,input_tokens INTEGER,call_count INTEGER,metadata_json TEXT,reported_cost_usd REAL); CREATE TABLE token_events(session_id TEXT,provider TEXT,timestamp TEXT,step_index INTEGER,model TEXT,input_tokens INTEGER,event_id TEXT,reported_cost_usd REAL); INSERT INTO sessions VALUES ('abc','antigravity','2026-01-01T00:00:00Z','gemini-2.5-pro',200,2,'{}',10),('antigravity:abc','antigravity','2026-01-01T00:00:00Z','gemini-2.5-pro',200,2,'{}',30); INSERT INTO token_events VALUES ('abc','antigravity','2026-01-01T00:00:00Z',0,'gemini-2.5-pro',100,'a',5),('abc','antigravity','2026-01-02T00:00:00Z',1,'gemini-2.5-pro',100,'shared',5),('antigravity:abc','antigravity','2026-01-02T00:00:00Z',0,'gemini-2.5-pro',100,'shared',10),('antigravity:abc','antigravity','2026-01-03T00:00:00Z',1,'gemini-2.5-pro',100,'c',10);").unwrap();
+    let rows = load(&p, "all", &all(), &Catalog::bundled()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].row["total_tokens"], 300);
+    assert_eq!(rows[0].row["cost_cached_usd"], 25.0);
+    let selected = Window {
+        start: parse("2026-01-03T00:00:00Z", chrono_tz::UTC),
+        ..all()
+    };
+    let later = load(&p, "all", &selected, &Catalog::bundled()).unwrap();
+    assert!((later[0].row["cost_cached_usd"].as_f64().unwrap() - 25.0 / 3.0).abs() < 0.000001);
+    // No-ID entries with different totals are distinct in both the event
+    // selection and the calculation of the accepted charge.
+    db.execute_batch("ALTER TABLE token_events ADD COLUMN total_tokens INTEGER; UPDATE token_events SET event_id=NULL,total_tokens=CASE WHEN session_id='abc' THEN 100 ELSE 200 END WHERE event_id='shared';").unwrap();
+    let rows = load(&p, "all", &all(), &Catalog::bundled()).unwrap();
+    assert_eq!(rows[0].row["total_tokens"], 400);
+    assert_eq!(rows[0].row["cost_cached_usd"], 40.0);
+}
+
+#[test]
+fn duplicate_antigravity_headers_merge_without_event_table_or_provider() {
+    let dir = tempdir().unwrap();
+    let p = dir.path().join("db");
+    let db = Connection::open(&p).unwrap();
+    db.execute_batch("CREATE TABLE sessions(session_id TEXT PRIMARY KEY,timestamp TEXT,model TEXT,input_tokens INTEGER,call_count INTEGER); INSERT INTO sessions VALUES ('abc','2026-01-01T00:00:00Z','gemini-2.5-pro',100,1),('antigravity:abc','2026-01-01T00:00:00Z','gemini-2.5-pro',100,1);").unwrap();
+    let rows = load(&p, "all", &all(), &Catalog::bundled()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].row["total_tokens"], 100);
+}
+
+#[test]
+fn duplicate_antigravity_providerless_events_reconcile_before_slicing() {
+    let dir = tempdir().unwrap();
+    let p = dir.path().join("db");
+    let db = Connection::open(&p).unwrap();
+    db.execute_batch("CREATE TABLE sessions(session_id TEXT PRIMARY KEY,timestamp TEXT,model TEXT,input_tokens INTEGER,call_count INTEGER); CREATE TABLE token_events(session_id TEXT,timestamp TEXT,model TEXT,input_tokens INTEGER,event_id TEXT); INSERT INTO sessions VALUES ('abc','2026-01-01T00:00:00Z','gemini-2.5-pro',100,1),('antigravity:abc','2026-01-01T00:00:00Z','gemini-2.5-pro',200,2); INSERT INTO token_events VALUES ('abc','2026-01-01T00:00:00Z','gemini-2.5-pro',100,'a'),('antigravity:abc','2026-01-01T00:00:00Z','gemini-2.5-pro',100,'a'),('antigravity:abc','2026-01-03T00:00:00Z','gemini-2.5-pro',100,'b');").unwrap();
+    let window = Window {
+        start: parse("2026-01-03T00:00:00Z", chrono_tz::UTC),
+        ..all()
+    };
+    let rows = load(&p, "all", &window, &Catalog::bundled()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].row["total_tokens"], 100);
+    assert_eq!(rows[0].row["call_count"], 1);
+}

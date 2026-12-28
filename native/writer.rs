@@ -45,6 +45,8 @@ mod rows;
 #[cfg(test)]
 #[path = "writer/tests.rs"]
 mod tests;
+#[path = "writer/views.rs"]
+mod views;
 type DbResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn timeout(deadline: Option<Instant>) -> DbResult<Duration> {
@@ -178,14 +180,23 @@ fn with_store<T>(
 }
 
 pub fn ensure_schema(path: &Path) -> Result<(), String> {
-    with_store(path, None, |_| Ok(()))
+    with_store(path, None, |db| {
+        if views::stale(db)? {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            views::repair(&tx)?;
+            tx.commit()?;
+        }
+        Ok(())
+    })
 }
 
 /// Record successful backfill completion, preserving the original completion time.
 pub fn mark_capture(path: &Path, provider: &str) -> Result<(), String> {
     let provider = canonical(provider)?;
     with_store(path, None, |c| {
-        c.execute(
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        views::repair(&tx)?;
+        tx.execute(
             "INSERT INTO usage_capture_state(provider,enabled,backfill_completed_at,updated_at)
              VALUES (?1,1,?2,?2) ON CONFLICT(provider) DO UPDATE SET enabled=1,
              backfill_completed_at=coalesce(usage_capture_state.backfill_completed_at,
@@ -193,6 +204,7 @@ pub fn mark_capture(path: &Path, provider: &str) -> Result<(), String> {
              updated_at=excluded.updated_at",
             params![provider, now()],
         )?;
+        tx.commit()?;
         Ok(())
     })
 }
@@ -203,39 +215,98 @@ pub fn status(path: &Path) -> Result<Value, String> {
     if !path.is_file() {
         return Ok(out);
     }
-    let read = || -> DbResult<Value> {
+    let mut read = || -> DbResult<Value> {
         let mut c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        c.busy_timeout(Duration::from_secs(2))?;
+        c.pragma_update(None, "query_only", true)?;
         let tx = c.transaction()?;
-        let mut result = out.clone();
-        result["schema_version"] = tx
+        out["schema_version"] = tx
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?
             .into();
-        let mut statement = tx.prepare(
-            "WITH totals AS (
-                SELECT provider,COUNT(*) AS n,SUM(total_tokens) AS tokens,MAX(updated_at) AS latest
-                FROM sessions GROUP BY provider
-             ), events AS (
-                SELECT provider,COUNT(*) AS e FROM token_events GROUP BY provider
-             ), sources AS (
-                SELECT provider FROM totals UNION SELECT provider FROM events
-                UNION SELECT provider FROM usage_capture_state
-             )
-             SELECT provider,coalesce(n,0),coalesce(tokens,0),latest,coalesce(e,0),
-                    coalesce(enabled,0),backfill_completed_at
-             FROM sources LEFT JOIN totals USING(provider) LEFT JOIN events USING(provider)
-             LEFT JOIN usage_capture_state USING(provider)",
-        )?;
-        let mut rows = statement.query([])?;
-        while let Some(r) = rows.next()? {
-            let provider: String = r.get(0)?;
-            result["providers"][provider] = json!({
-                "sessions": r.get::<_, i64>(1)?,
-                "total_tokens": r.get::<_, i64>(2)?,
-                "last_write_at": r.get::<_, Option<String>>(3)?,
-                "events": r.get::<_, i64>(4)?,
-                "capture_enabled": r.get::<_, bool>(5)?,
-                "backfill_completed_at": r.get::<_, Option<String>>(6)?,
-            });
+        let mut result = out.clone();
+        let columns = |table: &str| -> rusqlite::Result<BTreeSet<String>> {
+            tx.prepare("SELECT name FROM pragma_table_info(?1)")?
+                .query_map([table], |r| r.get(0))?
+                .collect()
+        };
+        let sessions = columns("sessions")?;
+        let events = columns("token_events")?;
+        let capture = columns("usage_capture_state")?;
+        let providers = result["providers"].as_object_mut().unwrap();
+        let defaults = || json!({"sessions":0,"total_tokens":0,"last_write_at":null,"events":0,"capture_enabled":false,"backfill_completed_at":null});
+        if !sessions.is_empty() {
+            let provider = if sessions.contains("provider") {
+                "provider"
+            } else {
+                "'antigravity'"
+            };
+            let total = if sessions.contains("total_tokens") {
+                "CAST(COALESCE(SUM(total_tokens),0) AS INTEGER)"
+            } else {
+                "0"
+            };
+            let updated = if sessions.contains("updated_at") {
+                "MAX(updated_at)"
+            } else {
+                "NULL"
+            };
+            let sql =
+                format!("SELECT {provider},COUNT(*),{total},{updated} FROM sessions GROUP BY 1");
+            let mut stmt = tx.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let name = row
+                    .get::<_, Option<String>>(0)?
+                    .unwrap_or_else(|| "None".into());
+                let entry = providers.entry(name).or_insert_with(&defaults);
+                entry["sessions"] = row.get::<_, i64>(1)?.into();
+                entry["total_tokens"] = row.get::<_, i64>(2)?.into();
+                entry["last_write_at"] = row.get::<_, Option<String>>(3)?.into();
+            }
+        }
+        if !events.is_empty() {
+            let sql = if events.contains("provider") {
+                "SELECT provider,COUNT(*) FROM token_events GROUP BY 1"
+            } else if sessions.contains("provider")
+                && sessions.contains("session_id")
+                && events.contains("session_id")
+            {
+                "SELECT s.provider,COUNT(*) FROM token_events e LEFT JOIN sessions s ON s.session_id=e.session_id GROUP BY 1"
+            } else {
+                "SELECT 'antigravity',COUNT(*) FROM token_events GROUP BY 1"
+            };
+            let mut stmt = tx.prepare(sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let name = row
+                    .get::<_, Option<String>>(0)?
+                    .unwrap_or_else(|| "None".into());
+                let entry = providers.entry(name).or_insert_with(&defaults);
+                entry["events"] = row.get::<_, i64>(1)?.into();
+            }
+        }
+        if capture.contains("provider") {
+            let enabled = if capture.contains("enabled") {
+                "enabled"
+            } else {
+                "0"
+            };
+            let completed = if capture.contains("backfill_completed_at") {
+                "backfill_completed_at"
+            } else {
+                "NULL"
+            };
+            let sql = format!("SELECT provider,{enabled},{completed} FROM usage_capture_state");
+            let mut stmt = tx.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let name = row
+                    .get::<_, Option<String>>(0)?
+                    .unwrap_or_else(|| "None".into());
+                let entry = providers.entry(name).or_insert_with(&defaults);
+                entry["capture_enabled"] = row.get::<_, Option<i64>>(1)?.unwrap_or(0).ne(&0).into();
+                entry["backfill_completed_at"] = row.get::<_, Option<String>>(2)?.into();
+            }
         }
         Ok(result)
     };
@@ -265,6 +336,8 @@ pub fn write(
     }
     with_store(path, deadline, |db| {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        views::repair(&tx)?;
+        timeout(deadline)?;
         let mut written = Vec::new();
         let mut owners = if provider == "claude-code" {
             Some(merge::Owners::load(&tx, sessions)?)

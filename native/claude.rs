@@ -1,7 +1,6 @@
 //! Claude Code transcript ingestion and hook entry point.
 use crate::types::{Time, Tokens};
 use crate::writer::{self, Call, Snapshot};
-use chrono::DateTime;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -18,10 +17,8 @@ fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 fn timestamp(v: &Value) -> Option<Time> {
-    let s = v.as_str()?;
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|x| x.with_timezone(&chrono_tz::UTC))
+    // The source treats timestamps without an offset as UTC.
+    crate::period::parse_timestamp(v, chrono_tz::UTC)
 }
 fn integer(v: &Value) -> i64 {
     let n = v
@@ -315,6 +312,7 @@ pub fn parse(path: &Path) -> Result<Option<Snapshot>, String> {
             writes: direct.max(w5 + w1),
             w5,
             w1,
+            unclassified: 0,
         };
         if tokens.total() == 0 && tokens.reasoning == 0 {
             continue;

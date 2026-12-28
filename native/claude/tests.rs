@@ -263,3 +263,43 @@ fn backfill_discovers_fragments_and_does_not_enable_capture_when_disabled() {
         1
     );
 }
+
+#[test]
+fn timestamp_formats_survive_capture_and_persistence() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("formats.jsonl");
+    let db = temp.path().join("usage.db");
+    let cases = [
+        (json!(1727690400), "2024-09-30T10:00:00+00:00"),
+        (json!(1727690400000_i64), "2024-09-30T10:00:00+00:00"),
+        (json!("1727690400"), "2024-09-30T10:00:00+00:00"),
+        (json!("2024-09-30T10:00:00"), "2024-09-30T10:00:00+00:00"),
+    ];
+    for (i, (value, expected)) in cases.into_iter().enumerate() {
+        let mut row = assistant(&format!("m{i}"), 5, "2024-09-30T10:00:00Z");
+        row["timestamp"] = value;
+        write_jsonl(&path, &[row]);
+        let mut snap = parse(&path).unwrap().unwrap();
+        snap.id = format!("case-{i}");
+        assert_eq!(snap.events[0].at.unwrap().to_rfc3339(), expected);
+        writer::write(&db, "claude-code", &[snap], None).unwrap();
+    }
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let count: i64 = conn.query_row("SELECT count(*) FROM token_events WHERE timestamp_missing=0 AND timestamp='2024-09-30T10:00:00+00:00'", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 4);
+}
+
+#[test]
+fn numeric_request_timestamps_produce_ttft() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("s.jsonl");
+    let request = json!({"type":"api-request","id":"r1","timestamp":1727690400000_i64});
+    let mut first = assistant("m1", 1, "2024-09-30T10:00:03Z");
+    first["requestRef"] = json!("r1");
+    first["thinkingDurationMs"] = json!(1000);
+    first["message"]["content"] = json!([{"type":"thinking"}]);
+    let mut last = assistant("m1", 50, "2024-09-30T10:00:05Z");
+    last["requestRef"] = json!("r1");
+    write_jsonl(&path, &[request, first, last]);
+    assert_eq!(parse(&path).unwrap().unwrap().events[0].metadata["ttft_seconds"], 2.0);
+}

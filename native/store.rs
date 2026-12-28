@@ -130,7 +130,17 @@ fn text<'a>(row: &'a Row<'_>, index: usize) -> &'a str {
         .unwrap_or("")
 }
 fn count(row: &Row<'_>, index: usize) -> i64 {
-    row.get::<_, i64>(index).unwrap_or_default().max(0)
+    use rusqlite::types::ValueRef;
+    match row.get_ref(index) {
+        Ok(ValueRef::Integer(value)) => value.max(0),
+        Ok(ValueRef::Real(value)) if value.is_finite() && value >= 0.0 => value as i64,
+        Ok(ValueRef::Text(value)) => std::str::from_utf8(value)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<i64>().ok())
+            .unwrap_or_default()
+            .max(0),
+        _ => 0,
+    }
 }
 
 // Select only fields used by the read path. Legacy databases may lack whole
@@ -171,6 +181,9 @@ fn usage(row: &Row<'_>, legacy: bool) -> Tokens {
         t.w5 = count(row, 8);
         t.w1 = count(row, 9);
         t.writes = count(row, 7).max(t.w5 + t.w1);
+    }
+    if t.total() == 0 {
+        t.unclassified = count(row, 17);
     }
     t
 }
@@ -350,6 +363,7 @@ impl Totals {
         t.writes += e.tokens.writes;
         t.w5 += e.tokens.w5;
         t.w1 += e.tokens.w1;
+        t.unclassified += e.tokens.unclassified;
         self.calls += e.calls;
         self.cost.usd += e.cost.usd;
         self.cost.baseline += e.cost.baseline;
@@ -361,6 +375,14 @@ impl Totals {
     }
     fn residual(&self, total: Tokens) -> Tokens {
         let t = self.tokens;
+        // When either side is total-only, an unknown portion may overlap any
+        // component. Preserve the difference without inventing a token type.
+        if t.unclassified > 0 || total.unclassified > 0 {
+            return Tokens {
+                unclassified: total.total().saturating_sub(t.total()).max(0),
+                ..Tokens::default()
+            };
+        }
         let w5 = (total.w5 - t.w5).max(0);
         let w1 = (total.w1 - t.w1).max(0);
         Tokens {
@@ -371,6 +393,7 @@ impl Totals {
             writes: (total.writes - t.writes).max(w5 + w1),
             w5,
             w1,
+            unclassified: 0,
         }
     }
     fn apply(&self, s: &mut Session, bounded: bool) {
@@ -478,9 +501,83 @@ fn provider(tool: &'static str) -> &'static str {
         tool
     }
 }
+// Determine how much of a second reported snapshot represents new events.
+// Event IDs are the preferred identity; old rows without IDs use a fingerprint.
+fn paired_reported_cost(
+    stmt: &mut Statement<'_>,
+    id: &str,
+    raw_cost: Cost,
+    old_cost: Cost,
+) -> SqlResult<(Cost, bool)> {
+    // The final column comes from the same SQL identity predicate used to
+    // remove duplicate rows, so cost allocation cannot disagree with dedup.
+    let mut rows = stmt.query(rusqlite::params![
+        id,
+        format!("antigravity:{id}"),
+        "antigravity"
+    ])?;
+    let (mut raw_count, mut old_count, mut raw_unique, mut old_unique) = (0, 0, 0, 0);
+    let (mut total, mut unique, mut calls, mut unique_calls) = (0, 0, 0, 0);
+    while let Some(row) = rows.next()? {
+        let is_raw = text(row, 0) == id;
+        let matched = count(row, 20) > 0;
+        if is_raw {
+            raw_count += 1;
+            if !matched {
+                raw_unique += 1;
+            }
+        } else {
+            old_count += 1;
+            let tokens = usage(row, true).total();
+            let meta = serde_json::from_str::<Value>(text(row, 11)).unwrap_or_default();
+            let n = meta["call_count"].as_i64().unwrap_or(1).max(0);
+            total += tokens;
+            calls += n;
+            if !matched {
+                old_unique += 1;
+                unique += tokens;
+                unique_calls += n;
+            }
+        }
+    }
+    if raw_count == 0 || old_count == 0 {
+        return Ok((
+            if raw_cost.usd >= old_cost.usd {
+                raw_cost
+            } else {
+                old_cost
+            },
+            false,
+        ));
+    }
+    if old_unique == 0 {
+        return Ok((raw_cost, false));
+    }
+    if raw_unique == 0 {
+        return Ok((old_cost, true));
+    }
+    let share = if total > 0 {
+        unique as f64 / total as f64
+    } else if calls > 0 {
+        unique_calls as f64 / calls as f64
+    } else {
+        1.0
+    };
+    let mut cost = raw_cost;
+    cost.usd += old_cost.usd * share;
+    cost.baseline += old_cost.baseline * share;
+    cost.savings += old_cost.savings * share;
+    for (dest, value) in cost.split.iter_mut().zip(old_cost.split) {
+        *dest += value * share;
+    }
+    Ok((cost, true))
+}
+
 fn session_row(
     header: &Row<'_>,
     stmt: Option<&mut Statement<'_>>,
+    paired: Option<&Row<'_>>,
+    pair_cost: Option<(Cost, bool)>,
     tool: &str,
     window: &Window,
     pricing: &mut Pricing<'_>,
@@ -510,14 +607,39 @@ fn session_row(
     let state_only = meta["capture_quality"] == "state-summary";
     let expected = count(header, 24);
     let hmodel = text(header, 1).trim();
-    let header_usage = usage(header, tool == "antigravity");
-    let header_cost = reported(header);
+    let mut header_usage = usage(header, tool == "antigravity");
+    let mut expected = expected;
+    let mut header_cost = reported(header);
+    if let Some(other) = paired {
+        let prior = usage(other, true);
+        header_usage.uncached = header_usage.uncached.max(prior.uncached);
+        header_usage.cached = header_usage.cached.max(prior.cached);
+        header_usage.output = header_usage.output.max(prior.output);
+        header_usage.reasoning = header_usage.reasoning.max(prior.reasoning);
+        header_usage.writes = header_usage.writes.max(prior.writes);
+        header_usage.w5 = header_usage.w5.max(prior.w5);
+        header_usage.w1 = header_usage.w1.max(prior.w1);
+        header_usage.unclassified = header_usage.unclassified.max(prior.unclassified);
+        expected = expected.max(count(other, 24));
+        if let Some(other_cost) = reported(other) {
+            if header_cost.is_none_or(|cost| other_cost.usd > cost.usd) {
+                header_cost = Some(other_cost);
+            }
+        }
+    }
+    if let Some((cost, _)) = pair_cost {
+        header_cost = Some(cost);
+    }
     let mut combined = hmodel.to_owned();
     let mut mixed = false;
     let mut events = Vec::new();
     let mut totals = Totals::default();
     if let Some(stmt) = stmt {
-        let mut raw = stmt.query([id, tool])?;
+        let mut raw = if paired.is_some() {
+            stmt.query(rusqlite::params![id, format!("antigravity:{id}"), tool])?
+        } else {
+            stmt.query(rusqlite::params![id, tool])?
+        };
         while let Some(row) = raw.next()? {
             let at = if count(row, 18) > 0 {
                 None
@@ -568,9 +690,34 @@ fn session_row(
             events.push(e);
         }
     }
+    if let Some((cost, true)) = pair_cost {
+        // The old merger rebuilds event charges when reported snapshots have
+        // distinct events, then allocates the merged reported total by usage.
+        let token_total = totals.tokens.total();
+        for event in &mut events {
+            let share = if token_total > 0 {
+                event.tokens.total() as f64 / token_total as f64
+            } else {
+                event.calls as f64 / totals.calls.max(1) as f64
+            };
+            event.cost = Cost {
+                usd: cost.usd * share,
+                baseline: cost.baseline * share,
+                savings: cost.savings * share,
+                split: [0.; 4],
+            };
+            event.reported = true;
+        }
+    }
     // Reconcile only after counting the entire session. Filtering rows before
     // this point would charge out-of-window usage again at the fallback time.
-    let residual = totals.residual(header_usage);
+    let all_reported =
+        header_cost.is_some() && !events.is_empty() && events.iter().all(|event| event.reported);
+    let residual = if all_reported {
+        Tokens::default()
+    } else {
+        totals.residual(header_usage)
+    };
     let missing = (expected - totals.calls).max(0);
     let aggregate_only = events.is_empty();
     if aggregate_only || missing > 0 || residual.total() > 0 || residual.reasoning > 0 {
@@ -585,7 +732,11 @@ fn session_row(
             &source,
             em,
             None,
-            header_cost.filter(|_| aggregate_only),
+            if all_reported {
+                Some(Cost::default())
+            } else {
+                header_cost.filter(|_| aggregate_only)
+            },
         );
         totals.add(&e);
         events.push(e);
@@ -670,9 +821,15 @@ fn session_row(
     // The all-time contract keeps the authoritative session counters. A
     // corrected call can temporarily be larger than that header. Bounded
     // slices, the ledger and charts still use the call's corrected counts.
-    let mut reported_total = count(header, 17);
+    let mut reported_total = count(header, 17).max(paired.map_or(0, |h| count(h, 17)));
     if header_usage.total() > 0 || reported_total > 0 {
         let mut authoritative = header_usage;
+        if reported_total > 0 && authoritative.unclassified == 0 {
+            authoritative.unclassified = totals
+                .tokens
+                .unclassified
+                .min(reported_total.saturating_sub(authoritative.total()).max(0));
+        }
         if totals.tokens.writes > authoritative.writes {
             if reported_total > 0 {
                 reported_total += totals.tokens.writes - authoritative.writes;
@@ -680,6 +837,16 @@ fn session_row(
             authoritative.writes = totals.tokens.writes;
             authoritative.w5 = totals.tokens.w5;
             authoritative.w1 = totals.tokens.w1;
+        }
+        if paired.is_some() {
+            authoritative.uncached = authoritative.uncached.max(totals.tokens.uncached);
+            authoritative.cached = authoritative.cached.max(totals.tokens.cached);
+            authoritative.output = authoritative.output.max(totals.tokens.output);
+            authoritative.reasoning = authoritative.reasoning.max(totals.tokens.reasoning);
+            authoritative.writes = authoritative.writes.max(totals.tokens.writes);
+            authoritative.w5 = authoritative.w5.max(totals.tokens.w5);
+            authoritative.w1 = authoritative.w1.max(totals.tokens.w1);
+            authoritative.unclassified = authoritative.unclassified.max(totals.tokens.unclassified);
         }
         totals.tokens = authoritative;
     }
@@ -792,6 +959,83 @@ fn read<T>(
     } else {
         None
     };
+    // Existing version-1 stores may contain both old prefixed and current raw
+    // AGY IDs. Join the event streams before slicing so an event is counted
+    // once even if only one copy has a timestamp inside the selected window.
+    let mut pairs = HashSet::new();
+    let mut paired_details = None;
+    let mut paired_stats = None;
+    let mut pair_header = None;
+    if tool == "all" || tool == "antigravity" {
+        let provider_filter = if headers.contains("provider") {
+            "raw.provider='antigravity' AND old.provider='antigravity' AND"
+        } else {
+            ""
+        };
+        let mut query = db.prepare(&format!("SELECT raw.session_id FROM sessions raw JOIN sessions old ON old.session_id='antigravity:' || raw.session_id WHERE {provider_filter} substr(raw.session_id,1,12) != 'antigravity:'"))?;
+        for id in query.query_map([], |row| row.get::<_, String>(0))? {
+            pairs.insert(id?);
+        }
+        if !pairs.is_empty() {
+            let header_filter = if headers.contains("provider") {
+                " AND provider='antigravity'"
+            } else {
+                ""
+            };
+            pair_header = Some(db.prepare(&format!(
+                "SELECT {} FROM sessions WHERE session_id=?{header_filter}",
+                fields(&headers, HEAD)
+            ))?);
+        }
+        if !pairs.is_empty() && events.contains("session_id") {
+            let fingerprint = [
+                "timestamp",
+                "model",
+                "input_tokens",
+                "cached_input_tokens",
+                "output_tokens",
+                "reasoning_output_tokens",
+                "cache_write_tokens",
+                "cache_write_5m_tokens",
+                "cache_write_1h_tokens",
+                "total_tokens",
+            ]
+            .into_iter()
+            .filter(|c| events.contains(*c))
+            .map(|c| format!("e.{c} IS t.{c}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+            let no_id_match = if fingerprint.is_empty() {
+                "0".to_string()
+            } else {
+                fingerprint
+            };
+            let same = if events.contains("event_id") {
+                format!(
+                    "((t.event_id IS NOT NULL AND t.event_id != '' AND e.event_id=t.event_id) OR ((t.event_id IS NULL OR t.event_id='') AND (e.event_id IS NULL OR e.event_id='') AND {no_id_match}))"
+                )
+            } else {
+                no_id_match
+            };
+            let order = if events.contains("step_index") {
+                " ORDER BY t.step_index, (t.session_id != ?1)"
+            } else {
+                ""
+            };
+            let event_provider = if events.contains("provider") {
+                "t.provider=?3"
+            } else {
+                "?3 IS NOT NULL"
+            };
+            let match_provider = if events.contains("provider") {
+                "e.provider=?3 AND"
+            } else {
+                ""
+            };
+            paired_details = Some(db.prepare(&format!("SELECT {} FROM token_events t WHERE t.session_id IN (?1,?2) AND {event_provider} AND (t.session_id=?1 OR NOT EXISTS (SELECT 1 FROM token_events e WHERE e.session_id=?1 AND {match_provider} {same})){order}", fields(&events, DETAIL)))?);
+            paired_stats = Some(db.prepare(&format!("SELECT {}, EXISTS (SELECT 1 FROM token_events e WHERE e.session_id=CASE WHEN t.session_id=?1 THEN ?2 ELSE ?1 END AND {match_provider} {same}) FROM token_events t WHERE t.session_id IN (?1,?2) AND {event_provider}", fields(&events, DETAIL)))?);
+        }
+    }
     let (coarse, lower, upper) = candidates(&headers, &events, window);
     let mut result = Vec::new();
     for source in TOOLS {
@@ -816,14 +1060,60 @@ fn read<T>(
         } else {
             "session_id"
         };
+        let filter_window = if source == "antigravity" && !pairs.is_empty() {
+            " AND ?2 IS NOT NULL AND ?3 IS NOT NULL"
+        } else {
+            &coarse
+        };
         let mut stmt = db.prepare(&format!(
-            "SELECT {} FROM sessions WHERE {filter} {coarse} ORDER BY {order}",
+            "SELECT {} FROM sessions WHERE {filter} {filter_window} ORDER BY {order}",
             fields(&headers, HEAD)
         ))?;
         let mut rows = stmt.query([source, lower.as_str(), upper.as_str()])?;
         let mut batch = Vec::new();
         while let Some(header) = rows.next()? {
-            if let Some(s) = session_row(header, details.as_mut(), source, window, &mut pricing)? {
+            let id = text(header, 0);
+            if source == "antigravity"
+                && id
+                    .strip_prefix("antigravity:")
+                    .is_some_and(|raw| pairs.contains(raw))
+            {
+                continue;
+            }
+            let session = if source == "antigravity" && pairs.contains(id) {
+                pair_header
+                    .as_mut()
+                    .unwrap()
+                    .query_row([format!("antigravity:{id}")], |other| {
+                        let pair_cost =
+                            match (reported(header), reported(other), paired_stats.as_mut()) {
+                                (Some(raw), Some(old), Some(stmt)) => {
+                                    Some(paired_reported_cost(stmt, id, raw, old)?)
+                                }
+                                _ => None,
+                            };
+                        session_row(
+                            header,
+                            paired_details.as_mut(),
+                            Some(other),
+                            pair_cost,
+                            source,
+                            window,
+                            &mut pricing,
+                        )
+                    })?
+            } else {
+                session_row(
+                    header,
+                    details.as_mut(),
+                    None,
+                    None,
+                    source,
+                    window,
+                    &mut pricing,
+                )?
+            };
+            if let Some(s) = session {
                 let key = text(header, 22);
                 let key = if !key.is_empty() {
                     key

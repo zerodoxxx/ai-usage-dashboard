@@ -15,10 +15,12 @@ pub struct Tokens {
     pub writes: i64,
     pub w5: i64,
     pub w1: i64,
+    /// Provider total when no input/output/cache-write breakdown was supplied.
+    pub unclassified: i64,
 }
 impl Tokens {
     pub fn total(&self) -> i64 {
-        self.uncached + self.cached + self.output + self.writes
+        self.uncached + self.cached + self.output + self.writes + self.unclassified
     }
     pub fn input(&self) -> i64 {
         self.uncached + self.cached + self.writes
