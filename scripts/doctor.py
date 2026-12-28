@@ -134,6 +134,8 @@ def _is_env_assignment(token: str) -> bool:
 
 
 def _command(command: str) -> tuple[list[str], dict[str, str]]:
+    if not isinstance(command, str):
+        raise ValueError("hook command must be a string")
     parts = shlex.split(command)
     environment = {}
     if parts and parts[0] == "env":
@@ -193,7 +195,18 @@ def _check_interpreter(
 
 
 def diagnose(home: Path | None = None) -> dict:
+    explicit_home = home is not None
     home = (home or Path.home()).expanduser().resolve()
+    def provider_home(default: str, *variables: str) -> Path:
+        if not explicit_home:
+            value = next((os.environ[name] for name in variables if os.environ.get(name)), None)
+            if value is not None:
+                return _expand(value, home)
+        return home / default
+
+    codex_home = provider_home('.codex', 'CODEX_HOME')
+    claude_home = provider_home('.claude', 'CLAUDE_CONFIG_DIR', 'CLAUDE_DIR')
+    gemini_home = provider_home('.gemini', 'GEMINI_HOME')
     configured = os.environ.get("AI_USAGE_DB_PATH")
     db = _path(configured or home / DEFAULT_DB_RELATIVE_PATH, home)
     now = datetime.now(timezone.utc)
@@ -287,9 +300,42 @@ def diagnose(home: Path | None = None) -> dict:
                 if path.parent.parent != root / "releases" or not re.fullmatch(r"[0-9a-f]{64}", path.parent.name):
                     return False
             elif legacy:
-                if name == "codex" and not (Path(parts[0]).name.lower().startswith("python") or
-                                             environment.get("PYTHONDONTWRITEBYTECODE") == "1"):
-                    return False
+                if name == "codex" and not Path(parts[0]).name.lower().startswith("python"):
+                    # The old installer allowed a custom absolute interpreter only
+                    # for its complete, ordered, publisher-owned command shape.
+                    interpreter = Path(parts[0])
+                    raw_parts = shlex.split(handler.get("command", ""))
+                    command_prefix = ["PYTHONDONTWRITEBYTECODE=1"]
+                    pin = environment.get("CODEX_USAGE_PUBLISHER_SHA256")
+                    if pin is not None:
+                        command_prefix.append("CODEX_USAGE_PUBLISHER_SHA256=" + pin)
+                    script_path = _expand(script, home)
+                    relative_script = script_path.relative_to(root)
+                    valid_script = script_path == root / "launch.py" or (
+                        len(relative_script.parts) == 4
+                        and relative_script.parts[0] == "releases"
+                        and re.fullmatch(r"[0-9a-f]{64}", relative_script.parts[1])
+                        and relative_script.parts[2:] == ("scripts", legacy_name)
+                    )
+                    valid_pin = pin is None
+                    if pin and re.fullmatch(r"[0-9a-f]{64}", pin):
+                        if script_path == root / "launch.py":
+                            try:
+                                valid_pin = os.readlink(root / "current") == f"releases/{pin}"
+                            except OSError:
+                                pass
+                        else:
+                            valid_pin = relative_script.parts[:2] == ("releases", pin)
+                    if not (raw_parts == command_prefix + parts
+                            and len(parts) == 6 and interpreter.is_absolute()
+                            and Path(script).is_absolute() and valid_script and valid_pin
+                            and handler.get("type") == "command"
+                            and set(environment) <= {"PYTHONDONTWRITEBYTECODE", "CODEX_USAGE_PUBLISHER_SHA256"}
+                            and environment.get("PYTHONDONTWRITEBYTECODE") == "1"
+                            and parts[2] == "--db" and Path(parts[3]).is_absolute()
+                            and parts[4] == "--deadline-seconds"
+                            and parts[5] in ("2.5", "25", "25.0")):
+                        return False
                 path = _expand(script, home)
                 try:
                     path.relative_to(root)
@@ -345,8 +391,7 @@ def diagnose(home: Path | None = None) -> dict:
                f"pinned={environment.get('CODEX_USAGE_PUBLISHER_SHA256')}")
         return True
 
-    for name, directory, filename in (("codex", ".codex", "hooks.json"), ("claude", ".claude", "settings.json")):
-        provider_home = home / directory
+    for name, provider_home, filename in (("codex", codex_home, "hooks.json"), ("claude", claude_home, "settings.json")):
         document = load(provider_home / filename, f"{name}.config")
         hooks = document.get("hooks", {}) if document else {}
         if not isinstance(hooks, dict):
@@ -359,8 +404,7 @@ def diagnose(home: Path | None = None) -> dict:
             selected = [h for h in handlers if inspect(name, event, h, provider_home)]
             ok(f"{name}.{event}.present", len(selected) == 1, f"{len(selected)} usage hooks")
 
-    agy = load(home / ".gemini/config/hooks.json", "agy.config")
-    entries = []
+    agy = load(gemini_home / "config/hooks.json", "agy.config")
     malformed = []
 
     def walk(value, location="hooks"):
@@ -375,8 +419,6 @@ def diagnose(home: Path | None = None) -> dict:
                 command = value.get("command")
                 if not isinstance(command, str) or not command.strip():
                     malformed.append(location)
-                else:
-                    entries.append((location, command))
             else:
                 for key, item in value.items():
                     if isinstance(item, (list, dict)):
@@ -395,22 +437,46 @@ def diagnose(home: Path | None = None) -> dict:
                 event_handlers = entry.get(event, [])
                 if isinstance(event_handlers, list):
                     handlers.extend(h for h in event_handlers if isinstance(h, dict))
-        selected = [h for h in handlers if inspect("agy", event, h, home / ".gemini")]
-        writers.extend(selected)
-        # Historical trackers may expose Stop only.
-        if not selected and event == "Stop":
-            legacy = [command for location, command in entries if "usage-writer" in location or "track_usage.py" in command]
-            for command in legacy:
-                try:
-                    parts, environment = _command(command)
-                    destination = _option(parts, "--db") or environment.get("AI_USAGE_DB_PATH") or configured or home / DEFAULT_DB_RELATIVE_PATH
-                    ok("agy.db.1", _path(destination, home) == db, f"destination={destination}; resolved={db}")
-                except ValueError as exc:
-                    add("agy.command", "FAIL", str(exc))
+        selected = [h for h in handlers if inspect("agy", event, h, gemini_home)]
+        legacy = []
+        # The old external tracker had an enabled named Stop handler. Do not
+        # infer its presence from unrelated entries, events or shell wrappers.
+        if event == "Stop":
+            for name in ("agy-token-tracker", "usage-writer"):
+                entry = (agy or {}).get(name)
+                if not isinstance(entry, dict) or entry.get("enabled", True) is False:
+                    continue
+                hooks = entry.get("Stop", [])
+                for handler in hooks if isinstance(hooks, list) else []:
+                    if not isinstance(handler, dict) or handler.get("type", "command") != "command":
+                        continue
+                    try:
+                        parts, environment = _command(handler.get("command", ""))
+                        if (len(parts) < 2 or not Path(parts[0]).name.lower().startswith("python")
+                                or Path(parts[1]).name != "track_usage.py"):
+                            continue
+                        # Only the tracker and its optional database argument are
+                        # a legacy invocation, not an unrelated shell pipeline.
+                        arguments = parts[2:]
+                        if arguments and not (
+                            len(arguments) == 2 and arguments[0] == "--db"
+                            and arguments[1] and not arguments[1].startswith("-")
+                            or len(arguments) == 1 and arguments[0].startswith("--db=")
+                            and arguments[0] != "--db="
+                        ):
+                            continue
+                        destination = _option(parts, "--db") or environment.get("AI_USAGE_DB_PATH") or configured or home / DEFAULT_DB_RELATIVE_PATH
+                        legacy.append(handler)
+                        ok(f"agy.db.{len(legacy)}", _path(destination, home) == db, f"destination={destination}; resolved={db}")
+                    except (TypeError, ValueError) as exc:
+                        add("agy.command", "FAIL", str(exc))
             if legacy:
                 add("agy.Stop.legacy", "WARN", "Legacy Antigravity tracker detected; verify its capture configuration.")
-                writers.extend(legacy)
-        ok(f"agy.{event}.present", len(selected) == 1 or (event == "Stop" and bool(writers)), f"{len(selected)} native hooks", "WARN" if event == "PostInvocation" else "FAIL")
+        writers.extend(selected)
+        writers.extend(legacy)
+        count = len(selected) + len(legacy)
+        ok(f"agy.{event}.present", count == 1, f"{len(selected)} native hooks; {len(legacy)} legacy hooks",
+           "WARN" if event == "PostInvocation" and count == 0 else "FAIL")
     ok("agy.writer", bool(writers), f"{len(writers)} usage-writer entries")
 
     plist = home / "Library/LaunchAgents" / f"{LABEL}.plist"

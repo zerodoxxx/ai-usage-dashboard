@@ -6,9 +6,9 @@ The Rust executable serves the dashboard, handles provider hooks and imports his
 
 1. `launch.sh` starts the executable in the foreground. On macOS, `launch_background.sh` stages the executable and a launch script in the user's dashboard state directory. It checks the PID, working directory, listening socket and health endpoint before reusing an instance.
 2. Axum on a single-threaded Tokio runtime serves the HTML and static assets embedded by `build.rs`. The browser requests the bill, its detailed summary, and deferred sections as needed. Filters, search and the simulator use the same local API.
-3. `native/server.rs` validates requests and checks a cache of at most 16 serialized usage responses totaling at most 4 MiB of JSON. Database and WAL file changes, price updates, timezone changes and clock minutes affect freshness. Conditional requests use a content-derived ETag. A poll that explicitly allows stale data may receive the previous view while a refresh runs.
+3. `native/server.rs` validates requests and checks a cache of at most 16 serialized usage responses totaling at most 4 MiB of JSON. Database and WAL file changes, price updates, timezone changes and clock minutes affect freshness. Conditional requests use a content-derived ETag. A poll that allows stale data may receive the previous view while a refresh waits for the worker. Each view can queue one refresh. The cache rejects stale views across changes to the database identity, local day, timezone or pricing revision. An unreadable store clears all cached views.
 4. On a miss the server runs a single temporary analytics instance of the same executable. Anonymous pipes carry the requests and responses. This process reads the usage database with read-only SQLite flags, a small page cache and an explicit transaction. Provider health and external parent links are separate observations.
-5. `native/views.rs` uses one covering window for the selected period, comparison period and heatmap. It partitions calls, prices them, and builds the requested view. A staged monthly bill primes the matching detail response. A changed database revision during a rebuild triggers a bounded retry.
+5. `native/views.rs` uses one covering window for the selected period, comparison period and heatmap. It partitions calls, prices them, and builds the requested view. A staged monthly bill primes the matching detail response. The server tries up to three times if the revision changes during a read. When writes continue throughout all three attempts, the last consistent result can advance automatic polls. A fresh request still reads the store again.
 6. The temporary process can reuse packed headers for the month and all-time views. Flat searches decode only the matching page. Grouped searches resolve parent links and include the totals for every member of a matching conversation. The worker exits after four idle seconds, returning the memory from the scans to the OS. A later request may scan the relevant period again.
 
 Large queries can temporarily use substantially more memory than the idle server. Startup prewarming is optional. No database service or resident analytics worker is required.
@@ -21,17 +21,19 @@ Large queries can temporarily use substantially more memory than the idle server
 
 ### Codex
 
-`codex-hook` reads the named rollout and local thread metadata. It handles modern per-response usage and older token-count records. It uses the agent transcript for `SubagentStop`. A later hook can retry incomplete input or a missed deadline.
+`codex-hook` reads the named rollout and local thread metadata. It handles modern per-response usage and older token-count records. It uses the agent transcript for `SubagentStop`. A later hook can retry incomplete input or a missed deadline. If Codex reports only a total, the hook preserves it without assigning those tokens to input or output. Pricing by component cannot estimate a charge for that portion.
 
 A recorded turn start fixes its service tier once the initial setting is known. A subsequent thread setting applies to the next turn, even when usage arrives late. A response-specific tier takes precedence. An explicit unrecognized tier stays unpriced.
 
 ### Claude Code
 
-`claude-hook` reads the designated JSONL transcript. Model, tool, token counts, cache writes by lifetime, response identity and timing come from the captured records. The writer reconciles copied response IDs across resumed sessions. At session end it also checks local subagent history.
+`claude-hook` reads the designated JSONL transcript. Model, tool, token counts, cache writes by lifetime, response identity and timing come from the captured records. The parser accepts epoch seconds, epoch milliseconds and ISO timestamps. Times without an offset use UTC. The writer reconciles copied response IDs across resumed sessions. At session end it also checks local subagent history.
 
 ### Antigravity (AGY)
 
 `agy-hook` prefers per-call usage from the conversation database, followed by recorded JSON counts. Where neither exists, the standalone writer estimates from text using a regex and character counts. That fallback can differ from the optional tokenizer used by older publishers. Recorded usage retains precedence over a lower-quality replay.
+
+When an older store has both a raw conversation ID and the same ID prefixed with `antigravity:`, the reader combines their calls before applying the date filter. This leaves the stored rows intact.
 
 The dashboard also imports T3 Code's Antigravity conversation databases. It checks file revisions and saved fingerprints, batches changed sessions, and backs off to five minutes when idle. Set `AI_USAGE_T3_SYNC=0` to disable this writer. The separate `import-t3` command explicitly replays retained history. Neither path needs a network request for pricing.
 
@@ -69,6 +71,8 @@ Existing sessions gain TTFT when a writer replays retained logs that contain tim
 
 Period spend changes are summed from model-level priced contributions in the selected windows. Usage without a known rate remains unpriced rather than receiving a guessed cost, so model comparisons and session costs can be partial. Session averages count driver groups, with linked subagent activity in the same group counted as one session.
 
+A pricing refresh reapplies the models observed during this server run. When a session and all its available calls report charges, the all-time total uses the reported session charge. Missing calls add no estimated charge in that case. For sessions that mix reported and estimated calls, the dashboard reprices the estimated portion.
+
 Each call uses its own rates, including any service tier and long-context adjustment. The dashboard keeps fractions of a microdollar through pricing and date filtering. For example, 1,000 one-token calls at $0.10 per million contribute $0.0001 even when spread across separate sessions.
 
 The dashboard and simulator round final totals to six decimal places, with ties going to the nearest even microdollar. Comparisons and projections use the unrounded totals. A displayed change can therefore differ by one microdollar from subtracting the two displayed amounts.
@@ -87,7 +91,7 @@ net savings = cost without caching − cost with caching
 
 Reasoning tokens are a subset of output. Claude 5-minute and 1-hour cache writes are retained separately and priced at 1.25× and 2× input rates; writes can make net savings negative. Cache writes without a specific write rate use the regular input rate.
 
-The cache hit rate is `cache read / (uncached input + cache read + cache write)`, as a percentage. Providers without cache writes (Codex, AGY) reduce to cache read / (uncached input + cache read). Claude previously showed about 100% because cache writes were left out of the denominator; with them included, the overall figure for the author's data is about 96%. The SQL views `provider_daily_summary` and `provider_model_summary` (and the legacy AGY-only `daily_summary` and `model_summary`) use the same definition, counting `cache_write_tokens` only for rows whose `cache_write_mode` is `additive`. Writers refresh the view definitions when they have drifted, without a `PRAGMA user_version` change.
+The cache hit rate is `cache read / (uncached input + cache read + cache write)`, as a percentage. Providers without cache writes (Codex, AGY) reduce to cache read / (uncached input + cache read). Claude previously showed about 100% because cache writes were left out of the denominator; with them included, the overall figure for the author's data is about 96%. The SQL views `provider_daily_summary` and `provider_model_summary` (and the legacy AGY-only `daily_summary` and `model_summary`) use the same definition, counting `cache_write_tokens` only for rows whose `cache_write_mode` is `additive`. Writers create missing views and update recognized historical definitions in the write transaction. Custom definitions and `PRAGMA user_version` stay unchanged.
 
 Legacy AGY `embedded_in_input` cache-write counts are diagnostic and are zeroed on read to avoid counting them twice. New AGY snapshots have zero additive writes because no cache-write field has been observed in agy's recorded usage. Token provenance (`estimated`/`token_source`) is separate from cost provenance (`cost_source`/`pricing_status`); token provenance is stored at session level, with finer provenance on events where available.
 
@@ -103,7 +107,7 @@ The selected efforts are assumptions for the entire source cohort, even when rec
 
 `GET /api/routing-simulation` accepts `capability=true` to add an `assessment` to a scenario response. Optional `source_effort` and `destination_effort` values are `low`, `medium`, `high`, `xhigh`, `max`, or `non-reasoning`. `frontiercode_weight` is an integer from 0 to 100 and defaults to 60. The assessment includes its baseline, estimated cost, signed change, credited savings, status, reason, inputs, coverage, and provenance. A scoped options request with `capability=true` supplies available and default efforts per model and a capability availability reason. Existing fields retain their previous meaning.
 
-For the cost-only simulator, an optional user-supplied key enables benchmark data as described in the [setup guide](docs/SETUP.md#optional-model-simulator-setup). The server fetches the paginated catalog and sends no usage data. It keeps a private seven-day cache at `${XDG_CACHE_HOME:-$HOME/.cache}/ai-usage-dashboard/aa-task-costs.json`, serving stale data while a refresh runs in the background. With no key or usable snapshot, or when the required benchmark is missing or ambiguous for either model, the simulator falls back to repricing the observed token counts and cache mix at the destination rates. It does not substitute another effort benchmark. An identical source and destination retains the baseline cost.
+For the cost-only simulator, an optional user-supplied key enables benchmark data as described in the [setup guide](docs/SETUP.md#optional-model-simulator-setup). The server fetches the paginated catalog and sends no usage data. It keeps a private seven-day cache at `${XDG_CACHE_HOME:-$HOME/.cache}/ai-usage-dashboard/aa-task-costs.json`, serving stale data while a refresh runs in the background. The server retains refresh and retry state when the analytics worker exits. With no key or usable snapshot, or when the required benchmark is missing or ambiguous for either model, the simulator falls back to repricing the observed token counts and cache mix at the destination rates. It does not substitute another effort benchmark. An identical source and destination retains the baseline cost.
 
 ## Frontend
 

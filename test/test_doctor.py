@@ -785,3 +785,251 @@ def test_doctor_rejects_shell_running_legacy_publisher(healthy):
     launcher = home / '.codex/usage-publisher/launch.py'
     _change_hook(home, 'codex', 'Stop', 'command', shlex.join(['/bin/sh', str(launcher), '--db', str(db)]))
     assert _rows(doctor.diagnose(home))['codex.Stop.present']['status'] == 'FAIL'
+
+
+def test_agy_missing_stop_not_masked_by_postinvocation(native_home):
+    home, _ = native_home
+    path = home / '.gemini/config/hooks.json'
+    doc = json.loads(path.read_text())
+    del doc['agy-token-tracker']['Stop']
+    path.write_text(json.dumps(doc))
+    rows = _rows(doctor.diagnose(home))
+    assert rows['agy.PostInvocation.present']['status'] == 'OK'
+    assert rows['agy.Stop.present']['status'] == 'FAIL'
+
+
+@pytest.mark.parametrize('mode', ['unrelated', 'other_event', 'disabled', 'wrapper'])
+def test_agy_legacy_exception_requires_enabled_stop_tracker(native_home, mode):
+    home, _ = native_home
+    path = home / '.gemini/config/hooks.json'
+    doc = json.loads(path.read_text())
+    del doc['agy-token-tracker']['Stop']
+    legacy = {'type': 'command', 'command': f'{sys.executable} {home}/track_usage.py'}
+    if mode == 'unrelated':
+        doc['unrelated'] = {'Stop': [legacy]}
+    elif mode == 'other_event':
+        doc['usage-writer'] = {'PostInvocation': [legacy]}
+    elif mode == 'disabled':
+        doc['usage-writer'] = {'enabled': False, 'Stop': [legacy]}
+    else:
+        doc['usage-writer'] = {'Stop': [{'type': 'command', 'command': f'/bin/echo {home}/track_usage.py'}]}
+    path.write_text(json.dumps(doc))
+    assert _rows(doctor.diagnose(home))['agy.Stop.present']['status'] == 'FAIL'
+
+
+def test_agy_duplicate_stop_is_failure(native_home):
+    home, _ = native_home
+    path = home / '.gemini/config/hooks.json'
+    doc = json.loads(path.read_text())
+    doc['agy-token-tracker']['Stop'].append(dict(doc['agy-token-tracker']['Stop'][0]))
+    path.write_text(json.dumps(doc))
+    assert _rows(doctor.diagnose(home))['agy.Stop.present']['status'] == 'FAIL'
+
+
+@pytest.mark.parametrize('provider,envvar,old_dir,flag,filename', [
+    ('codex', 'CODEX_HOME', '.codex', '--codex-home', 'hooks.json'),
+    ('claude', 'CLAUDE_CONFIG_DIR', '.claude', '--claude-home', 'settings.json'),
+    ('agy', 'GEMINI_HOME', '.gemini', '--gemini-home', 'config/hooks.json'),
+])
+def test_doctor_uses_provider_homes_when_home_not_explicit(native_home, tmp_path, monkeypatch, provider, envvar, old_dir, flag, filename):
+    home, db = native_home
+    alternate = home / f'{provider} alternate'
+    exe = Path(os.environ.get('AI_USAGE_TEST_BINARY', str(doctor.PROJECT_ROOT / 'target/release/ai-usage-dashboard')))
+    proc = subprocess.Popen([str(exe), 'install-hooks', provider, flag, str(alternate), '--db', str(db)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stdout, stderr = proc.communicate(timeout=10)
+    assert proc.returncode == 0, (stdout, stderr)
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setenv(envvar, str(alternate))
+    rows = _rows(doctor.diagnose())
+    assert rows[f'{provider}.config']['status'] == 'OK'
+    assert rows[f'{provider}.config']['detail'] == str(alternate / filename)
+    assert rows[f'{provider}.Stop.present']['status'] == 'OK'
+    assert rows[f'{provider}.Stop.release']['status'] == 'OK'
+    isolated = _rows(doctor.diagnose(home))
+    assert isolated[f'{provider}.config']['detail'] == str(home / old_dir / filename)
+    assert isolated[f'{provider}.Stop.release']['status'] == 'OK'
+
+
+@pytest.mark.parametrize('envvar', ['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'GEMINI_HOME'])
+def test_empty_provider_home_uses_default(native_home, monkeypatch, envvar):
+    home, _ = native_home
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setenv(envvar, '')
+    rows = _rows(doctor.diagnose())
+    assert all(rows[f'{p}.Stop.present']['status'] == 'OK' for p in ('codex', 'claude', 'agy'))
+
+
+def test_doctor_accepts_custom_interpreter_for_exact_prior_codex_command(healthy, tmp_path):
+    home, db = healthy
+    alias = tmp_path / 'custom-codex-executable'
+    alias.symlink_to(Path(sys.executable))
+    launcher = home / '.codex/usage-publisher/launch.py'
+    for event in CODEX.HOOK_EVENTS:
+        deadline = '2.5' if event in ('Interrupt', 'SessionEnd') else '25'
+        command = 'PYTHONDONTWRITEBYTECODE=1 ' + shlex.join([
+            str(alias), str(launcher), '--db', str(db), '--deadline-seconds', deadline,
+        ])
+        _change_hook(home, 'codex', event, 'command', command)
+    rows = _rows(doctor.diagnose(home))
+    for event in CODEX.HOOK_EVENTS:
+        assert rows[f'codex.{event}.present']['status'] == 'OK'
+        assert rows[f'codex.{event}.release']['status'] == 'OK'
+        assert rows[f'codex.{event}.interpreter']['status'] == 'OK'
+
+
+@pytest.mark.parametrize('mutation', ['relative-db', 'wrong-deadline', 'wrong-pin'])
+def test_doctor_rejects_uncorroborated_custom_codex_command(healthy, tmp_path, mutation):
+    home, db = healthy
+    alias = tmp_path / 'custom-codex-executable'
+    alias.symlink_to(Path(sys.executable))
+    prefix = 'PYTHONDONTWRITEBYTECODE=1 '
+    parts = [str(alias), str(home / '.codex/usage-publisher/launch.py'), '--db', str(db), '--deadline-seconds', '25']
+    if mutation == 'relative-db':
+        parts[3] = 'relative.db'
+    elif mutation == 'wrong-deadline':
+        parts[5] = '17'
+    else:
+        prefix += 'CODEX_USAGE_PUBLISHER_SHA256=' + 'b' * 64 + ' '
+    _change_hook(home, 'codex', 'Stop', 'command', prefix + shlex.join(parts))
+    assert _rows(doctor.diagnose(home))['codex.Stop.present']['status'] == 'FAIL'
+
+
+@pytest.mark.parametrize('kind, status', [('echo', 'WARN'), ('missing', 'FAIL')])
+def test_doctor_reports_unverified_custom_executable(healthy, tmp_path, kind, status):
+    home, db = healthy
+    executable = '/bin/echo' if kind == 'echo' else str(tmp_path / 'missing-custom-runtime')
+    command = 'PYTHONDONTWRITEBYTECODE=1 ' + shlex.join([
+        executable, str(home / '.codex/usage-publisher/launch.py'), '--db', str(db), '--deadline-seconds', '25',
+    ])
+    _change_hook(home, 'codex', 'Stop', 'command', command)
+    assert _rows(doctor.diagnose(home))['codex.Stop.interpreter']['status'] == status
+
+
+def test_doctor_accepts_matching_pinned_custom_codex_command(healthy, tmp_path):
+    home, db = healthy
+    alias = tmp_path / 'custom-codex-executable'
+    alias.symlink_to(Path(sys.executable))
+    root = home / '.codex/usage-publisher'
+    pin = (root / 'current').readlink().name
+    command = f'PYTHONDONTWRITEBYTECODE=1 CODEX_USAGE_PUBLISHER_SHA256={pin} ' + shlex.join([
+        str(alias), str(root / 'launch.py'), '--db', str(db), '--deadline-seconds', '25',
+    ])
+    _change_hook(home, 'codex', 'Stop', 'command', command)
+    assert _rows(doctor.diagnose(home))['codex.Stop.present']['status'] == 'OK'
+
+
+@pytest.mark.parametrize('event', ['Interrupt', 'SessionEnd'])
+def test_doctor_rejects_nonhistorical_event_deadline(healthy, tmp_path, event):
+    home, db = healthy
+    alias = tmp_path / 'custom-codex-executable'
+    alias.symlink_to(Path(sys.executable))
+    command = 'PYTHONDONTWRITEBYTECODE=1 ' + shlex.join([
+        str(alias), str(home / '.codex/usage-publisher/launch.py'), '--db', str(db), '--deadline-seconds', '17',
+    ])
+    _change_hook(home, 'codex', event, 'command', command)
+    assert _rows(doctor.diagnose(home))[f'codex.{event}.present']['status'] == 'FAIL'
+
+
+@pytest.mark.parametrize('value', [None, 42, {}, []])
+@pytest.mark.parametrize('provider', ['codex', 'agy'])
+def test_doctor_handles_non_string_hook_command(healthy, provider, value):
+    home, _ = healthy
+    if provider == 'codex':
+        _change_hook(home, 'codex', 'Stop', 'command', value)
+    else:
+        path = home / '.gemini/config/hooks.json'
+        doc = json.loads(path.read_text())
+        doc['agy-token-tracker']['Stop'][0]['command'] = value
+        path.write_text(json.dumps(doc))
+    assert _rows(doctor.diagnose(home))[f'{provider}.Stop.present']['status'] == 'FAIL'
+
+
+@pytest.mark.parametrize('mutation', ['no-env', 'no-deadline', 'extra', 'relative-interpreter', 'other-env'])
+def test_doctor_rejects_near_matches_to_custom_interpreter_legacy(healthy, tmp_path, mutation):
+    home, db = healthy
+    alias = tmp_path / 'custom-codex-executable'
+    alias.symlink_to(Path(sys.executable))
+    launcher = home / '.codex/usage-publisher/launch.py'
+    prefix = 'PYTHONDONTWRITEBYTECODE=1 '
+    parts = [str(alias), str(launcher), '--db', str(db), '--deadline-seconds', '25']
+    if mutation == 'no-env':
+        prefix = ''
+    elif mutation == 'no-deadline':
+        parts = parts[:-2]
+    elif mutation == 'extra':
+        parts.append('--unexpected')
+    elif mutation == 'relative-interpreter':
+        parts[0] = 'custom-codex-executable'
+    else:
+        prefix += 'UNRELATED=1 '
+    _change_hook(home, 'codex', 'Stop', 'command', prefix + shlex.join(parts))
+    assert _rows(doctor.diagnose(home))['codex.Stop.present']['status'] == 'FAIL'
+
+
+def test_agy_duplicate_native_and_legacy_stop_is_failure(native_home):
+    home, _ = native_home
+    path = home / '.gemini/config/hooks.json'
+    doc = json.loads(path.read_text())
+    doc['usage-writer'] = {'Stop': [{'type': 'command', 'command': f'{sys.executable} {home}/track_usage.py'}]}
+    path.write_text(json.dumps(doc))
+    row = _rows(doctor.diagnose(home))['agy.Stop.present']
+    assert row['status'] == 'FAIL'
+    assert '1 native' in row['detail'] and '1 legacy' in row['detail']
+
+
+def test_agy_legacy_stop_alone_is_detected(healthy):
+    home, _ = healthy
+    rows = _rows(doctor.diagnose(home))
+    assert rows['agy.Stop.present']['status'] == 'OK'
+    assert rows['agy.Stop.legacy']['status'] == 'WARN'
+    assert rows['agy.PostInvocation.present']['status'] == 'WARN'
+
+
+@pytest.mark.parametrize('suffix', [' && true', ' | cat', '; true'])
+def test_agy_legacy_stop_rejects_shell_chains(healthy, suffix):
+    home, _ = healthy
+    path = home / '.gemini/config/hooks.json'
+    doc = json.loads(path.read_text())
+    doc['agy-token-tracker']['Stop'][0]['command'] += suffix
+    path.write_text(json.dumps(doc))
+    assert _rows(doctor.diagnose(home))['agy.Stop.present']['status'] == 'FAIL'
+
+
+@pytest.mark.parametrize('db_arg', ['separate', 'equals'])
+def test_agy_legacy_stop_accepts_database_option(healthy, db_arg):
+    home, db = healthy
+    path = home / '.gemini/config/hooks.json'
+    doc = json.loads(path.read_text())
+    args = ['--db', str(db)] if db_arg == 'separate' else [f'--db={db}']
+    doc['agy-token-tracker']['Stop'][0]['command'] = shlex.join([
+        sys.executable, str(home / 'track_usage.py'), *args,
+    ])
+    path.write_text(json.dumps(doc))
+    rows = _rows(doctor.diagnose(home))
+    assert rows['agy.Stop.present']['status'] == 'OK'
+    assert rows['agy.db.1']['status'] == 'OK'
+
+
+def test_claude_dir_fallback_and_precedence(native_home, monkeypatch):
+    home, db = native_home
+    alternate = home / 'alternate claude'
+    exe = Path(os.environ.get('AI_USAGE_TEST_BINARY', str(doctor.PROJECT_ROOT / 'target/release/ai-usage-dashboard')))
+    proc = subprocess.Popen([str(exe), 'install-hooks', 'claude', '--claude-home', str(alternate), '--db', str(db)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stdout, stderr = proc.communicate(timeout=10)
+    assert proc.returncode == 0, (stdout, stderr)
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setenv('CLAUDE_CONFIG_DIR', '')
+    monkeypatch.setenv('CLAUDE_DIR', str(alternate))
+    assert _rows(doctor.diagnose())['claude.config']['detail'] == str(alternate / 'settings.json')
+    monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(home / '.claude'))
+    assert _rows(doctor.diagnose())['claude.config']['detail'] == str(home / '.claude/settings.json')
+
+
+@pytest.mark.parametrize('prefix', ['env PYTHONDONTWRITEBYTECODE=1 ', 'CODEX_USAGE_PUBLISHER_SHA256=abc PYTHONDONTWRITEBYTECODE=1 '])
+def test_custom_interpreter_requires_prior_installer_prefix_order(healthy, tmp_path, prefix):
+    home, db = healthy
+    alias = tmp_path / 'custom-codex-executable'
+    alias.symlink_to(Path(sys.executable))
+    command = prefix + shlex.join([str(alias), str(home / '.codex/usage-publisher/launch.py'), '--db', str(db), '--deadline-seconds', '25'])
+    _change_hook(home, 'codex', 'Stop', 'command', command)
+    assert _rows(doctor.diagnose(home))['codex.Stop.present']['status'] == 'FAIL'

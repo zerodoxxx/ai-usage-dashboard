@@ -71,12 +71,16 @@ impl Provider {
             .unwrap_or_else(|| PathBuf::from("."));
         match self {
             Self::Codex => std::env::var_os("CODEX_HOME")
+                .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| host.join(".codex")),
             Self::Claude => std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|value| !value.is_empty())
+                .or_else(|| std::env::var_os("CLAUDE_DIR").filter(|value| !value.is_empty()))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| host.join(".claude")),
             Self::Agy => std::env::var_os("GEMINI_HOME")
+                .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| host.join(".gemini")),
         }
@@ -121,12 +125,7 @@ fn absolute(p: PathBuf) -> Result<PathBuf, String> {
 }
 
 fn options(provider: Provider, args: &[String]) -> Result<Options, String> {
-    let default_db = std::env::var_os("AI_USAGE_DB_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join(".local/share/ai-usage/usage.db")
-        });
+    let default_db = crate::store::db_path();
     let mut result = Options {
         home: provider.default_home(),
         database: default_db,
@@ -253,6 +252,111 @@ fn shell_words(s: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+fn valid_legacy_args(provider: Provider, args: &[String]) -> bool {
+    let value = |arg: &str| !arg.is_empty() && !arg.starts_with('-');
+    match (provider, args) {
+        (Provider::Codex, [flag, path, deadline, seconds]) => {
+            flag == "--db"
+                && value(path)
+                && deadline == "--deadline-seconds"
+                && seconds
+                    .parse::<f64>()
+                    .is_ok_and(|n| n.is_finite() && n > 0.0)
+        }
+        (Provider::Agy, [flag, path, home, dir]) => {
+            flag == "--db" && value(path) && home == "--gemini-home" && value(dir)
+        }
+        // Hand-installed hooks with a Python-named interpreter also used
+        // abbreviated commands. Custom aliases require the full signature.
+        (_, []) => true,
+        (_, [flag, path]) => flag == "--db" && value(path),
+        _ => false,
+    }
+}
+
+fn pinned_legacy_digest_matches(install: &Path, script: &Path, digest: &str) -> bool {
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if script == install.join("launch.py") {
+        return fs::read_link(install.join("current"))
+            .is_ok_and(|path| path == Path::new("releases").join(digest));
+    }
+    script.strip_prefix(install).is_ok_and(|path| {
+        let parts: Vec<_> = path.components().collect();
+        parts.len() == 4
+            && parts[0].as_os_str() == "releases"
+            && parts[1].as_os_str() == digest
+            && parts[2].as_os_str() == "scripts"
+    })
+}
+
+// Match the shape actually emitted by the old installers before claiming an
+// interpreter whose name alone does not establish it is Python.
+fn custom_legacy_matches(
+    handler: &Value,
+    p: Provider,
+    install: &Path,
+    script: &Path,
+    args: &[String],
+) -> bool {
+    if handler.get("type").and_then(Value::as_str) != Some("command") {
+        return false;
+    }
+    let path_ok = p == Provider::Codex && script == install.join("launch.py")
+        || script.strip_prefix(install).is_ok_and(|path| {
+            let parts: Vec<_> = path.components().collect();
+            parts.len() == 4
+                && parts[0].as_os_str() == "releases"
+                && parts[1]
+                    .as_os_str()
+                    .to_str()
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                && parts[2].as_os_str() == "scripts"
+                && parts[3].as_os_str() == p.legacy()
+        });
+    if !path_ok {
+        return false;
+    }
+    let absolute_arg = |s: &str| {
+        let path = Path::new(s);
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+    };
+    let optional = |key: &str, expected: Value| handler.get(key).is_none_or(|v| *v == expected);
+    match (p, args) {
+        (Provider::Codex, [flag, db, deadline_flag, deadline]) => {
+            let timeout = match deadline.as_str() {
+                "25" | "25.0" => 30,
+                "2.5" => 3,
+                _ => return false,
+            };
+            flag == "--db"
+                && absolute_arg(db)
+                && deadline_flag == "--deadline-seconds"
+                && optional("timeout", json!(timeout))
+                && optional("async", json!(false))
+        }
+        (Provider::Claude, [flag, db]) => {
+            flag == "--db"
+                && absolute_arg(db)
+                && optional("timeout", json!(30))
+                && optional("async", json!(true))
+        }
+        (Provider::Agy, [flag, db, home_flag, home]) => {
+            flag == "--db"
+                && absolute_arg(db)
+                && home_flag == "--gemini-home"
+                && Path::new(home) == install.parent().unwrap_or(Path::new(""))
+                && handler.get("timeout").is_none()
+                && handler.get("async").is_none()
+        }
+        _ => false,
+    }
+}
+
 fn managed(handler: &Value, p: Provider, install: &Path) -> bool {
     let Some(command) = handler.get("command").and_then(Value::as_str) else {
         return false;
@@ -260,6 +364,44 @@ fn managed(handler: &Value, p: Provider, install: &Path) -> bool {
     let Some(words) = shell_words(command) else {
         return false;
     };
+    let mut digests = words
+        .iter()
+        .filter_map(|w| w.strip_prefix("CODEX_USAGE_PUBLISHER_SHA256="));
+    if let Some(digest) = digests.next() {
+        let script = words
+            .iter()
+            .find(|w| w.ends_with("/launch.py") || w.ends_with("/scripts/codex_usage_writer.py"));
+        if digests.next().is_some()
+            || p != Provider::Codex
+            || script
+                .and_then(|s| absolute(PathBuf::from(s)).ok())
+                .is_none_or(|s| !pinned_legacy_digest_matches(install, &s, digest))
+        {
+            return false;
+        }
+    }
+    // Custom interpreter names were supported by the previous installer. Its
+    // exact signature is required before treating one as our managed hook.
+    if words.first().map(String::as_str) == Some("PYTHONDONTWRITEBYTECODE=1") {
+        let pinned = p == Provider::Codex
+            && words
+                .get(1)
+                .is_some_and(|s| s.starts_with("CODEX_USAGE_PUBLISHER_SHA256="));
+        let args = &words[1 + usize::from(pinned)..];
+        if let [interpreter, script, tail @ ..] = args
+            && Path::new(interpreter).is_absolute()
+            && custom_legacy_matches(handler, p, install, Path::new(script), tail)
+            && fs::canonicalize(interpreter).is_ok_and(|path| {
+                path.is_file()
+                    && path
+                        .file_name()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|name| name.to_ascii_lowercase().starts_with("python"))
+            })
+        {
+            return true;
+        }
+    }
     let mut index = 0;
     if words.first().is_some_and(|word| word == "env") {
         index += 1;
@@ -310,13 +452,14 @@ fn managed(handler: &Value, p: Provider, install: &Path) -> bool {
     if !candidate.starts_with(install) {
         return false;
     }
-    (p == Provider::Codex && candidate == install.join("launch.py"))
-        || (candidate.file_name().and_then(|v| v.to_str()) == Some(p.legacy())
-            && candidate
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(|v| v.to_str())
-                == Some("scripts"))
+    valid_legacy_args(p, &words[index + 2..])
+        && ((p == Provider::Codex && candidate == install.join("launch.py"))
+            || (candidate.file_name().and_then(|v| v.to_str()) == Some(p.legacy())
+                && candidate
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|v| v.to_str())
+                    == Some("scripts")))
 }
 
 fn handler(command: &str, p: Provider, event: &str) -> Value {
@@ -960,6 +1103,190 @@ mod tests {
         assert!(!managed(&traversing, Provider::Codex, install));
         let old = json!({"command":"env PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 /tmp/publisher/launch.py --db /tmp/test --deadline-seconds 25"});
         assert!(managed(&old, Provider::Codex, install));
+    }
+    #[test]
+    #[cfg(unix)]
+    fn custom_alias_does_not_claim_non_installer_handlers() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let python = tmp.path().join("python3");
+        fs::write(&python, b"fixture").unwrap();
+        let alias = tmp.path().join("runtime");
+        symlink(python, &alias).unwrap();
+        let install = Path::new("/tmp/publisher");
+        let codex = |tail: &str| {
+            format!(
+                "PYTHONDONTWRITEBYTECODE=1 {} /tmp/publisher/launch.py {tail}",
+                alias.display()
+            )
+        };
+        let base = codex("--db /tmp/db --deadline-seconds 25");
+        let digest = "a".repeat(64);
+        let claude = |path: &str, args: &str| {
+            format!(
+                "PYTHONDONTWRITEBYTECODE=1 {} {path} {args}",
+                alias.display()
+            )
+        };
+        for handler in [
+            json!({"type":"http", "command":base}),
+            json!({"type":"command", "command":base,"timeout":2}),
+            json!({"type":"command", "command":base,"async":true}),
+            json!({"type":"command", "command":codex("--db relative.db --deadline-seconds 25")}),
+            json!({"type":"command", "command":codex("--db /tmp/db --deadline-seconds 17")}),
+        ] {
+            assert!(!managed(&handler, Provider::Codex, install), "{handler}");
+        }
+        for handler in [
+            json!({"type":"command", "command":claude("/tmp/publisher/random/scripts/claude_usage_writer.py", "--db /tmp/db")}),
+            json!({"type":"command", "command":claude(&format!("/tmp/publisher/releases/{digest}/scripts/claude_usage_writer.py"), "")}),
+            json!({"type":"command", "command":claude(&format!("/tmp/publisher/releases/{digest}/scripts/claude_usage_writer.py"), "--db /tmp/db"), "async":false}),
+        ] {
+            assert!(!managed(&handler, Provider::Claude, install), "{handler}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn custom_interpreters_require_the_previous_installers_exact_command_shape() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let python = tmp.path().join("python3");
+        fs::write(&python, b"fixture").unwrap();
+        let runtime = tmp.path().join("custom-runtime");
+        symlink(&python, &runtime).unwrap();
+        let install = Path::new("/tmp/publisher");
+        let digest = "a".repeat(64);
+        let positive = [
+            (
+                Provider::Codex,
+                format!(
+                    "PYTHONDONTWRITEBYTECODE=1 {} /tmp/publisher/launch.py --db /tmp/db --deadline-seconds 25",
+                    runtime.display()
+                ),
+            ),
+            (
+                Provider::Codex,
+                format!(
+                    "PYTHONDONTWRITEBYTECODE=1 CODEX_USAGE_PUBLISHER_SHA256={digest} {} /tmp/publisher/releases/{digest}/scripts/codex_usage_writer.py --db /tmp/db --deadline-seconds 2.5",
+                    runtime.display()
+                ),
+            ),
+            (
+                Provider::Claude,
+                format!(
+                    "PYTHONDONTWRITEBYTECODE=1 {} /tmp/publisher/releases/{digest}/scripts/claude_usage_writer.py --db /tmp/db",
+                    runtime.display()
+                ),
+            ),
+            (
+                Provider::Agy,
+                format!(
+                    "PYTHONDONTWRITEBYTECODE=1 {} /tmp/publisher/releases/{digest}/scripts/agy_usage_writer.py --db /tmp/db --gemini-home /tmp",
+                    runtime.display()
+                ),
+            ),
+        ];
+        for (provider, cmd) in positive {
+            assert!(
+                managed(&json!({"type":"command", "command":cmd}), provider, install),
+                "{cmd}"
+            );
+        }
+        let bad_digest = format!(
+            "PYTHONDONTWRITEBYTECODE=1 CODEX_USAGE_PUBLISHER_SHA256={} {} /tmp/publisher/releases/{digest}/scripts/codex_usage_writer.py --db /tmp/db --deadline-seconds 25",
+            "b".repeat(64),
+            runtime.display()
+        );
+        assert!(!managed(
+            &json!({"type":"command", "command":bad_digest}),
+            Provider::Codex,
+            install
+        ));
+        let missing_interpreter = "PYTHONDONTWRITEBYTECODE=1 /opt/interpreter /tmp/publisher/launch.py --db /tmp/db --deadline-seconds 25";
+        assert!(!managed(
+            &json!({"type":"command", "command":missing_interpreter}),
+            Provider::Codex,
+            install
+        ));
+        for tail in ["--deadline-seconds NaN", "--deadline-seconds 25 --extra"] {
+            let cmd = format!(
+                "PYTHONDONTWRITEBYTECODE=1 {} /tmp/publisher/launch.py --db /tmp/db {tail}",
+                runtime.display()
+            );
+            assert!(!managed(
+                &json!({"type":"command", "command":cmd}),
+                Provider::Codex,
+                install
+            ));
+        }
+        for cmd in [
+            "/opt/interpreter /tmp/publisher/launch.py --db /tmp/db --deadline-seconds 25",
+            "PYTHONDONTWRITEBYTECODE=1 /usr/bin/echo /tmp/publisher/launch.py --db /tmp/db --deadline-seconds 25",
+            "PYTHONDONTWRITEBYTECODE=1 /bin/sh /tmp/publisher/launch.py --db /tmp/db --deadline-seconds 25",
+            "PYTHONDONTWRITEBYTECODE=1 /opt/interpreter /tmp/publisher/launch.py --db /tmp/db --deadline-seconds 25 --extra",
+            "PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 /tmp/publisher/launch.py --db /tmp/db --deadline-seconds 25 --extra",
+            "PYTHONDONTWRITEBYTECODE=1 /opt/interpreter /tmp/publisher/launch.py --db /tmp/db --deadline-seconds NaN",
+            "PYTHONDONTWRITEBYTECODE=1 /opt/interpreter /tmp/other/launch.py --db /tmp/db --deadline-seconds 25",
+            "PYTHONDONTWRITEBYTECODE=1 /opt/interpreter /tmp/publisher/../other/launch.py --db /tmp/db --deadline-seconds 25",
+        ] {
+            assert!(
+                !managed(
+                    &json!({"type":"command", "command":cmd}),
+                    Provider::Codex,
+                    install
+                ),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pinned_launcher_only_matches_current_release() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let install = tmp.path().join("publisher");
+        fs::create_dir(&install).unwrap();
+        let python = tmp.path().join("python3");
+        fs::write(&python, b"fixture").unwrap();
+        let runtime = tmp.path().join("custom-runtime");
+        symlink(&python, &runtime).unwrap();
+        let digest = "a".repeat(64);
+        symlink(Path::new("releases").join(&digest), install.join("current")).unwrap();
+        let command = |pin: &str, executable: &Path| {
+            format!(
+                "PYTHONDONTWRITEBYTECODE=1 CODEX_USAGE_PUBLISHER_SHA256={pin} {} {} --db /tmp/db --deadline-seconds 25",
+                executable.display(),
+                install.join("launch.py").display()
+            )
+        };
+        assert!(managed(
+            &json!({"type":"command", "command":command(&digest, &runtime)}),
+            Provider::Codex,
+            &install
+        ));
+        assert!(!managed(
+            &json!({"type":"command", "command":command(&"b".repeat(64), &runtime)}),
+            Provider::Codex,
+            &install
+        ));
+        assert!(!managed(
+            &json!({"command":command(&"b".repeat(64), &python)}),
+            Provider::Codex,
+            &install
+        ));
+        let double = format!(
+            "PYTHONDONTWRITEBYTECODE=1 CODEX_USAGE_PUBLISHER_SHA256={digest} CODEX_USAGE_PUBLISHER_SHA256={} {} {} --db /tmp/db --deadline-seconds 25",
+            "b".repeat(64),
+            python.display(),
+            install.join("launch.py").display()
+        );
+        assert!(!managed(
+            &json!({"command":double}),
+            Provider::Codex,
+            &install
+        ));
     }
 
     #[test]

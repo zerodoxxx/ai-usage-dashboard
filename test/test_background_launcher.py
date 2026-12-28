@@ -140,7 +140,8 @@ def test_legacy_python_instance_is_recognized_and_restarted(launcher):
     conda = project / "conda/envs/ai-usage-dashboard/bin"
     conda.mkdir(parents=True)
     python = conda / "python"
-    python.symlink_to(Path(sys.base_prefix) / "Resources/Python.app/Contents/MacOS/Python")
+    framework = Path(sys.base_prefix) / "Resources/Python.app/Contents/MacOS/Python"
+    python.symlink_to(framework if framework.is_file() else Path(sys.executable).resolve())
     (app / "run.py").write_text(
         'import sys\nfrom http.server import HTTPServer, BaseHTTPRequestHandler\n'
         'class Handler(BaseHTTPRequestHandler):\n'
@@ -300,7 +301,8 @@ def test_previous_launchd_process_can_be_replaced(launcher):
     conda = project / "conda/envs/ai-usage-dashboard/bin"
     conda.mkdir(parents=True)
     python = conda / "python"
-    python.symlink_to(Path(sys.base_prefix) / "Resources/Python.app/Contents/MacOS/Python")
+    framework = Path(sys.base_prefix) / "Resources/Python.app/Contents/MacOS/Python"
+    python.symlink_to(framework if framework.is_file() else Path(sys.executable).resolve())
     (app / "run.py").write_text(
         'import os,socket,sys\nfrom http.server import HTTPServer, BaseHTTPRequestHandler\n'
         'class Handler(BaseHTTPRequestHandler):\n'
