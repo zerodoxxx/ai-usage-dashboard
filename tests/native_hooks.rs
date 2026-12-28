@@ -172,6 +172,88 @@ fn verify_replay(
     }
 }
 #[test]
+fn codex_preserves_quoted_epoch_seconds_and_milliseconds() {
+    check_capture_times(
+        "codex",
+        &[
+            ("1727690400", "2024-09-30T10:00:00+00:00"),
+            ("1727690400123", "2024-09-30T10:00:00.123000+00:00"),
+        ],
+    );
+}
+
+const MONTH_BOUNDARY: &[(&str, &str)] = &[
+    ("2024-09-30T22:00:00", "2024-09-30T16:30:00+00:00"),
+    ("2024-09-30T22:00:00+05:30", "2024-09-30T16:30:00+00:00"),
+    ("2024-09-30T22:00:00Z", "2024-09-30T22:00:00+00:00"),
+];
+
+#[test]
+fn codex_localizes_only_offset_free_timestamps() {
+    check_capture_times("codex", MONTH_BOUNDARY);
+}
+
+#[test]
+fn claude_localizes_only_offset_free_timestamps() {
+    check_capture_times("claude", MONTH_BOUNDARY);
+}
+
+fn check_capture_times(provider: &str, cases: &[(&str, &str)]) {
+    let f = Fixture::new();
+    let transcript = f.root.path().join("unit.jsonl");
+    let config = match provider {
+        "codex" => f.install(
+            "codex",
+            "--codex-home",
+            &f.home.join(".codex"),
+            "hooks.json",
+        ),
+        "claude" => f.install(
+            "claude",
+            "--claude-home",
+            &f.home.join(".claude"),
+            "settings.json",
+        ),
+        _ => unreachable!(),
+    };
+    let command = config["hooks"]["Stop"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    let records = cases.iter().enumerate().map(|(i, (ts, _))| {
+        let id = format!("resp_{i}");
+        if provider == "codex" {
+            json!({"type":"token_usage_record","timestamp":ts,
+                "payload":{"thread_id":"unit","model":"gpt-5.5","response_id":id,"usage":{"input_tokens":100,"output_tokens":20}}})
+        } else {
+            json!({"type":"assistant","sessionId":"unit","timestamp":ts,
+                "message":{"id":id,"model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":20}}})
+        }
+    }).collect::<Vec<_>>();
+    write_records(&transcript, &records);
+    let result = f.invoke(
+        &format!("AI_USAGE_TIMEZONE=Asia/Kolkata {command}"),
+        &json!({"hook_event_name":"Stop","session_id":"unit","transcript_path":transcript}),
+    );
+    assert!(
+        result.status.success() && f.db.exists(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let db = Connection::open(&f.db).unwrap();
+    for (i, (source, expected)) in cases.iter().enumerate() {
+        let (stored, missing): (String, bool) = db
+            .query_row(
+                "SELECT timestamp,timestamp_missing FROM token_events WHERE event_id=?",
+                [format!("resp_{i}")],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(!missing, "{source} was discarded");
+        assert_eq!(&stored, expected, "{source}");
+    }
+}
+
+#[test]
 fn installed_codex_hook_writes_and_replays_without_leaking_transcript() {
     let f = Fixture::new();
     let codex = f.home.join(".codex");

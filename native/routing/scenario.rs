@@ -34,13 +34,7 @@ impl Bucket {
             self.last = Some(index);
         }
         self.calls += e.calls;
-        self.tokens.uncached += e.tokens.uncached;
-        self.tokens.cached += e.tokens.cached;
-        self.tokens.writes += e.tokens.writes;
-        self.tokens.w5 += e.tokens.w5;
-        self.tokens.w1 += e.tokens.w1;
-        self.tokens.output += e.tokens.output;
-        self.tokens.reasoning += e.tokens.reasoning;
+        self.tokens += e.tokens;
     }
     fn summary(&self) -> Value {
         let t = self.tokens;

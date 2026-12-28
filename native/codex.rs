@@ -4,7 +4,6 @@ use crate::{
     types::{Cost, Time, Tokens},
     writer::{self, Call, Snapshot},
 };
-use chrono::DateTime;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -26,23 +25,6 @@ fn check(deadline: Deadline) -> Result<(), String> {
     } else {
         Ok(())
     }
-}
-
-fn timestamp(value: &Value) -> Option<Time> {
-    if let Some(n) = value.as_f64() {
-        let scale = if n > 1e11 { 1e3 } else { 1e6 };
-        return DateTime::from_timestamp_micros((n * scale).round() as i64)
-            .map(|t| t.with_timezone(&chrono_tz::UTC));
-    }
-    let text = value.as_str()?.trim();
-    DateTime::parse_from_rfc3339(text)
-        .ok()
-        .map(|t| t.with_timezone(&chrono_tz::UTC))
-        .or_else(|| {
-            text.parse::<chrono::NaiveDateTime>()
-                .ok()
-                .map(|t| t.and_utc().with_timezone(&chrono_tz::UTC))
-        })
 }
 
 fn expand(path: &str) -> PathBuf {
@@ -118,13 +100,15 @@ fn threads(root: &Path, id: Option<&str>, deadline: Deadline) -> Result<Vec<Thre
     let mut rows = stmt
         .query(rusqlite::params_from_iter(id))
         .map_err(|_| "thread lookup failed")?;
+    let zone = crate::period::timezone();
     let mut out = Vec::new();
     while let Some(row) = rows.next().map_err(|_| "thread lookup failed")? {
         let created = row
             .get::<_, i64>(5)
             .ok()
-            .and_then(|t| timestamp(&json!(t)))
-            .or_else(|| timestamp(&json!(row.get::<_, String>(5).ok())));
+            .map(Value::from)
+            .or_else(|| row.get::<_, String>(5).ok().map(Value::from))
+            .and_then(|v| crate::period::capture_timestamp(&v, zone));
         out.push(Thread {
             id: row.get(0).map_err(|_| "invalid thread id")?,
             title: row.get(1).unwrap_or_default(),

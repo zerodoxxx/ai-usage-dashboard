@@ -355,15 +355,7 @@ struct Totals {
 }
 impl Totals {
     fn add(&mut self, e: &Event) {
-        let t = &mut self.tokens;
-        t.uncached += e.tokens.uncached;
-        t.cached += e.tokens.cached;
-        t.output += e.tokens.output;
-        t.reasoning += e.tokens.reasoning;
-        t.writes += e.tokens.writes;
-        t.w5 += e.tokens.w5;
-        t.w1 += e.tokens.w1;
-        t.unclassified += e.tokens.unclassified;
+        self.tokens += e.tokens;
         self.calls += e.calls;
         self.cost.usd += e.cost.usd;
         self.cost.baseline += e.cost.baseline;

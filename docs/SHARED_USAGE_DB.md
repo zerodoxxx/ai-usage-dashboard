@@ -64,7 +64,9 @@ target/release/ai-usage-dashboard install-hooks claude
 target/release/ai-usage-dashboard install-hooks agy
 ```
 
-**Approve the exact Codex definitions through `/hooks` after every install.** Start a fresh Codex session or reopen Desktop before relying on capture. Installers save timestamped backups of changed configuration. AGY's installer replaces the external `agy-token-tracker` entry; other named entries are preserved.
+**Review new or changed Codex definitions in `/hooks` after installation.** The executable path contains the binary's digest. Installing a different build changes all four commands, and [Codex skips changed hooks until you trust them](https://developers.openai.com/codex/hooks/#review-and-trust-hooks). Building or restarting the dashboard leaves the installed commands unchanged. Start a fresh Codex session or reopen Desktop after approval.
+
+Installers save timestamped backups of changed configuration. AGY's installer replaces the external `agy-token-tracker` entry and preserves other named entries.
 
 Codex parses only the hook transcript and matching thread metadata. `SubagentStop` uses `agent_id`/`agent_transcript_path`. Hook stdout is `{}`; diagnostics go to stderr and failures are nonfatal. Claude parses the named transcript, captures subagents separately, and sweeps the subagent directory at session end; it emits no hook stdout and exits 0 on hook errors.
 

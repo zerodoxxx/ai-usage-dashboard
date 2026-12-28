@@ -40,6 +40,40 @@ fn parsing_keeps_final_cumulative_response_and_correct_cache_totals() {
     assert!(!format!("{s:?}").contains("SECRET RESPONSE BODY"));
 }
 #[test]
+fn empty_nested_usage_falls_back_to_the_record_and_nonempty_nested_usage_wins() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("fallback.jsonl");
+    let mut outer = assistant("m1", 5, "2024-09-30T10:00:00Z");
+    outer["message"]["usage"] = json!({});
+    outer["usage"] = json!({"input_tokens":100,"output_tokens":20});
+    let mut both = assistant("m2", 5, "2024-09-30T10:00:01Z");
+    both["usage"] = json!({"input_tokens":999});
+    write_jsonl(&path, &[outer, both]);
+    let snap = parse(&path).unwrap().unwrap();
+    assert_eq!(snap.calls, 2);
+    assert_eq!(snap.events[0].tokens.total(), 120);
+    assert_eq!(snap.events[1].tokens.total(), 135);
+}
+
+#[test]
+fn empty_final_observation_cannot_erase_usage_for_the_same_response() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("last.jsonl");
+    let first = assistant("m1", 5, "2024-09-30T10:00:00Z");
+    let mut last = assistant("m1", 5, "2024-10-01T10:00:00Z");
+    last["message"]["usage"] = json!({});
+    let mut both_empty = last.clone();
+    both_empty["usage"] = json!({});
+    for update in [last, both_empty] {
+        write_jsonl(&path, &[first.clone(), update]);
+        let snap = parse(&path).unwrap().expect("earlier usage");
+        assert_eq!(snap.calls, 1);
+        assert_eq!(snap.tokens.total(), 135);
+        assert_eq!(snap.events[0].at.unwrap().timestamp(), 1727690400);
+    }
+}
+
+#[test]
 fn derives_ttft_only_for_unique_unambiguous_requests() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("s.jsonl");
@@ -279,7 +313,7 @@ fn timestamp_formats_survive_capture_and_persistence() {
         let mut row = assistant(&format!("m{i}"), 5, "2024-09-30T10:00:00Z");
         row["timestamp"] = value;
         write_jsonl(&path, &[row]);
-        let mut snap = parse(&path).unwrap().unwrap();
+        let mut snap = parse_in_zone(&path, chrono_tz::UTC).unwrap().unwrap();
         snap.id = format!("case-{i}");
         assert_eq!(snap.events[0].at.unwrap().to_rfc3339(), expected);
         writer::write(&db, "claude-code", &[snap], None).unwrap();
@@ -301,5 +335,8 @@ fn numeric_request_timestamps_produce_ttft() {
     let mut last = assistant("m1", 50, "2024-09-30T10:00:05Z");
     last["requestRef"] = json!("r1");
     write_jsonl(&path, &[request, first, last]);
-    assert_eq!(parse(&path).unwrap().unwrap().events[0].metadata["ttft_seconds"], 2.0);
+    assert_eq!(
+        parse(&path).unwrap().unwrap().events[0].metadata["ttft_seconds"],
+        2.0
+    );
 }

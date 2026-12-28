@@ -26,6 +26,20 @@ impl Tokens {
         self.uncached + self.cached + self.writes
     }
 }
+impl std::ops::AddAssign for Tokens {
+    fn add_assign(&mut self, other: Self) {
+        *self = Self {
+            uncached: self.uncached + other.uncached,
+            cached: self.cached + other.cached,
+            output: self.output + other.output,
+            reasoning: self.reasoning + other.reasoning,
+            writes: self.writes + other.writes,
+            w5: self.w5 + other.w5,
+            w1: self.w1 + other.w1,
+            unclassified: self.unclassified + other.unclassified,
+        };
+    }
+}
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Cost {
     pub usd: f64,

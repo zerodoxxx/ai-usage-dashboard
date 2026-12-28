@@ -168,14 +168,7 @@ fn sum(s: &mut Snapshot, replace_header: bool) {
     let mut total: Option<Cost> = None;
     let mut reported = Some(0.);
     for e in &s.events {
-        t.uncached += e.tokens.uncached;
-        t.cached += e.tokens.cached;
-        t.writes += e.tokens.writes;
-        t.output += e.tokens.output;
-        t.reasoning += e.tokens.reasoning;
-        t.w5 += e.tokens.w5;
-        t.w1 += e.tokens.w1;
-        t.unclassified += e.tokens.unclassified;
+        t += e.tokens;
         if let Some(cost) = e.cost {
             let combined = total.get_or_insert_with(Cost::default);
             combined.usd += cost.usd;

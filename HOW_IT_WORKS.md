@@ -19,15 +19,17 @@ Large queries can temporarily use substantially more memory than the idle server
 
 `native/writer.rs` uses an immediate transaction to replace a session snapshot and its events together. Capture revisions protect newer snapshots from older parses, and stable event IDs support deduplication. A failed write rolls back the transaction. The capture metadata allowlist excludes transcript bodies. The [shared database guide](docs/SHARED_USAGE_DB.md) describes schema, backup and recovery.
 
+Codex and Claude accept epoch seconds and milliseconds as numbers or numeric strings. ISO timestamps with an explicit offset preserve that instant. When an offset is missing, the hook uses the dashboard timezone (`AI_USAGE_TIMEZONE`, then `TZ`, then the system timezone) and converts the result to UTC for storage.
+
 ### Codex
 
-`codex-hook` reads the named rollout and local thread metadata. It handles modern per-response usage and older token-count records. It uses the agent transcript for `SubagentStop`. A later hook can retry incomplete input or a missed deadline. If Codex reports only a total, the hook preserves it without assigning those tokens to input or output. Pricing by component cannot estimate a charge for that portion.
+`codex-hook` reads the named rollout and local thread metadata. It handles modern per-response usage and older token-count records. It uses the agent transcript for `SubagentStop`. A later hook can retry incomplete input or a missed deadline. If Codex reports only a total, the hook preserves it without assigning those tokens to input or output. The routing simulator includes those tokens in the applicable routed, untouched or excluded total. Pricing by component cannot estimate a charge for that portion.
 
 A recorded turn start fixes its service tier once the initial setting is known. A subsequent thread setting applies to the next turn, even when usage arrives late. A response-specific tier takes precedence. An explicit unrecognized tier stays unpriced.
 
 ### Claude Code
 
-`claude-hook` reads the designated JSONL transcript. Model, tool, token counts, cache writes by lifetime, response identity and timing come from the captured records. The parser accepts epoch seconds, epoch milliseconds and ISO timestamps. Times without an offset use UTC. The writer reconciles copied response IDs across resumed sessions. At session end it also checks local subagent history.
+`claude-hook` reads the designated JSONL transcript. Model, tool, token counts, cache writes by lifetime, response identity and timing come from the captured records. The parser uses the most recent nonempty usage object for each response. If the message has no counters, it checks the enclosing record. An empty update leaves the earlier observation intact. The writer reconciles copied response IDs across resumed sessions. At session end it also checks local subagent history.
 
 ### Antigravity (AGY)
 

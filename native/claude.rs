@@ -16,10 +16,6 @@ const PROVIDER: &str = "claude-code";
 fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
-fn timestamp(v: &Value) -> Option<Time> {
-    // The source treats timestamps without an offset as UTC.
-    crate::period::parse_timestamp(v, chrono_tz::UTC)
-}
 fn integer(v: &Value) -> i64 {
     let n = v
         .as_i64()
@@ -29,14 +25,34 @@ fn integer(v: &Value) -> i64 {
         .unwrap_or(0);
     n.max(0)
 }
-fn add(a: &mut Tokens, b: Tokens) {
-    a.uncached += b.uncached;
-    a.cached += b.cached;
-    a.output += b.output;
-    a.reasoning += b.reasoning;
-    a.writes += b.writes;
-    a.w5 += b.w5;
-    a.w1 += b.w1;
+fn usage(record: &Value, message: &Value) -> Option<Tokens> {
+    // Empty streaming updates do not supersede earlier counters. Some Claude
+    // transcripts supply usage on the record instead of inside the message.
+    let usage = [message.get("usage"), record.get("usage")]
+        .into_iter()
+        .flatten()
+        .find(|value| value.as_object().is_some_and(|fields| !fields.is_empty()))?;
+    let cache = integer(&usage["cache_read_input_tokens"]);
+    let direct = integer(&usage["cache_creation_input_tokens"]);
+    let mut w5 = integer(&usage["cache_creation"]["ephemeral_5m_input_tokens"]);
+    let w1 = integer(&usage["cache_creation"]["ephemeral_1h_input_tokens"]);
+    if direct > 0 && w5 == 0 && w1 == 0 {
+        w5 = direct
+    }
+    Some(Tokens {
+        uncached: integer(&usage["input_tokens"]),
+        cached: cache,
+        output: integer(&usage["output_tokens"]),
+        reasoning: integer(if integer(&usage["reasoning_output_tokens"]) > 0 {
+            &usage["reasoning_output_tokens"]
+        } else {
+            &usage["output_tokens_details"]["thinking_tokens"]
+        }),
+        writes: direct.max(w5 + w1),
+        w5,
+        w1,
+        unclassified: 0,
+    })
 }
 fn clean_title(s: &str) -> String {
     let tags = Regex::new(r"<[^>]+>").unwrap();
@@ -79,11 +95,12 @@ fn path_stem(path: &Path) -> String {
 fn short(s: &str) -> String {
     s.chars().take(8).collect()
 }
-#[derive(Clone)]
 struct Observation {
     parent: Option<String>,
-    record: Value,
-    line: usize,
+    at: Option<Time>,
+    tokens: Tokens,
+    model: String,
+    trustworthy: bool,
 }
 #[derive(Clone)]
 struct Ancestor {
@@ -101,7 +118,7 @@ fn string_value(v: Option<&Value>) -> Option<String> {
 fn seconds_between(a: Time, b: Time) -> Option<f64> {
     (b - a).num_microseconds().map(|x| x as f64 / 1e6)
 }
-fn ttft(record: &Value, message: &Value, started: Option<Time>) -> Option<f64> {
+fn ttft(record: &Value, message: &Value, started: Option<Time>, at: Option<Time>) -> Option<f64> {
     let block = message.get("content")?.as_array()?.first()?;
     let field = match text(block, "type")? {
         "thinking" => "thinkingDurationMs",
@@ -109,7 +126,7 @@ fn ttft(record: &Value, message: &Value, started: Option<Time>) -> Option<f64> {
         _ => return None,
     };
     let duration = record.get(field)?.as_f64()?;
-    let elapsed = seconds_between(started?, timestamp(&record["timestamp"])?)?;
+    let elapsed = seconds_between(started?, at?)?;
     if !duration.is_finite() || duration <= 0.0 || duration >= elapsed * 1000.0 {
         return None;
     }
@@ -119,6 +136,10 @@ fn ttft(record: &Value, message: &Value, started: Option<Time>) -> Option<f64> {
 
 /// Parse one transcript. Events contain only allowlisted usage metadata.
 pub fn parse(path: &Path) -> Result<Option<Snapshot>, String> {
+    parse_in_zone(path, crate::period::timezone())
+}
+
+fn parse_in_zone(path: &Path, zone: chrono_tz::Tz) -> Result<Option<Snapshot>, String> {
     let canonical = fs::canonicalize(path).map_err(|e| e.to_string())?;
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
     let subagent = path.components().any(|x| x.as_os_str() == "subagents");
@@ -149,7 +170,7 @@ pub fn parse(path: &Path) -> Result<Option<Snapshot>, String> {
         }
         let line = index + 1;
         let kind = text(&record, "type").unwrap_or("");
-        let at = timestamp(&record["timestamp"]);
+        let at = crate::period::capture_timestamp(&record["timestamp"], zone);
         let message = &record["message"];
         if kind == "api-request" {
             if let Some(request) = text(&record, "id") {
@@ -185,7 +206,7 @@ pub fn parse(path: &Path) -> Result<Option<Snapshot>, String> {
                 } else if !measured.contains_key(response) {
                     let sample = match (candidate, request) {
                         (Some((start, n)), Some(r)) if n > last_api_error => {
-                            ttft(&record, message, start).map(|s| (r.to_owned(), s))
+                            ttft(&record, message, start, at).map(|s| (r.to_owned(), s))
                         }
                         _ => None,
                     };
@@ -250,78 +271,50 @@ pub fn parse(path: &Path) -> Result<Option<Snapshot>, String> {
         {
             title = user_title(&record);
         }
-        let usage = message
-            .get("usage")
-            .filter(|x| x.is_object())
-            .or_else(|| record.get("usage").filter(|x| x.is_object()));
-        if usage.is_none()
-            || (!kind.is_empty()
-                && kind != "assistant"
-                && text(message, "role") != Some("assistant"))
-        {
+        if !kind.is_empty() && kind != "assistant" && text(message, "role") != Some("assistant") {
             continue;
         }
+        let Some(tokens) = usage(&record, message) else {
+            continue;
+        };
         let key = string_value(message.get("id"))
             .or_else(|| string_value(record.get("uuid")))
             .unwrap_or_else(|| format!("{}:event-{line}", canonical.display()));
-        let mut parent = string_value(record.get("parentUuid"));
+        let mut observation = Observation {
+            parent: string_value(record.get("parentUuid")),
+            at,
+            tokens,
+            model: text(message, "model")
+                .or_else(|| text(&record, "model"))
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+            trustworthy: !message["stop_reason"].is_null()
+                && message["stop_reason"].as_str() != Some(""),
+        };
         if let Some(&pos) = positions.get(&key) {
-            parent = observations[pos].1.parent.clone();
-            observations[pos].1 = Observation {
-                parent,
-                record,
-                line,
-            };
+            // Cumulative counters use the last observation and first ancestor.
+            let previous = &mut observations[pos].1;
+            observation.parent = previous.parent.take();
+            *previous = observation;
         } else {
             positions.insert(key.clone(), observations.len());
-            observations.push((
-                key,
-                Observation {
-                    parent,
-                    record,
-                    line,
-                },
-            ));
+            observations.push((key, observation));
         }
     }
     let mut events = Vec::new();
     let mut model_counts = HashMap::<String, (usize, usize)>::new();
     for (key, observation) in observations {
-        let rec = &observation.record;
-        let msg = &rec["message"];
-        let usage = msg
-            .get("usage")
-            .filter(|x| x.is_object())
-            .unwrap_or(&rec["usage"]);
-        let cache = integer(&usage["cache_read_input_tokens"]);
-        let direct = integer(&usage["cache_creation_input_tokens"]);
-        let mut w5 = integer(&usage["cache_creation"]["ephemeral_5m_input_tokens"]);
-        let w1 = integer(&usage["cache_creation"]["ephemeral_1h_input_tokens"]);
-        if direct > 0 && w5 == 0 && w1 == 0 {
-            w5 = direct
-        }
-        let tokens = Tokens {
-            uncached: integer(&usage["input_tokens"]),
-            cached: cache,
-            output: integer(&usage["output_tokens"]),
-            reasoning: integer(if integer(&usage["reasoning_output_tokens"]) > 0 {
-                &usage["reasoning_output_tokens"]
-            } else {
-                &usage["output_tokens_details"]["thinking_tokens"]
-            }),
-            writes: direct.max(w5 + w1),
-            w5,
-            w1,
-            unclassified: 0,
-        };
+        let Observation {
+            tokens,
+            at,
+            model,
+            mut parent,
+            trustworthy,
+        } = observation;
         if tokens.total() == 0 && tokens.reasoning == 0 {
             continue;
         }
-        let model = text(msg, "model")
-            .or_else(|| text(rec, "model"))
-            .unwrap_or("")
-            .trim()
-            .to_owned();
         if !model.is_empty() {
             let next = model_counts.len();
             model_counts
@@ -329,8 +322,6 @@ pub fn parse(path: &Path) -> Result<Option<Snapshot>, String> {
                 .and_modify(|x| x.0 += 1)
                 .or_insert((1, next));
         }
-        let at = timestamp(&rec["timestamp"]);
-        let mut parent = observation.parent;
         let mut visited = HashSet::new();
         let mut start = None;
         while let Some(p) = parent {
@@ -345,7 +336,7 @@ pub fn parse(path: &Path) -> Result<Option<Snapshot>, String> {
             parent = a.parent.clone();
         }
         let duration = start.zip(at).and_then(|(s, e)| seconds_between(s, e));
-        let mut metadata = json!({"cache_write_tokens":tokens.writes,"cache_write_5m_tokens":tokens.w5,"cache_write_1h_tokens":tokens.w1,"tps_duration_seconds":duration,"tps_output_tokens":tokens.output,"tps_trustworthy":!msg["stop_reason"].is_null() && msg["stop_reason"].as_str()!=Some("")});
+        let mut metadata = json!({"cache_write_tokens":tokens.writes,"cache_write_5m_tokens":tokens.w5,"cache_write_1h_tokens":tokens.w1,"tps_duration_seconds":duration,"tps_output_tokens":tokens.output,"tps_trustworthy":trustworthy});
         if let Some(Some((r, s))) = measured.get(&key) {
             if requests.get(r).is_some_and(Option::is_some) && !ambiguous.contains(r) {
                 metadata["ttft_seconds"] = json!(s);
@@ -360,7 +351,6 @@ pub fn parse(path: &Path) -> Result<Option<Snapshot>, String> {
             metadata,
             ..Default::default()
         });
-        let _ = observation.line;
     }
     if events.is_empty() {
         return Ok(None);
@@ -385,7 +375,7 @@ pub fn parse(path: &Path) -> Result<Option<Snapshot>, String> {
     }
     let mut tokens = Tokens::default();
     for e in &events {
-        add(&mut tokens, e.tokens)
+        tokens += e.tokens;
     }
     Ok(Some(Snapshot {
         id,
@@ -566,7 +556,7 @@ fn merge_by_id(sessions: Vec<Snapshot>) -> Vec<Snapshot> {
             target.events.sort_by_key(|e| (e.at.is_none(), e.at));
             target.tokens = Tokens::default();
             for event in &target.events {
-                add(&mut target.tokens, event.tokens)
+                target.tokens += event.tokens;
             }
             target.calls = target.events.len() as i64;
         } else {

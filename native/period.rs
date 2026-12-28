@@ -155,7 +155,13 @@ pub fn previous(range: &str, window: &Window, _now: Time) -> Option<Window> {
     })
 }
 
-/// Parse epoch seconds, milliseconds and ISO timestamps from persisted rows.
+/// Codex and Claude interpret offset-free timestamps in the dashboard zone
+/// and normalize all instants to UTC for capture, timing and replay.
+pub(crate) fn capture_timestamp(value: &Value, zone: Tz) -> Option<Time> {
+    parse_timestamp(value, zone).map(|time| time.with_timezone(&chrono_tz::UTC))
+}
+
+/// Parse epoch seconds, milliseconds and ISO timestamps in the requested zone.
 pub fn parse_timestamp(value: &Value, tz: Tz) -> Option<Time> {
     let raw = match value {
         Value::String(s) => s.trim().to_owned(),

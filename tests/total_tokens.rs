@@ -9,6 +9,35 @@ use std::{
 };
 
 #[test]
+fn simulation_preserves_total_only_calls_in_every_bucket() {
+    let server = Server::new();
+    let db = server.seed();
+    db.execute_batch(
+        "UPDATE sessions SET input_tokens=0,cached_input_tokens=0,output_tokens=0,total_tokens=214;
+         UPDATE token_events SET input_tokens=0,cached_input_tokens=0,output_tokens=0,total_tokens=214;",
+    )
+    .unwrap();
+    let base = "/api/routing-simulation?time_range=all";
+    let options = server.json(base);
+    assert_eq!(options["source_models"][0]["total_tokens"], 214);
+    for (src, dest, bucket) in [
+        ("gpt-5.5", "gpt-4o", "routed"),
+        ("gpt-4o", "gpt-5.5", "untouched"),
+        ("gpt-5.5", "unknown-destination", "excluded"),
+    ] {
+        let scenario = server.json(&format!(
+            "{base}&source_model={src}&destination_model={dest}"
+        ));
+        let counts = &scenario[bucket];
+        assert_eq!(counts["call_count"], 1, "{bucket}");
+        assert_eq!(counts["total_tokens"], 214, "{bucket}");
+        for field in ["uncached_input", "cached_input", "cache_write", "output"] {
+            assert_eq!(counts[field], 0, "{bucket}.{field}");
+        }
+    }
+}
+
+#[test]
 fn total_only_codex_capture_roundtrips_and_appears_on_its_event_date() {
     let server = Server::new();
     let existing = server.seed();

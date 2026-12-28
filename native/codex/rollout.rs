@@ -434,6 +434,7 @@ fn set_size(e: &mut Call, u: &Value) {
     }
 }
 pub(super) fn parse(path: &Path, deadline: Deadline) -> Result<Snapshot, String> {
+    let zone = crate::period::timezone();
     let mut ctx = Context::default();
     let (mut modern, mut legacy, mut fallback) =
         (Stream::default(), Stream::default(), Stream::default());
@@ -469,7 +470,7 @@ pub(super) fn parse(path: &Path, deadline: Deadline) -> Result<Snapshot, String>
         {
             continue;
         }
-        let t = timestamp(&r["timestamp"]);
+        let t = crate::period::capture_timestamp(&r["timestamp"], zone);
         if t.is_some() {
             first = first.or(t);
             last = t
