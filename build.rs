@@ -6,6 +6,27 @@ use std::{
 };
 
 fn main() {
+    // The staged background executable can move on every launch. Tie its
+    // disposable bill cache to the code and rates that produced the result.
+    let mut bill = DefaultHasher::new();
+    for path in [
+        "Cargo.lock",
+        "native/aggregate.rs",
+        "native/cache/month.rs",
+        "native/period.rs",
+        "native/pricing.rs",
+        "native/pricing/bundled.json",
+        "native/pricing/feed.rs",
+        "native/store.rs",
+        "native/store/models.rs",
+        "native/types.rs",
+        "native/views.rs",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+        fs::read(path).unwrap().hash(&mut bill);
+    }
+    println!("cargo:rustc-env=BILL_REVISION={:016x}", bill.finish());
+
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("src");
     println!("cargo:rerun-if-changed=src/static");
     println!("cargo:rerun-if-changed=src/templates/index.html");

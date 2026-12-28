@@ -1,5 +1,7 @@
 //! Render dashboard representations from a common, transactionally consistent read.
-use crate::{aggregate, compare, groups, period, pricing::Catalog, store, types::*};
+use crate::{
+    aggregate, cache::Revision, compare, groups, period, pricing::Catalog, store, types::*,
+};
 use chrono::Days;
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeSet, path::Path};
@@ -122,20 +124,23 @@ fn map_items(v: &Value, keys: &[&str]) -> Vec<Value> {
         .map(|x| subset(x, keys))
         .collect()
 }
-pub fn bill(details: &Value) -> Value {
-    let mut result = subset(
-        details,
-        &["tool", "time_range", "timezone", "store", "summary"],
-    );
-    result["view"] = "bill".into();
-    result["analytics"] = subset(
-        &details["analytics"],
+pub(crate) fn projection(analytics: &Value) -> Value {
+    subset(
+        analytics,
         &[
             "monthly_projection_usd",
             "projected_30d_usd",
             "projection_basis",
         ],
+    )
+}
+fn bill(details: &Value) -> Value {
+    let mut result = subset(
+        details,
+        &["tool", "time_range", "timezone", "store", "summary"],
     );
+    result["view"] = "bill".into();
+    result["analytics"] = projection(&details["analytics"]);
     let models = map_items(
         &details["models"],
         &[
@@ -206,11 +211,143 @@ fn round_fields(row: &mut Value, names: &[&str]) {
         }
     }
 }
+fn round_costs(data: &mut Value) {
+    round_fields(
+        &mut data["summary"],
+        &[
+            "cost_cached_usd",
+            "cost_uncached_usd",
+            "savings_usd",
+            "total_cost_usd",
+        ],
+    );
+    if let Some(rows) = data["models"].as_array_mut() {
+        for row in rows {
+            round_fields(
+                row,
+                &[
+                    "est_cost_cached_usd",
+                    "est_cost_uncached_usd",
+                    "est_savings_usd",
+                ],
+            );
+        }
+    }
+}
 fn activity(s: &Session) -> &str {
     ["activity_at", "created_at", "start_time"]
         .iter()
         .find_map(|k| s.row[*k].as_str())
         .unwrap_or("")
+}
+
+/// The worker can hand a priced month to the immediately following details
+/// request. No SQLite transaction or per-call data goes to the parent.
+pub(crate) struct Month {
+    details: Query,
+    revision: Revision,
+    window: Window,
+    sessions: Vec<Session>,
+}
+
+impl Month {
+    fn start(
+        path: &Path,
+        catalog: &Catalog,
+        q: &Query,
+        window: &Window,
+        staged: &mut Option<Self>,
+    ) -> Result<Value, String> {
+        let now = window.end;
+        let revision = Revision::current(path, now);
+        let health = store::health(path);
+        let readable = health["readable"] == true;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if readable
+            && let Some(hit) = crate::cache::month::read(path, &revision, catalog, window, &health)
+            && store::discover(path, catalog)
+            && revision == Revision::current(path, now)
+        {
+            return Ok(hit);
+        }
+
+        // A clock-skewed event later today can enter the month without a
+        // write. Check today's tail before deciding whether to cache the bill.
+        let day = now.date_naive().to_string();
+        let through_today = Window {
+            end: period::window("custom", Some(&day), Some(&day), now)?.end,
+            ..window.clone()
+        };
+        let mut sessions = if readable {
+            store::load(path, &q.tool, &through_today, catalog)?
+        } else {
+            Vec::new()
+        };
+        let future = sessions
+            .iter()
+            .flat_map(|s| &s.events)
+            .any(|e| e.at.is_some_and(|at| at > now));
+        if future {
+            store::narrow(&mut sessions, window);
+        }
+        sessions.sort_by(|a, b| activity(b).cmp(activity(a)));
+        let mut data = aggregate::landing(&sessions, window);
+        data["analytics"] = period::analytics(
+            "month",
+            window,
+            &data["summary"],
+            &data["timeline"],
+            &sessions,
+        );
+        data["store"] = health;
+        data["time_range"] = "month".into();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let cost = data["summary"]["cost_cached_usd"]
+            .as_f64()
+            .unwrap_or_default();
+        round_costs(&mut data);
+        let result = bill(&data);
+        if readable && !future {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            crate::cache::month::write(path, &revision, catalog, now, cost, &result);
+            *staged = Some(Self {
+                details: q.details(),
+                revision,
+                window: window.clone(),
+                sessions,
+            });
+        }
+        Ok(result)
+    }
+
+    fn resume(
+        self,
+        q: &Query,
+        path: &Path,
+        prices: &Catalog,
+        now: Time,
+        calendar: &Window,
+    ) -> Result<Option<(Vec<Session>, Value)>, String> {
+        if self.details != *q || self.revision != Revision::current(path, now) {
+            return Ok(None);
+        }
+        // Earlier days of the rolling calendar weren't needed by the bill.
+        // Never combine two snapshots if a writer intervened during this read.
+        let mut older = Vec::new();
+        if calendar.start < self.window.start {
+            let prefix = Window {
+                start: calendar.start,
+                end: self.window.start.expect("monthly bill has a start"),
+                inclusive: false,
+            };
+            older = store::load(path, &q.tool, &prefix, prices)?;
+            if self.revision != Revision::current(path, now) {
+                return Ok(None);
+            }
+        }
+        let extra = aggregate::calendar_extra(&older, &q.tool, &self.window, calendar);
+        Ok(Some((self.sessions, extra)))
+    }
 }
 
 pub fn usage(
@@ -220,7 +357,12 @@ pub fn usage(
     now: Time,
     window: &Window,
     page_cache: Option<&mut Option<groups::PackedRows>>,
+    staged: &mut Option<Month>,
 ) -> Result<Value, String> {
+    if q.view == "bill" {
+        *staged = None;
+        return Month::start(path, catalog, q, window, staged);
+    }
     let previous = if q.deferred.contains("comparison") {
         None
     } else {
@@ -242,14 +384,26 @@ pub fn usage(
         cover.end = cover.end.max(span.end);
     }
     let health = store::health(path);
-    let mut sessions = if health["readable"] == true {
-        store::load(path, &q.tool, &cover, catalog)?
-    } else {
-        Vec::new()
+    let resumed = match (staged.take(), calendar.as_ref()) {
+        (Some(month), Some(cal)) if health["readable"] == true => {
+            month.resume(q, path, catalog, now, cal)?
+        }
+        _ => None,
     };
-    let extra = calendar
-        .as_ref()
-        .map(|cal| aggregate::calendar_extra(&sessions, &q.tool, window, cal));
+    let (mut sessions, extra) = if let Some((sessions, extra)) = resumed {
+        cover = window.clone();
+        (sessions, Some(extra))
+    } else {
+        let sessions = if health["readable"] == true {
+            store::load(path, &q.tool, &cover, catalog)?
+        } else {
+            Vec::new()
+        };
+        let extra = calendar
+            .as_ref()
+            .map(|cal| aggregate::calendar_extra(&sessions, &q.tool, window, cal));
+        (sessions, extra)
+    };
     let prior = if let Some(p) = &previous {
         Some(store::partition(&mut sessions, window, p))
     } else {
@@ -283,7 +437,7 @@ pub fn usage(
             &q.range, &data, &prior, window, &prev, now, &sessions, &earlier, catalog,
         );
     }
-    // Never keep the per-call allocations in the response cache.
+    // No per-call data is needed by the session group or response renderer.
     for s in &mut sessions {
         s.events = Vec::new();
     }
@@ -308,35 +462,15 @@ pub fn usage(
     if !q.deferred.is_empty() {
         data["deferred"] = json!(q.deferred);
     }
-    round_fields(
-        &mut data["summary"],
-        &[
-            "cost_cached_usd",
-            "cost_uncached_usd",
-            "savings_usd",
-            "total_cost_usd",
-        ],
-    );
-    if let Some(rows) = data["models"].as_array_mut() {
-        for row in rows {
-            round_fields(
-                row,
-                &[
-                    "est_cost_cached_usd",
-                    "est_cost_uncached_usd",
-                    "est_savings_usd",
-                ],
-            );
-        }
-    }
+    round_costs(&mut data);
+    data["analytics"] = analytics;
+    data["store"] = health;
+    data["time_range"] = q.range.as_str().into();
     if q.view == "full" {
         data["sessions"] = Value::Array(sessions.into_iter().map(|s| s.row).collect());
     } else {
         data["tool_costs"] = tool_costs(&sessions);
     }
-    data["analytics"] = analytics;
-    data["store"] = health;
-    data["time_range"] = q.range.as_str().into();
     data["pricing"] = catalog.payload();
     Ok(data)
 }

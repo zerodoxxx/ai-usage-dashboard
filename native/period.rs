@@ -155,21 +155,29 @@ pub fn previous(range: &str, window: &Window, _now: Time) -> Option<Window> {
     })
 }
 
-/// Codex and Claude interpret offset-free timestamps in the dashboard zone
-/// and normalize all instants to UTC for capture, timing and replay.
+/// Capture interprets offset-free timestamps in the dashboard zone
+/// and normalizes all instants to UTC for timing and replay.
 pub(crate) fn capture_timestamp(value: &Value, zone: Tz) -> Option<Time> {
     parse_timestamp(value, zone).map(|time| time.with_timezone(&chrono_tz::UTC))
 }
 
 /// Parse epoch seconds, milliseconds and ISO timestamps in the requested zone.
 pub fn parse_timestamp(value: &Value, tz: Tz) -> Option<Time> {
-    let raw = match value {
-        Value::String(s) => s.trim().to_owned(),
-        Value::Number(n) => n.to_string(),
+    match value {
+        Value::String(s) => parse_timestamp_str(s, tz),
+        Value::Number(n) => parse_timestamp_str(&n.to_string(), tz),
         _ => return None,
-    };
+    }
+}
+
+/// Parse a stored or captured timestamp without allocating on the common ISO path.
+pub(crate) fn parse_timestamp_str(raw: &str, tz: Tz) -> Option<Time> {
+    let raw = raw.trim();
     if raw.is_empty() {
         return None;
+    }
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Some(parsed.with_timezone(&tz));
     }
     if let Ok(mut seconds) = raw.parse::<f64>() {
         if !seconds.is_finite() {
@@ -181,13 +189,29 @@ pub fn parse_timestamp(value: &Value, tz: Tz) -> Option<Time> {
         let micros = (seconds * 1_000_000.0).round_ties_even() as i64;
         return chrono::DateTime::from_timestamp_micros(micros).map(|v| v.with_timezone(&tz));
     }
-    let normalized = if raw.ends_with('z') {
-        format!("{}Z", &raw[..raw.len() - 1])
-    } else {
-        raw
-    };
-    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&normalized) {
+    let normalized = raw.strip_suffix('z').map(|s| format!("{s}Z"));
+    let raw = normalized.as_deref().unwrap_or(raw);
+    if normalized.is_some()
+        && let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw)
+    {
         return Some(parsed.with_timezone(&tz));
+    }
+    if let Some(utc_wall) = raw.strip_suffix('Z') {
+        for fmt in ["%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"] {
+            if let Ok(parsed) = NaiveDateTime::parse_from_str(utc_wall, fmt) {
+                return Some(tz.from_utc_datetime(&parsed));
+            }
+        }
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S%.f%z",
+        "%Y-%m-%dT%H:%M%z",
+        "%Y-%m-%d %H:%M%z",
+    ] {
+        if let Ok(parsed) = chrono::DateTime::parse_from_str(raw, fmt) {
+            return Some(parsed.with_timezone(&tz));
+        }
     }
     for fmt in [
         "%Y-%m-%dT%H:%M:%S%.f",
@@ -195,11 +219,11 @@ pub fn parse_timestamp(value: &Value, tz: Tz) -> Option<Time> {
         "%Y-%m-%dT%H:%M",
         "%Y-%m-%d %H:%M",
     ] {
-        if let Ok(parsed) = NaiveDateTime::parse_from_str(&normalized, fmt) {
+        if let Ok(parsed) = NaiveDateTime::parse_from_str(raw, fmt) {
             return Some(local(tz, parsed));
         }
     }
-    NaiveDate::parse_from_str(&normalized, "%Y-%m-%d")
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
         .ok()
         .map(|d| midnight(tz, d))
 }
@@ -372,6 +396,48 @@ mod tests {
             parse_timestamp(&json!("2026-11-01T01:30:00"), chrono_tz::America::New_York).unwrap(),
             earlier
         );
+    }
+    #[test]
+    fn parse_compact_offsets_and_minute_precision() {
+        let zone = chrono_tz::Asia::Kolkata;
+        for raw in [
+            "2024-09-30T22:00:00+0530",
+            "2024-09-30 22:00:00+0530",
+            "2024-09-30T22:00+0530",
+            "2024-09-30 22:00+0530",
+            "2024-09-30T22:00",
+        ] {
+            assert_eq!(
+                parse_timestamp_str(raw, zone)
+                    .unwrap()
+                    .with_timezone(&Utc)
+                    .to_rfc3339(),
+                "2024-09-30T16:30:00+00:00",
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            parse_timestamp_str("2024-09-30T22:00:00z", zone)
+                .unwrap()
+                .with_timezone(&Utc)
+                .to_rfc3339(),
+            "2024-09-30T22:00:00+00:00"
+        );
+        assert_eq!(
+            parse_timestamp_str("2024-09-30T16:30Z", zone)
+                .unwrap()
+                .with_timezone(&Utc)
+                .to_rfc3339(),
+            "2024-09-30T16:30:00+00:00"
+        );
+        assert_eq!(
+            parse_timestamp_str("2026-03-08T02:30", chrono_tz::America::New_York)
+                .unwrap()
+                .with_timezone(&Utc)
+                .to_rfc3339(),
+            "2026-03-08T07:30:00+00:00"
+        );
+        assert!(parse_timestamp_str("2024-09-30T22:00:00+2560", zone).is_none());
     }
     #[test]
     fn projections_count_quiet_days_and_round_usd() {

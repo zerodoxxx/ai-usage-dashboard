@@ -5,6 +5,18 @@ use super::*;
 /// total. Keep the provider counters intact until overlapping streams agree.
 #[derive(Default, Copy, Clone, PartialEq, Eq)]
 struct Usage([i64; 6]);
+
+fn counter(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+        .or_else(|| {
+            let n = value.as_f64()?;
+            // i64::MAX rounds up to 2^63 as an f64, so the bound is exclusive.
+            (n >= 0.0 && n < i64::MAX as f64).then_some(n as i64)
+        })
+}
+
 impl Usage {
     fn read(value: &Value) -> Self {
         let mut v = [
@@ -15,13 +27,7 @@ impl Usage {
             "cache_write_input_tokens",
             "total_tokens",
         ]
-        .map(|name| {
-            let x = &value[name];
-            x.as_i64()
-                .or_else(|| x.as_str()?.parse().ok())
-                .unwrap_or(0)
-                .max(0)
-        });
+        .map(|name| counter(&value[name]).unwrap_or(0).max(0));
         v[1] = v[1].min(v[0]);
         if v[5] == 0 {
             v[5] = v[0].saturating_add(v[2]).saturating_add(v[4])
@@ -43,7 +49,9 @@ impl Usage {
             output,
             reasoning,
             writes,
-            unclassified: if self.has_components() { 0 } else { total },
+            unclassified: total
+                .saturating_sub(input.saturating_add(output).saturating_add(writes))
+                .max(0),
             ..Tokens::default()
         }
     }
@@ -61,6 +69,9 @@ impl Usage {
 }
 
 fn allocate(total: i64, weights: &[i64]) -> Vec<i64> {
+    if total == 0 {
+        return vec![0; weights.len()];
+    }
     let sum = weights.iter().map(|x| *x as i128).sum::<i128>();
     let amounts = weights
         .iter()
@@ -100,6 +111,17 @@ impl Stream {
     }
     fn reconcile(mut self, target: Usage) -> Self {
         let mut inputs = Vec::new();
+        let excess_weights: Vec<_> = self
+            .metrics
+            .iter()
+            .map(|usage| {
+                if target.has_components() {
+                    usage.tokens().unclassified
+                } else {
+                    usage.0[5]
+                }
+            })
+            .collect();
         let unknown: Vec<bool> = self
             .metrics
             .iter()
@@ -107,34 +129,6 @@ impl Stream {
             .collect();
         let preserve_unknown =
             unknown.iter().any(|v| *v) && unknown.iter().any(|v| !*v) && target.has_components();
-        if preserve_unknown {
-            let weights: Vec<_> = self
-                .metrics
-                .iter()
-                .zip(&unknown)
-                .map(|(u, is_unknown)| if *is_unknown { u.0[5] } else { 0 })
-                .collect();
-            let known_total = target.0[0]
-                .saturating_add(target.0[2])
-                .saturating_add(target.0[4]);
-            let budget = target.0[5].saturating_sub(known_total).max(0);
-            let unknown_total = weights.iter().copied().sum::<i64>().min(budget);
-            for (u, total) in self
-                .metrics
-                .iter_mut()
-                .zip(allocate(unknown_total, &weights))
-            {
-                u.0[5] = total;
-            }
-        }
-        // Distribute a cumulative total without guessing input/output amounts.
-        if !target.has_components() {
-            let weights: Vec<_> = self.metrics.iter().map(|u| u.0[5]).collect();
-            let totals = allocate(target.0[5], &weights);
-            for (value, total) in self.metrics.iter_mut().zip(totals) {
-                *value = Usage([0, 0, 0, 0, 0, total]);
-            }
-        }
         for field in 0..5 {
             let values = if field == 1 {
                 allocate(target.0[1], &inputs)
@@ -146,7 +140,7 @@ impl Stream {
                     .map(|(u, is_unknown)| {
                         if preserve_unknown && *is_unknown {
                             0
-                        } else if field == 0 && u.0[0] == 0 {
+                        } else if !preserve_unknown && field == 0 && u.0[0] == 0 {
                             u.0[5]
                         } else {
                             u.0[field]
@@ -166,6 +160,22 @@ impl Stream {
             if field == 0 {
                 inputs = values;
             }
+        }
+        // Keep the provider's total beyond the classified components, even
+        // when cumulative counters cause the individual calls to be adjusted.
+        let classified = target.0[0]
+            .saturating_add(target.0[2])
+            .saturating_add(target.0[4]);
+        let excess = target.0[5].saturating_sub(classified).max(0);
+        for (usage, extra) in self
+            .metrics
+            .iter_mut()
+            .zip(allocate(excess, &excess_weights))
+        {
+            usage.0[5] = usage.0[0]
+                .saturating_add(usage.0[2])
+                .saturating_add(usage.0[4])
+                .saturating_add(extra);
         }
         for (event, usage) in self.events.iter_mut().zip(self.metrics.iter_mut()) {
             usage.0[1] = usage.0[0].min(usage.0[1]);
@@ -429,7 +439,7 @@ impl Context {
 }
 
 fn set_size(e: &mut Call, u: &Value) {
-    if let Some(size) = u["input_tokens"].as_i64().filter(|v| *v >= 0) {
+    if let Some(size) = counter(&u["input_tokens"]).filter(|v| *v >= 0) {
         e.metadata["request_input_tokens"] = json!(size)
     }
 }
@@ -650,13 +660,7 @@ pub(super) fn parse(path: &Path, deadline: Deadline) -> Result<Snapshot, String>
         }],
         None => vec![],
     };
-    let mut snapshot_tokens = total.tokens();
-    if snapshot_tokens.unclassified == 0 {
-        // Only observed total-only calls can contribute an unclassified amount.
-        let observed = events.iter().map(|e| e.tokens.unclassified).sum::<i64>();
-        snapshot_tokens.unclassified =
-            observed.min(total.0[5].saturating_sub(snapshot_tokens.total()).max(0));
-    }
+    let snapshot_tokens = total.tokens();
     Ok(Snapshot {
         model: if ctx.active_model.is_empty() {
             ctx.model

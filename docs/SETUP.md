@@ -32,7 +32,7 @@ To try the new server on a second port with only read access to usage history an
 AI_USAGE_T3_SYNC=0 AI_USAGE_OFFLINE=1 ./launch.sh --port 8766
 ```
 
-Replace an older managed server with `./launch_background.sh --restart`. The launcher builds a missing executable before stopping the old server. It recognizes previous versions for status, stop and restart. It never starts a Python server.
+Run `./launch_background.sh --restart --setup` from a changed checkout to rebuild and replace an older managed server. A plain restart reuses an existing executable, including its embedded interface. A failed build leaves the previous server running.
 
 Changing the server does not replace installed hooks. Previously installed publishers may still use a frozen copy of the old capture code and a pinned interpreter in the checkout's `.venv`. Keep that environment until every such hook has been replaced and tested. For rollback, stop the server and launch a known-good previous release against the same SQLite file. Restoring an older database would discard newer usage from the active view and is unnecessary for an application rollback.
 
@@ -74,6 +74,8 @@ bin=target/release/ai-usage-dashboard
 Remove `--dry-run` for each provider you want to install. Each installer stores a frozen executable under the provider's `usage-publisher/releases` directory, pins the database path and backs up changed configuration. The AGY installer replaces the managed `agy-token-tracker` commands. Use `--uninstall` to remove managed hooks. The other providers' settings are independent.
 
 Codex runs `$CODEX_HOME/usage-publisher/launch.py` directly (by default, `~/.codex/usage-publisher/launch.py`). Despite its historical name this file is a native executable. The installer backs up the recognized Python launcher and refuses to replace an unknown file or symlink.
+
+The installer recognizes a symlink to the Codex home and the four matching definitions from the old installer, including custom Python wrappers. It never runs a wrapper to identify it. If an unrecognized hook still invokes the Python launcher, migration stops before replacing it. Inspect the command in `hooks.json` and update that hook before reinstalling.
 
 On first install or migration from Python or a versioned Rust command, review the four changed definitions in `/hooks`, then start a fresh session or reopen Codex Desktop. Later binary-only installs switch the executable atomically and leave `hooks.json` untouched. Changes to the hook command, including the database path, still require review. A service restart alone does not update installed hooks. Check the [writer reference](SHARED_USAGE_DB.md#writers-and-hooks) for provider paths, backfill and status commands.
 
@@ -159,6 +161,8 @@ python3 scripts/benchmark_native.py --baseline-dir /path/to/previous-release \
 ```
 
 ## API
+
+The server embeds the [OpenAPI schema](openapi.json) at `/openapi.json`. The `/docs` and `/redoc` pages use Swagger UI and ReDoc from the same CDN as the previous server. The JSON schema is available offline. Keep the embedded schema in sync with API changes.
 
 | Endpoint | Description |
 |:---------|:------------|

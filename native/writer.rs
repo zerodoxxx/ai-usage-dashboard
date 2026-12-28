@@ -38,6 +38,8 @@ pub struct Snapshot {
     pub events: Vec<Call>,
     pub metadata: Value,
 }
+#[path = "writer/legacy.rs"]
+mod legacy;
 #[path = "writer/merge.rs"]
 mod merge;
 #[path = "writer/rows.rs"]
@@ -94,25 +96,35 @@ fn initialize(c: &mut Connection, deadline: Option<Instant>) -> DbResult<()> {
     if version != 0 {
         return Err(format!("unsupported usage database schema {version}").into());
     }
-    // Only create a new store. A versionless legacy file must first go through
-    // the existing migration tool; never partially upgrade it in a hook.
-    if c.query_row(
+    // Reject unrecognized versionless files before changing the journal mode.
+    let has_tables = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
         [],
         |r| r.get::<_, bool>(0),
-    )? {
+    )?;
+    if has_tables {
+        // A different process may finish initialization while we inspect it.
         if c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 1 {
             return Ok(());
         }
-        return Err("legacy usage database requires migration before native capture".into());
+        legacy::validate(c)?;
     }
     c.busy_timeout(timeout(deadline)?)?;
     c.pragma_update(None, "journal_mode", "WAL")?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Another hook may have initialized the file while this one waited.
+    // Recheck the version and tables after acquiring the write lock.
     match tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? {
         0 => {
-            tx.execute_batch(include_str!("writer/schema.sql"))?;
+            let has_tables = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?;
+            if has_tables {
+                legacy::migrate(&tx)?;
+            } else {
+                tx.execute_batch(include_str!("writer/schema.sql"))?;
+            }
             tx.pragma_update(None, "user_version", 1)?;
         }
         1 => {}

@@ -1,10 +1,9 @@
 //! Read the shared store through one SQLite snapshot. Never initialize a store on the read path.
 use crate::{
+    period::parse_timestamp_str as parse,
     pricing::{Catalog, Tariff, model_provider},
     types::*,
 };
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
-use chrono_tz::Tz;
 use rusqlite::{Connection, OpenFlags, Result as SqlResult, Row, Statement};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,6 +40,26 @@ fn reader(path: &Path) -> SqlResult<Connection> {
     conn.busy_timeout(Duration::from_secs(2))?;
     conn.execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-512; BEGIN;")?;
     Ok(conn)
+}
+/// Validate a changed store without grouping or scanning provider sessions.
+pub(crate) fn readable(path: &Path) -> bool {
+    reader(path)
+        .and_then(|db| db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |_| Ok(())))
+        .is_ok()
+}
+
+/// A cached bill contains no source identifiers. Discover aliases from the
+/// store as usual so the pricing endpoint also sees them on a warm restart.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn discover(path: &Path, catalog: &Catalog) -> bool {
+    // A feed can arrive after the bill has been served. Record the models
+    // even if the current catalog only contains the bundled rates.
+    let Some(revision) = models::Revision::current(path) else {
+        return false;
+    };
+    reader(path)
+        .and_then(|db| models::prime(&db, catalog, revision, "all"))
+        .is_ok()
 }
 fn columns(db: &Connection, table: &str) -> SqlResult<HashSet<String>> {
     db.prepare("SELECT name FROM pragma_table_info(?1)")?
@@ -100,26 +119,6 @@ pub fn health(path: &Path) -> Value {
     result
 }
 
-fn parse(raw: &str, zone: Tz) -> Option<Time> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if let Ok(t) = DateTime::parse_from_rfc3339(raw) {
-        return Some(t.with_timezone(&zone));
-    }
-    if let Some(n) = raw.parse::<f64>().ok().filter(|x| x.is_finite()) {
-        let micros = (n * if n > 1e11 { 1e3 } else { 1e6 }).round() as i64;
-        return DateTime::<Utc>::from_timestamp_micros(micros).map(|t| t.with_timezone(&zone));
-    }
-    let wall = raw
-        .parse::<NaiveDateTime>()
-        .ok()
-        .or_else(|| NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f").ok())
-        .or_else(|| raw.parse::<NaiveDate>().ok()?.and_hms_opt(0, 0, 0))?;
-    zone.from_local_datetime(&wall).earliest()
-}
-
 fn utc(t: Option<Time>) -> Option<String> {
     t.map(|t| iso(t.with_timezone(&chrono_tz::UTC)))
 }
@@ -167,7 +166,7 @@ fn fields(cols: &HashSet<String>, extra: &str) -> String {
         .collect::<Vec<_>>()
         .join(",")
 }
-fn usage(row: &Row<'_>, legacy: bool) -> Tokens {
+fn usage(row: &Row<'_>, tool: &str) -> Tokens {
     let input = count(row, 3);
     let cached = count(row, 4).min(input);
     let mut t = Tokens {
@@ -177,13 +176,16 @@ fn usage(row: &Row<'_>, legacy: bool) -> Tokens {
         reasoning: count(row, 6),
         ..Tokens::default()
     };
-    if !matches!(text(row, 10), "embedded_in_input") && !(text(row, 10).is_empty() && legacy) {
+    if text(row, 10) != "embedded_in_input" && !(text(row, 10).is_empty() && tool == "antigravity")
+    {
         t.w5 = count(row, 8);
         t.w1 = count(row, 9);
         t.writes = count(row, 7).max(t.w5 + t.w1);
     }
-    if t.total() == 0 {
-        t.unclassified = count(row, 17);
+    // Keep any excess on the originating call. It has no known input/output
+    // rate. Legacy AGY totals may already include embedded cache writes.
+    if t.total() == 0 || tool != "antigravity" {
+        t.unclassified = (count(row, 17) - t.total()).max(0);
     }
     t
 }
@@ -200,6 +202,19 @@ fn reported(row: &Row<'_>) -> Option<Cost> {
         savings: row.get(14).unwrap_or(0.),
         split: [0.; 4],
     })
+}
+
+fn token_source(raw: Option<&str>) -> Option<&str> {
+    let source = raw?.trim();
+    if source.is_empty() {
+        None
+    } else if source.eq_ignore_ascii_case("estimated") {
+        Some("estimated")
+    } else if source.eq_ignore_ascii_case("reported") {
+        Some("reported")
+    } else {
+        Some(source)
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -237,6 +252,11 @@ impl<'a> Meta<'a> {
             ttft_seconds: v["ttft_seconds"].as_f64(),
             ttft_kind: v["ttft_kind"].as_str(),
         }
+    }
+
+    fn single_request(&self) -> bool {
+        self.call_count.unwrap_or(1) == 1
+            && matches!(self.synthetic, None | Some(Value::Bool(false)))
     }
 
     fn timing(&self) -> Option<(i64, f64)> {
@@ -313,15 +333,14 @@ impl Pricing<'_> {
             &*cached
         };
         let calls = meta.call_count.unwrap_or(1).max(0);
-        let measured = calls == 1 && meta.synthetic.is_none();
+        let measured = meta.single_request();
         let timing = if measured { meta.timing() } else { None };
         let ttft = if measured {
             meta.first_token().map(|(n, k)| (n, self.strings.get(k)))
         } else {
             None
         };
-        let provenance = meta
-            .token_source
+        let provenance = token_source(meta.token_source)
             .or_else(|| {
                 meta.estimated
                     .map(|v| if v { "estimated" } else { "reported" })
@@ -365,19 +384,11 @@ impl Totals {
         }
         self.latest = self.latest.max(e.at);
     }
-    fn residual(&self, total: Tokens) -> Tokens {
+    fn residual(&self, total: Tokens, reported: bool) -> Tokens {
         let t = self.tokens;
-        // When either side is total-only, an unknown portion may overlap any
-        // component. Preserve the difference without inventing a token type.
-        if t.unclassified > 0 || total.unclassified > 0 {
-            return Tokens {
-                unclassified: total.total().saturating_sub(t.total()).max(0),
-                ..Tokens::default()
-            };
-        }
         let w5 = (total.w5 - t.w5).max(0);
         let w1 = (total.w1 - t.w1).max(0);
-        Tokens {
+        let mut remainder = Tokens {
             uncached: (total.uncached - t.uncached).max(0),
             cached: (total.cached - t.cached).max(0),
             output: (total.output - t.output).max(0),
@@ -386,7 +397,18 @@ impl Totals {
             w5,
             w1,
             unclassified: 0,
+        };
+        if reported || t.unclassified > 0 || total.unclassified > 0 {
+            // Preserve components we can reconcile. If the retained calls
+            // classify more of a category than the header does, the positive
+            // differences overlap and only the net token count is known.
+            let budget = (total.total() - t.total()).max(0);
+            if remainder.total() > budget {
+                remainder = Tokens::default();
+            }
+            remainder.unclassified = budget - remainder.total();
         }
+        remainder
     }
     fn apply(&self, s: &mut Session, bounded: bool) {
         let t = self.tokens;
@@ -520,7 +542,7 @@ fn paired_reported_cost(
             }
         } else {
             old_count += 1;
-            let tokens = usage(row, true).total();
+            let tokens = usage(row, "antigravity").total();
             let meta = serde_json::from_str::<Value>(text(row, 11)).unwrap_or_default();
             let n = meta["call_count"].as_i64().unwrap_or(1).max(0);
             total += tokens;
@@ -577,7 +599,15 @@ fn session_row(
     let id = text(header, 0);
     let zone = window.end.timezone();
     let created = parse(text(header, 19), zone);
-    let start = parse(text(header, 20), zone);
+    // Adding the nullable start_time column to an original AGY table must
+    // not hide the timestamp that used to locate aggregate-only sessions.
+    let start = parse(text(header, 20), zone).or_else(|| {
+        if tool == "antigravity" && matches!(text(header, 10), "" | "embedded_in_input") {
+            parse(text(header, 2), zone)
+        } else {
+            None
+        }
+    });
     let end = parse(text(header, 21), zone);
     let activity = parse(text(header, 22), zone);
     let fallback = created.or(start).or(end).or(activity);
@@ -585,25 +615,27 @@ fn session_row(
         .ok()
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
-    let estimated = meta["estimated"].as_bool().unwrap_or_else(|| {
-        meta["token_source"]
-            .as_str()
-            .map_or(tool == "antigravity", |s| s == "estimated")
-    });
-    meta["estimated"] = estimated.into();
-    let source = meta["token_source"]
-        .as_str()
+    let provenance = token_source(meta["token_source"].as_str());
+    let estimated = match provenance {
+        Some("estimated") => true,
+        Some("reported") => false,
+        _ => meta["estimated"]
+            .as_bool()
+            .unwrap_or(provenance.is_none() && tool == "antigravity"),
+    };
+    let source = provenance
         .unwrap_or(if estimated { "estimated" } else { "reported" })
         .to_owned();
+    meta["estimated"] = estimated.into();
     meta["token_source"] = source.as_str().into();
     let state_only = meta["capture_quality"] == "state-summary";
     let expected = count(header, 24);
     let hmodel = text(header, 1).trim();
-    let mut header_usage = usage(header, tool == "antigravity");
+    let mut header_usage = usage(header, tool);
     let mut expected = expected;
     let mut header_cost = reported(header);
     if let Some(other) = paired {
-        let prior = usage(other, true);
+        let prior = usage(other, tool);
         header_usage.uncached = header_usage.uncached.max(prior.uncached);
         header_usage.cached = header_usage.cached.max(prior.cached);
         header_usage.output = header_usage.output.max(prior.output);
@@ -639,7 +671,7 @@ fn session_row(
                 parse(text(row, 2), zone)
             }
             .or(fallback);
-            let t = usage(row, tool == "antigravity");
+            let t = usage(row, tool);
             let raw_meta = text(row, 11);
             let legacy;
             let em = match serde_json::from_str::<Meta<'_>>(raw_meta) {
@@ -661,11 +693,7 @@ fn session_row(
                     combined = "mixed".to_owned();
                 }
             }
-            let size = if tool == "codex"
-                && !state_only
-                && em.synthetic.is_none()
-                && em.call_count.unwrap_or(1) == 1
-            {
+            let size = if tool == "codex" && !state_only && em.single_request() {
                 em.request_input_tokens.filter(|n| *n >= 0).or_else(|| {
                     text(row, 19)
                         .starts_with("resp_")
@@ -700,19 +728,37 @@ fn session_row(
             };
             event.reported = true;
         }
+        totals.cost = cost;
     }
     // Reconcile only after counting the entire session. Filtering rows before
     // this point would charge out-of-window usage again at the fallback time.
     let all_reported =
         header_cost.is_some() && !events.is_empty() && events.iter().all(|event| event.reported);
-    let residual = if all_reported {
+    // A reported header can cover more than the retained calls. Include its
+    // balance once in the lifetime receipt and timeline, without repricing it
+    // or treating it as a dated call in a filtered view.
+    let bounded_report = all_reported && window.start.is_some();
+    let residual = if bounded_report {
         Tokens::default()
     } else {
-        totals.residual(header_usage)
+        totals.residual(header_usage, all_reported)
     };
+    let balance = header_cost
+        .filter(|_| all_reported && !bounded_report)
+        .map(|cost| Cost {
+            usd: cost.usd - totals.cost.usd,
+            baseline: cost.baseline - totals.cost.baseline,
+            savings: cost.savings - totals.cost.savings,
+            ..Cost::default()
+        });
     let missing = (expected - totals.calls).max(0);
     let aggregate_only = events.is_empty();
-    if aggregate_only || missing > 0 || residual.total() > 0 || residual.reasoning > 0 {
+    if aggregate_only
+        || missing > 0
+        || residual.total() > 0
+        || residual.reasoning > 0
+        || balance.is_some_and(|v| v.usd.abs() > 1e-9)
+    {
         let em = Meta {
             call_count: Some(missing),
             ..Meta::default()
@@ -725,7 +771,7 @@ fn session_row(
             em,
             None,
             if all_reported {
-                Some(Cost::default())
+                Some(balance.unwrap_or_default())
             } else {
                 header_cost.filter(|_| aggregate_only)
             },
@@ -823,8 +869,11 @@ fn session_row(
                 .min(reported_total.saturating_sub(authoritative.total()).max(0));
         }
         if totals.tokens.writes > authoritative.writes {
+            let added = totals.tokens.writes - authoritative.writes;
+            let included = added.min(authoritative.unclassified);
+            authoritative.unclassified -= included;
             if reported_total > 0 {
-                reported_total += totals.tokens.writes - authoritative.writes;
+                reported_total += added - included;
             }
             authoritative.writes = totals.tokens.writes;
             authoritative.w5 = totals.tokens.w5;

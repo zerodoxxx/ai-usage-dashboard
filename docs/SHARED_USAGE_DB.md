@@ -1,6 +1,6 @@
 # Shared usage database
 
-The dashboard's only usage source is `~/.local/share/ai-usage/usage.db`. Set `AI_USAGE_DB_PATH` to override it; writers also accept `--db`. Native writers can initialize an empty database. They reject unversioned legacy tables and unknown schema versions. The optional T3 importer is a writer. Dashboard requests read the shared database only.
+The dashboard's only usage source is `~/.local/share/ai-usage/usage.db`. Set `AI_USAGE_DB_PATH` to override it. Writers also accept `--db`. Native writers initialize empty databases and upgrade recognized unversioned AGY databases to version 1. They reject unknown layouts and newer versions. The optional T3 importer is a writer. Dashboard requests and status checks open the shared database read-only.
 
 ## Schema
 
@@ -14,7 +14,7 @@ The dashboard's only usage source is `~/.local/share/ai-usage/usage.db`. Set `AI
 | `provider_daily_summary`, `provider_model_summary` | Summaries grouped by provider and day/model |
 | `daily_summary`, `model_summary` | Legacy Antigravity-only views |
 
-Canonical providers are `codex`, `claude-code`, and `antigravity`. Codex IDs are stored as `codex:<native-id>`; Claude IDs as `claude-code:<native-id>`. **AGY session IDs remain raw**, preserving compatibility with the external tracker. Reads return native IDs. Old rows without a provider column are treated only as Antigravity data; the reader can inspect these stores but the native writer requires version 1.
+Canonical providers are `codex`, `claude-code`, and `antigravity`. Codex IDs are stored as `codex:<native-id>` and Claude IDs as `claude-code:<native-id>`. **AGY session IDs remain raw**, preserving compatibility with the external tracker. Reads return native IDs. Old rows without a provider column are treated only as Antigravity data. The first writer checks the original columns and unique keys, adds the missing version 1 fields and indexes, and sets the schema version in one transaction. Existing usage and custom views are preserved.
 
 Both usage tables retain input, cached input, output, reasoning output, cache writes (including 5-minute and 1-hour splits), and total tokens. Session activity fields support filtering; events preserve missing timestamps through `timestamp_missing`. `metadata_json` uses an allowlist for token provenance, capture revisions, response identities, and safe TPS facts. Transcript bodies, prompts, responses, and tool-output text are not stored.
 
@@ -26,7 +26,7 @@ New snapshots written through the shared API, including the current AGY writer, 
 - `cached_input_tokens` is a subset of input.
 - `cache_write_tokens` is separate input, added once; lifetime fields split that count.
 - `output_tokens` includes reasoning output; reasoning is a subset.
-- `total_tokens` is preserved from the normalized source snapshot.
+- `total_tokens` is preserved from the normalized source snapshot. When Codex reports more tokens than the input, output and cache writes explain, the excess stays on the original call. It contributes to token totals without an invented component or rate.
 
 Legacy AGY rows use semantics version 1 and `cache_write_mode='embedded_in_input'`. Their cache-write estimate is already included in input and total. Readers preserve those totals but zero the cache-write fields to prevent double counting. The current AGY writer emits additive snapshots with zero cache writes: no cache-write field has been observed in agy's recorded usage, so AGY cache writes are recorded as 0.
 
@@ -167,4 +167,4 @@ python scripts/migrate_usage_db.py --force
 
 `--force` first backs up the target to a timestamped `.bak` beside it, then replaces it. This removes target-only rows from the active database. If you already backfilled all tools, do not treat migration as an additive import. `--source` and `--target` can instead select a separate destination for inspection.
 
-Check the copied schema version before changing your hooks. A path migration leaves the original schema intact. For an old unversioned store, retain the original and use a separate version 1 database for new captures until the legacy copy has been upgraded. When changing to a version 1 path, reinstall the selected hooks, approve changed Codex definitions with `/hooks`, and run doctor. Backfill any remaining local history into the migrated store as needed; Codex still skips backfill if the copied store already marks capture enabled.
+A path migration copies the original schema. Keep the original file as a backup. The first native write to a recognized unversioned AGY copy upgrades that copy to version 1. An unrecognized layout requires inspection before capture can proceed. When changing database paths, reinstall the selected hooks, approve changed Codex definitions with `/hooks`, and run doctor. Backfill any remaining local history into the migrated store as needed. Codex skips backfill if the copied store already marks capture enabled.

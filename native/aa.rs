@@ -3,7 +3,9 @@
 //! Cache reads never require the network. A configured key enables a bounded
 //! background refresh and is supplied to curl over stdin, never as an argument.
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -100,6 +102,7 @@ pub fn aa_cache_path() -> PathBuf {
         .unwrap_or_else(|| home().join(".cache"))
         .join("ai-usage-dashboard/aa-task-costs.json")
 }
+#[cfg(unix)]
 fn read_key() -> Option<String> {
     let s = fs::read_to_string(aa_key_path()).ok()?;
     let key = s.trim();
@@ -108,6 +111,11 @@ fn read_key() -> Option<String> {
     } else {
         Some(key.to_owned())
     }
+}
+#[cfg(not(unix))]
+fn read_key() -> Option<String> {
+    // Key configuration and private cache persistence require POSIX permissions.
+    None
 }
 fn fresh(data: &Data, now: f64) -> bool {
     let age = now - data.fetched_at;
@@ -243,6 +251,7 @@ fn read_cache(path: &Path) -> Option<Data> {
         .ok()?;
     parse_cache(&buf)
 }
+#[cfg(unix)]
 fn write_cache(path: &Path, data: &Data) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let parent = path
@@ -277,6 +286,13 @@ fn write_cache(path: &Path, data: &Data) -> std::io::Result<()> {
         return result;
     }
     Err(std::io::Error::other("unable to create cache file"))
+}
+#[cfg(not(unix))]
+fn write_cache(_path: &Path, _data: &Data) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "private cache storage is unsupported on this platform",
+    ))
 }
 
 #[derive(Debug)]

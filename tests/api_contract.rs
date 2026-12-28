@@ -316,3 +316,78 @@ fn pricing_refresh_reapplies_discovery_without_another_usage_request() {
         assert_eq!(second, server.json(url));
     }
 }
+
+#[test]
+fn trailing_slashes_redirect_known_api_paths_and_preserve_queries() {
+    let server = Server::new();
+    for route in [
+        "health",
+        "usage",
+        "usage/sessions",
+        "routing-simulation",
+        "pricing",
+    ] {
+        let (status, headers, _) = server.fetch(&format!("/api/{route}/?q=a%2Fb&limit=5"), "");
+        assert_eq!(status, 307, "{route}");
+        assert!(headers.contains(&format!("location: /api/{route}?q=a%2fb&limit=5\r\n")));
+    }
+    assert_eq!(server.fetch("/api/unknown/", "").0, 404);
+}
+
+#[test]
+fn native_api_reference_keeps_the_previous_schema_and_both_documentation_pages() {
+    let server = Server::new();
+    let schema = server.json("/openapi.json");
+    assert_eq!(schema["openapi"], "3.1.0");
+    for path in [
+        "/",
+        "/api/health",
+        "/api/pricing",
+        "/api/usage",
+        "/api/usage/sessions",
+        "/api/routing-simulation",
+    ] {
+        assert!(
+            schema["paths"][path]["get"]["responses"]["200"].is_object(),
+            "{path}"
+        );
+    }
+    let params = schema["paths"]["/api/usage"]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    assert!(
+        params
+            .iter()
+            .any(|p| p["name"] == "view"
+                && p["schema"]["enum"] == json!(["full", "summary", "bill"]))
+    );
+    for (url, ui) in [("/docs", "SwaggerUIBundle"), ("/redoc", "redoc")] {
+        let (status, headers, body) = server.fetch(url, "");
+        assert_eq!(status, 200);
+        assert!(headers.contains("content-type: text/html"));
+        assert!(body.contains(ui) && body.contains("/openapi.json"));
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn warm_bill_repopulates_model_discovery_before_a_price_update() {
+    let first = Server::new();
+    let _db = first.seed();
+    let root = first.root.path();
+    let path = root.join("usage.db");
+    let bill = "/api/usage?time_range=month&view=bill";
+    let base = first.json(bill);
+    let second = Server::with_env(&[
+        ("AI_USAGE_DB_PATH", path.to_str().unwrap()),
+        ("XDG_CACHE_HOME", root.join(".cache").to_str().unwrap()),
+    ]);
+    assert_eq!(second.json(bill)["summary"], base["summary"]);
+    write_rate(&first, 9.);
+    let updated = second.json("/api/pricing");
+    assert_eq!(updated["gpt-5.5"]["uncached_input"], 9.);
+    assert_ne!(
+        second.json(bill)["summary"]["cost_cached_usd"],
+        base["summary"]["cost_cached_usd"]
+    );
+}

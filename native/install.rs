@@ -275,21 +275,42 @@ fn valid_legacy_args(provider: Provider, args: &[String]) -> bool {
     }
 }
 
+// Legacy installers resolved the provider home before writing hook paths. A
+// later invocation may use a symlink to that same home.
+fn publisher_relative_path(install: &Path, path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    if let Ok(relative) = path.strip_prefix(install) {
+        return Some(relative.to_path_buf());
+    }
+    let parent = fs::canonicalize(path.parent()?).ok()?;
+    let install = fs::canonicalize(install).ok()?;
+    Some(parent.strip_prefix(install).ok()?.join(path.file_name()?))
+}
+
 fn pinned_legacy_digest_matches(install: &Path, script: &Path, digest: &str) -> bool {
     if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
-    if script == install.join("launch.py") {
+    let Some(relative) = publisher_relative_path(install, script) else {
+        return false;
+    };
+    if relative == Path::new("launch.py") {
         return fs::read_link(install.join("current"))
             .is_ok_and(|path| path == Path::new("releases").join(digest));
     }
-    script.strip_prefix(install).is_ok_and(|path| {
-        let parts: Vec<_> = path.components().collect();
+    {
+        let parts: Vec<_> = relative.components().collect();
         parts.len() == 4
             && parts[0].as_os_str() == "releases"
             && parts[1].as_os_str() == digest
             && parts[2].as_os_str() == "scripts"
-    })
+    }
 }
 
 // Both the legacy Python launcher and the stable native command use the
@@ -304,18 +325,20 @@ fn publisher_matches(
     if handler.get("type").and_then(Value::as_str) != Some("command") {
         return false;
     }
-    let path_ok = p == Provider::Codex && script == install.join("launch.py")
-        || script.strip_prefix(install).is_ok_and(|path| {
-            let parts: Vec<_> = path.components().collect();
-            parts.len() == 4
-                && parts[0].as_os_str() == "releases"
-                && parts[1]
-                    .as_os_str()
-                    .to_str()
-                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                && parts[2].as_os_str() == "scripts"
-                && parts[3].as_os_str() == p.legacy()
-        });
+    let path_ok = publisher_relative_path(install, script).is_some_and(|path| {
+        if p == Provider::Codex && path == Path::new("launch.py") {
+            return true;
+        }
+        let parts: Vec<_> = path.components().collect();
+        parts.len() == 4
+            && parts[0].as_os_str() == "releases"
+            && parts[1]
+                .as_os_str()
+                .to_str()
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            && parts[2].as_os_str() == "scripts"
+            && parts[3].as_os_str() == p.legacy()
+    });
     if !path_ok {
         return false;
     }
@@ -426,7 +449,8 @@ fn managed(handler: &Value, p: Provider, install: &Path) -> bool {
     if path.is_absolute() {
         if p == Provider::Codex
             && index == 0
-            && path == install.join(launcher::NAME)
+            && publisher_relative_path(install, path)
+                .is_some_and(|relative| relative == Path::new(launcher::NAME))
             && words.get(1).is_some_and(|word| word == p.subcommand())
         {
             return publisher_matches(handler, p, install, path, &words[2..]);
@@ -434,12 +458,14 @@ fn managed(handler: &Value, p: Provider, install: &Path) -> bool {
         let Ok(normalized) = absolute(path.to_path_buf()) else {
             return false;
         };
-        if normalized.starts_with(install)
-            && normalized.file_name().and_then(|v| v.to_str()) == Some("ai-usage-dashboard")
-            && words.get(index + 1).is_some_and(|v| v == p.subcommand())
-            && normalized.parent().and_then(Path::parent)
-                == Some(install.join("releases").as_path())
-        {
+        let managed_release =
+            publisher_relative_path(install, &normalized).is_some_and(|relative| {
+                let parts: Vec<_> = relative.components().collect();
+                parts.len() == 3
+                    && parts[0].as_os_str() == "releases"
+                    && parts[2].as_os_str() == "ai-usage-dashboard"
+            });
+        if managed_release && words.get(index + 1).is_some_and(|v| v == p.subcommand()) {
             return true;
         }
     }
@@ -457,17 +483,153 @@ fn managed(handler: &Value, p: Provider, install: &Path) -> bool {
     let Ok(candidate) = absolute(raw.to_path_buf()) else {
         return false;
     };
-    if !candidate.starts_with(install) {
+    let Some(relative) = publisher_relative_path(install, &candidate) else {
         return false;
-    }
+    };
     valid_legacy_args(p, &words[index + 2..])
-        && ((p == Provider::Codex && candidate == install.join("launch.py"))
+        && ((p == Provider::Codex && relative == Path::new("launch.py"))
             || (candidate.file_name().and_then(|v| v.to_str()) == Some(p.legacy())
                 && candidate
                     .parent()
                     .and_then(Path::file_name)
                     .and_then(|v| v.to_str())
                     == Some("scripts")))
+}
+
+// A custom interpreter can use the same stable Python launcher as managed
+// hooks. Keep that launcher intact unless every such consumer was identified.
+fn has_unrecognized_codex_launcher_consumer(doc: &Value, publisher: &Path) -> bool {
+    let Some(events) = doc.get("hooks").and_then(Value::as_object) else {
+        return false;
+    };
+    events
+        .iter()
+        .flat_map(|(event, groups)| {
+            groups
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|group| group.get("hooks").and_then(Value::as_array))
+                .flatten()
+                .map(move |handler| (event, handler))
+        })
+        .any(|(event, handler)| {
+            if Provider::Codex.events().contains(&event.as_str())
+                && managed(handler, Provider::Codex, publisher)
+            {
+                return false;
+            }
+            let Some(command) = handler.get("command").and_then(Value::as_str) else {
+                return false;
+            };
+            let Some(words) = shell_words(command) else {
+                let configured = publisher.join(launcher::NAME);
+                let canonical = fs::canonicalize(publisher)
+                    .ok()
+                    .map(|path| path.join(launcher::NAME));
+                return std::iter::once(&configured)
+                    .chain(canonical.iter())
+                    .any(|path| path.to_str().is_some_and(|path| command.contains(path)));
+            };
+            let mut index = usize::from(words.first().is_some_and(|word| word == "env"));
+            while words
+                .get(index)
+                .is_some_and(|word| word.split_once('=').is_some())
+            {
+                index += 1;
+            }
+            let Some(interpreter) = words.get(index) else {
+                return false;
+            };
+            // The standard echo utility only prints its arguments.
+            if interpreter == "echo"
+                || ["/bin/echo", "/usr/bin/echo"].contains(&interpreter.as_str())
+            {
+                return false;
+            }
+            words[index..].iter().any(|script| {
+                publisher_relative_path(publisher, Path::new(script))
+                    .is_some_and(|path| path == Path::new(launcher::NAME))
+            })
+        })
+}
+
+// The old installer wrote four exact groups with one shared interpreter, path
+// and database. Together with the recognized launcher, that identifies the
+// install even if the configured interpreter is an opaque wrapper.
+fn legacy_codex_group(group: &Value, event: &str, publisher: &Path) -> Option<[String; 3]> {
+    if group.as_object()?.len() != 1 {
+        return None;
+    }
+    let [handler] = group.get("hooks")?.as_array()?.as_slice() else {
+        return None;
+    };
+    if handler.as_object()?.len() != 4 {
+        return None;
+    }
+    let command = handler.get("command")?.as_str()?;
+    let words = shell_words(command)?;
+    let [
+        env,
+        interpreter,
+        script,
+        db_flag,
+        db,
+        deadline_flag,
+        deadline,
+    ] = words.as_slice()
+    else {
+        return None;
+    };
+    let (expected_deadline, expected_timeout) = if matches!(event, "Interrupt" | "SessionEnd") {
+        ("2.5", 3)
+    } else {
+        ("25", 30)
+    };
+    if env != "PYTHONDONTWRITEBYTECODE=1"
+        || !Path::new(interpreter).is_absolute()
+        || publisher_relative_path(publisher, Path::new(script))? != Path::new(launcher::NAME)
+        || db_flag != "--db"
+        || !Path::new(db).is_absolute()
+        || deadline_flag != "--deadline-seconds"
+        || deadline != expected_deadline
+        || handler
+            != &json!({"type":"command", "command":command, "timeout":expected_timeout, "async":false})
+    {
+        return None;
+    }
+    Some([interpreter.clone(), script.clone(), db.clone()])
+}
+
+fn remove_complete_legacy_codex_groups(doc: &mut Value, publisher: &Path) {
+    let Some(events) = doc.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let mut common = None::<std::collections::HashSet<[String; 3]>>;
+    for event in Provider::Codex.events() {
+        let matches = events
+            .get(*event)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|group| legacy_codex_group(group, event, publisher))
+            .collect::<std::collections::HashSet<_>>();
+        common = Some(match common {
+            None => matches,
+            Some(previous) => previous.intersection(&matches).cloned().collect(),
+        });
+    }
+    let Some(common) = common.filter(|matches| !matches.is_empty()) else {
+        return;
+    };
+    for event in Provider::Codex.events() {
+        if let Some(groups) = events.get_mut(*event).and_then(Value::as_array_mut) {
+            groups.retain(|group| {
+                legacy_codex_group(group, event, publisher)
+                    .is_none_or(|signature| !common.contains(&signature))
+            });
+        }
+    }
 }
 
 fn handler(command: &str, p: Provider, event: &str) -> Value {
@@ -849,6 +1011,26 @@ fn install(p: Provider, options: &Options, source: &Path) -> Result<(), String> 
     let (existing, original) = read_document(&config)?;
     checked_directory(&publisher)?;
     checked_directory(&publisher.join("releases"))?;
+    let mut identified = existing.clone();
+    if p == Provider::Codex {
+        let installed = if options.uninstall {
+            // Removing our commands must remain possible if the executable
+            // has gone missing or been replaced by an unrelated file.
+            launcher::installed(&publisher).unwrap_or(None)
+        } else {
+            launcher::installed(&publisher)?
+        };
+        if installed.is_some() {
+            // Also repair older upgrades which already switched the binary.
+            remove_complete_legacy_codex_groups(&mut identified, &publisher);
+        }
+        if !options.uninstall
+            && installed.as_deref() == Some(launcher::LEGACY)
+            && has_unrecognized_codex_launcher_consumer(&identified, &publisher)
+        {
+            return Err("Cannot replace the Python launcher while an unrecognized hook uses it. Update that hook before installing.".into());
+        }
+    }
     let hash = if options.uninstall {
         String::new()
     } else {
@@ -897,14 +1079,11 @@ fn install(p: Provider, options: &Options, source: &Path) -> Result<(), String> 
         )
     };
     let merged = if p == Provider::Agy {
-        merge_agy(&existing, &publisher, command.as_deref())?
+        merge_agy(&identified, &publisher, command.as_deref())?
     } else {
-        merge_nested(&existing, p, &publisher, command.as_deref())?
+        merge_nested(&identified, p, &publisher, command.as_deref())?
     };
     if options.dry_run {
-        if p == Provider::Codex && !options.uninstall {
-            launcher::installed(&publisher)?;
-        }
         println!(
             "{}",
             serde_json::to_string_pretty(if p == Provider::Agy {

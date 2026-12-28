@@ -1,4 +1,6 @@
-//! Only serialized public representations survive a request. No per-event idle cache.
+//! Only serialized public representations remain in the server's response cache.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod month;
 use crate::{pricing, types::Time, views::Query};
 use axum::body::Bytes;
 use sha2::{Digest, Sha256};
@@ -9,10 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_BYTES: usize = 4 * 1024 * 1024;
+// A ceiling for serialized responses, allocated only as views are requested.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_VIEWS: usize = 16;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct FileStamp {
     length: u64,
     modified: Option<std::time::SystemTime>,
@@ -79,6 +82,7 @@ pub struct Body {
     pub etag: String,
 }
 impl Body {
+    #[cfg(test)]
     pub fn new(value: &serde_json::Value) -> Self {
         Self::from_bytes(serde_json::to_vec(value).expect("JSON value"))
     }
@@ -115,6 +119,12 @@ impl Cache {
         self.entries.clear();
         self.size = 0;
     }
+    pub fn needs_store_probe(&self, q: &Query, rev: &Revision) -> bool {
+        self.entries
+            .iter()
+            .find(|e| e.query == *q)
+            .is_some_and(|e| e.stale_only || e.rev.db != rev.db || e.rev.wal != rev.wal)
+    }
     // A true second element reserves one refresh, including time spent
     // waiting behind another view. Keep reservations bounded across evictions.
     pub fn get(&mut self, q: &Query, rev: &Revision, allow_stale: bool) -> Option<(Body, bool)> {
@@ -150,11 +160,13 @@ impl Cache {
         }
     }
     pub fn put(&mut self, query: Query, rev: Revision, body: Body, stale_only: bool) {
-        if let Some(i) = self.entries.iter().position(|e| e.query == query) {
-            self.size -= self.entries.remove(i).unwrap().body.bytes.len();
-        }
+        // An oversized rebuild must leave its previous validator available
+        // to automatic polls. A fresh request will still miss on the revision.
         if body.bytes.len() > MAX_BYTES {
             return;
+        }
+        if let Some(i) = self.entries.iter().position(|e| e.query == query) {
+            self.size -= self.entries.remove(i).unwrap().body.bytes.len();
         }
         self.size += body.bytes.len();
         self.entries.push_back(Entry {
@@ -165,7 +177,13 @@ impl Cache {
             stale_only,
         });
         while self.entries.len() > MAX_VIEWS || self.size > MAX_BYTES {
-            self.size -= self.entries.pop_front().unwrap().body.bytes.len();
+            let victim = self
+                .entries
+                .iter()
+                .take(self.entries.len() - 1)
+                .position(|e| !self.refreshing.contains(&e.query))
+                .unwrap_or(0);
+            self.size -= self.entries.remove(victim).unwrap().body.bytes.len();
         }
     }
 }

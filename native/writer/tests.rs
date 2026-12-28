@@ -32,6 +32,103 @@ fn db() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[test]
+fn retained_legacy_event_survives_an_unrelated_fragment_and_can_be_corrected() {
+    let (_dir, path) = db();
+    let mut first = fixture("history", "a", 1, 100);
+    first.events[0].at = Some(
+        chrono::DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono_tz::UTC),
+    );
+    write(&path, "claude-code", &[first], None).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    connection.execute("UPDATE token_events SET total_tokens=150, cost_usd=5.0, cost_cached_estimate_usd=0.0, cost_source='estimated', cost_currency='EUR', timestamp='2026-12-01T12:00:00+0000' WHERE event_id='response'", []).unwrap();
+    connection.execute_batch(
+        "UPDATE token_events SET metadata_json=json_set(metadata_json, '$.token_source', 'estimated',
+            '$.estimated', json('true'), '$.message_text', 'not a usage field');"
+    ).unwrap();
+    let retained_id: i64 = connection
+        .query_row("SELECT id FROM token_events", [], |r| r.get(0))
+        .unwrap();
+    let mut second = fixture("history", "b", 2, 10);
+    second.events[0].id = "second".into();
+    second.events[0].at = Some(
+        chrono::DateTime::parse_from_rfc3339("2026-12-02T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono_tz::UTC),
+    );
+    write(&path, "claude-code", &[second], None).unwrap();
+    let row = || {
+        connection.query_row("SELECT total_tokens,cost_usd,cost_currency,timestamp FROM token_events WHERE event_id='response'", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,f64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).unwrap()
+    };
+    assert_eq!(
+        row(),
+        (150, 5.0, "EUR".into(), "2026-12-01T12:00:00+0000".into())
+    );
+    let summary: (i64,f64,String) = connection.query_row("SELECT total_tokens,cost_usd,date FROM sessions WHERE session_id='claude-code:history'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(summary, (160, 5.0, "2026-12-01".into()));
+    let (id, raw): (i64, String) = connection
+        .query_row(
+            "SELECT id,metadata_json FROM token_events WHERE event_id='response'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let meta: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(meta["token_source"], "estimated");
+    assert_eq!(meta["estimated"], true);
+    assert!(meta.get("message_text").is_none());
+    assert_eq!(id, retained_id);
+    let mut corrected = fixture("history", "a", 3, 120);
+    corrected.events[0].at = Some(
+        chrono::DateTime::parse_from_rfc3339("2026-12-03T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono_tz::UTC),
+    );
+    write(&path, "claude-code", &[corrected], None).unwrap();
+    let updated = row();
+    assert_eq!((updated.0, updated.1, updated.2), (120, 0.0, "USD".into()));
+    assert!(updated.3.starts_with("2026-12-03"));
+}
+
+#[test]
+fn retained_row_with_underreported_total_keeps_row_and_nonnegative_session_usage() {
+    let (_dir, path) = db();
+    write(
+        &path,
+        "claude-code",
+        &[fixture("history", "a", 1, 100)],
+        None,
+    )
+    .unwrap();
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute(
+            "UPDATE token_events SET total_tokens=50 WHERE event_id='response'",
+            [],
+        )
+        .unwrap();
+    let mut second = fixture("history", "b", 2, 10);
+    second.events[0].id = "second".into();
+    write(&path, "claude-code", &[second], None).unwrap();
+    let row: i64 = connection
+        .query_row(
+            "SELECT total_tokens FROM token_events WHERE event_id='response'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let total: i64 = connection
+        .query_row(
+            "SELECT total_tokens FROM sessions WHERE session_id='claude-code:history'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((row, total), (50, 110));
+}
+
+#[test]
 fn stale_and_metadata() {
     let (_t, p) = db();
     let mut s = fixture("x", "a", 3, 7);

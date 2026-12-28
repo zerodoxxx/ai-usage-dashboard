@@ -211,6 +211,230 @@ fn custom_interpreter_migration_and_uninstall_preserve_unrelated_handlers() {
     assert!(after.to_string().contains("/bin/echo"));
 }
 
+#[cfg(unix)]
+fn legacy_codex_hooks(interpreter: &Path, publisher: &Path) -> serde_json::Map<String, Value> {
+    let mut hooks = serde_json::Map::new();
+    for (event, deadline, timeout) in [
+        ("Stop", "25", 30),
+        ("SubagentStop", "25", 30),
+        ("Interrupt", "2.5", 3),
+        ("SessionEnd", "2.5", 3),
+    ] {
+        let command = format!(
+            "PYTHONDONTWRITEBYTECODE=1 {} {} --db /tmp/test.db --deadline-seconds {deadline}",
+            interpreter.display(),
+            publisher.join("launch.py").display()
+        );
+        hooks.insert(
+            event.into(),
+            json!([{"hooks":[{
+                "type":"command","command":command,"timeout":timeout,"async":false
+            }]}]),
+        );
+    }
+    hooks
+}
+
+#[test]
+#[cfg(unix)]
+fn codex_migration_identifies_legacy_hooks_through_symlinked_home() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let real = f.home().join("actual-codex");
+    let alias = f.home().join("codex-alias");
+    let publisher = real.join("usage-publisher");
+    fs::create_dir_all(&publisher).unwrap();
+    symlink(&real, &alias).unwrap();
+    fs::write(
+        publisher.join("launch.py"),
+        include_bytes!("../test/fixtures/legacy_codex_launcher.txt"),
+    )
+    .unwrap();
+    let hooks = legacy_codex_hooks(Path::new("/usr/bin/python3"), &publisher);
+    fs::write(
+        real.join("hooks.json"),
+        serde_json::to_vec(&json!({"hooks":hooks})).unwrap(),
+    )
+    .unwrap();
+    f.call(&["codex", "--codex-home", alias.to_str().unwrap()], &[]);
+    let doc: Value = serde_json::from_slice(&fs::read(real.join("hooks.json")).unwrap()).unwrap();
+    for event in ["Stop", "SubagentStop", "Interrupt", "SessionEnd"] {
+        let groups = doc["hooks"][event].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{event}: {groups:?}");
+        assert!(
+            groups[0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains(" codex-hook ")
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn native_codex_hooks_remain_single_when_home_path_changes_to_symlink() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let real = f.home().join("actual-codex");
+    let alias = f.home().join("codex-alias");
+    fs::create_dir_all(&real).unwrap();
+    symlink(&real, &alias).unwrap();
+    f.call(&["codex", "--codex-home", real.to_str().unwrap()], &[]);
+    f.call(&["codex", "--codex-home", alias.to_str().unwrap()], &[]);
+    let changed = fs::read(real.join("hooks.json")).unwrap();
+    let doc: Value = serde_json::from_slice(&changed).unwrap();
+    for event in ["Stop", "SubagentStop", "Interrupt", "SessionEnd"] {
+        assert_eq!(doc["hooks"][event].as_array().unwrap().len(), 1);
+    }
+    f.call(&["codex", "--codex-home", alias.to_str().unwrap()], &[]);
+    assert_eq!(fs::read(real.join("hooks.json")).unwrap(), changed);
+}
+
+#[test]
+#[cfg(unix)]
+fn codex_migration_recognizes_executable_python_wrapper() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let codex = f.home().join(".codex");
+    let publisher = codex.join("usage-publisher");
+    fs::create_dir_all(&publisher).unwrap();
+    fs::write(
+        publisher.join("launch.py"),
+        include_bytes!("../test/fixtures/legacy_codex_launcher.txt"),
+    )
+    .unwrap();
+    let wrapper = f.home().join("custom-wrapper");
+    fs::write(&wrapper, b"#!/bin/sh\nexec /usr/bin/python3 \"$@\"\n").unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let hooks = legacy_codex_hooks(&wrapper, &publisher);
+    fs::write(
+        codex.join("hooks.json"),
+        serde_json::to_vec(&json!({"hooks":hooks})).unwrap(),
+    )
+    .unwrap();
+    f.call(&["codex"], &[]);
+    let doc: Value = serde_json::from_slice(&fs::read(codex.join("hooks.json")).unwrap()).unwrap();
+    for event in ["Stop", "SubagentStop", "Interrupt", "SessionEnd"] {
+        let groups = doc["hooks"][event].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{event}: {groups:?}");
+        assert!(
+            groups[0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains(" codex-hook ")
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn codex_migration_refuses_to_break_an_unrecognized_launcher_consumer() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let codex = f.home().join(".codex");
+    let publisher = codex.join("usage-publisher");
+    fs::create_dir_all(&publisher).unwrap();
+    let launcher = publisher.join("launch.py");
+    let legacy = include_bytes!("../test/fixtures/legacy_codex_launcher.txt");
+    fs::write(&launcher, legacy).unwrap();
+    let wrapper = f.home().join("custom-wrapper");
+    fs::write(
+        &wrapper,
+        b"#!/bin/sh\n# Custom setup\nexec /usr/bin/python3 \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let command = format!(
+        "PYTHONDONTWRITEBYTECODE=1 {} {} --db /tmp/test.db --deadline-seconds 25",
+        wrapper.display(),
+        launcher.display()
+    );
+    let original = serde_json::to_vec(&json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":command,"timeout":30,"async":false}]}]}})).unwrap();
+    let config = codex.join("hooks.json");
+    fs::write(&config, &original).unwrap();
+    for args in [&["codex", "--dry-run"][..], &["codex"][..]] {
+        let output = f.run(args, &[]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized"));
+        assert_eq!(fs::read(&config).unwrap(), original);
+        assert_eq!(fs::read(&launcher).unwrap(), legacy);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn codex_migrates_complete_previous_installer_group_with_complex_wrapper() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let codex = f.home().join(".codex");
+    let publisher = codex.join("usage-publisher");
+    fs::create_dir_all(&publisher).unwrap();
+    let launcher = publisher.join("launch.py");
+    fs::write(
+        &launcher,
+        include_bytes!("../test/fixtures/legacy_codex_launcher.txt"),
+    )
+    .unwrap();
+    let wrapper = f.home().join("custom-wrapper");
+    fs::write(
+        &wrapper,
+        b"#!/bin/sh\n# Arbitrary wrapper setup\nexec /usr/bin/python3 \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut hooks = legacy_codex_hooks(&wrapper, &publisher);
+    hooks
+        .get_mut("Stop")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"hooks":[{"type":"command","command":"echo unrelated"}]}));
+    fs::write(
+        codex.join("hooks.json"),
+        serde_json::to_vec(&json!({"hooks":hooks})).unwrap(),
+    )
+    .unwrap();
+    f.call(&["codex"], &[]);
+    let doc: Value = serde_json::from_slice(&fs::read(codex.join("hooks.json")).unwrap()).unwrap();
+    for event in ["Stop", "SubagentStop", "Interrupt", "SessionEnd"] {
+        let groups = doc["hooks"][event].as_array().unwrap();
+        assert_eq!(
+            groups.len(),
+            if event == "Stop" { 2 } else { 1 },
+            "{event}: {groups:?}"
+        );
+        assert!(
+            groups.last().unwrap()["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains(" codex-hook ")
+        );
+    }
+    assert_eq!(
+        doc["hooks"]["Stop"][0]["hooks"][0]["command"],
+        "echo unrelated"
+    );
+
+    // An earlier native release could have activated the executable while
+    // leaving the complete Python set beside the four native commands.
+    let mut duplicated = doc.clone();
+    for event in ["Stop", "SubagentStop", "Interrupt", "SessionEnd"] {
+        duplicated["hooks"][event]
+            .as_array_mut()
+            .unwrap()
+            .push(hooks[event][0].clone());
+    }
+    fs::write(
+        codex.join("hooks.json"),
+        serde_json::to_vec(&duplicated).unwrap(),
+    )
+    .unwrap();
+    f.call(&["codex"], &[]);
+    let repaired: Value =
+        serde_json::from_slice(&fs::read(codex.join("hooks.json")).unwrap()).unwrap();
+    assert_eq!(repaired, doc);
+}
+
 #[test]
 #[cfg(unix)]
 fn custom_claude_interpreter_is_removed_without_touching_other_handlers() {

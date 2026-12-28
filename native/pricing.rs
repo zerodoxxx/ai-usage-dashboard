@@ -233,6 +233,8 @@ struct Inner {
     memo: Matches,
     #[serde(skip)]
     quotes: Matches,
+    #[serde(skip)]
+    feed_digest: std::sync::OnceLock<[u8; 32]>,
 }
 
 fn version(name: &str) -> Option<&str> {
@@ -395,6 +397,19 @@ impl Inner {
     }
 }
 impl Catalog {
+    /// Disk metadata alone cannot identify downloaded rates when a feed
+    /// refresh succeeded but could not be persisted.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn feed_digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let db = self.0.lock().unwrap();
+        *db.feed_digest.get_or_init(|| {
+            let ordered: std::collections::BTreeMap<_, _> = db.index.iter().collect();
+            let mut digest = Sha256::new();
+            serde_json::to_writer(&mut digest, &ordered).expect("validated feed");
+            digest.finalize().into()
+        })
+    }
     pub(crate) fn same_catalog(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -429,6 +444,7 @@ impl Catalog {
             meta,
             memo: HashMap::new(),
             quotes: HashMap::new(),
+            feed_digest: Default::default(),
         })))
     }
     pub fn observe(&self, provider: &str, model: &str) {

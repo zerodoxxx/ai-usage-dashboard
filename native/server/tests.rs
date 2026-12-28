@@ -74,6 +74,7 @@ fn conflicting_wal_updates_advance_stale_polls_and_keep_fresh_reads_cold() {
                 current,
                 &q.window(current).unwrap(),
                 None,
+                &mut None,
             )
             .unwrap();
             db.execute_batch("UPDATE sessions SET input_tokens=input_tokens+1;")
@@ -82,7 +83,6 @@ fn conflicting_wal_updates_advance_stale_polls_and_keep_fresh_reads_cold() {
                 observed: prices.observed(),
                 body: Body::new(&data),
                 cacheable: data["store"]["readable"] == true,
-                bill: None,
             })
         })
         .unwrap();
@@ -95,5 +95,39 @@ fn conflicting_wal_updates_advance_stale_polls_and_keep_fresh_reads_cold() {
     assert!(cache.get(&q, &rev, false).is_none());
     let (poll, refresh) = cache.get(&q, &rev, true).expect("last successful snapshot");
     assert_eq!(poll.bytes, latest.bytes);
+    assert!(refresh);
+}
+
+#[test]
+fn large_cached_views_support_automatic_polls_even_after_an_oversize_replacement() {
+    let (_dir, app, db, query) = dashboard();
+    let rev = Revision::current(&app.db, now());
+    let mut cache = app.cache.lock().unwrap();
+    let body = |size| Body {
+        bytes: Bytes::from(vec![0; size]),
+        etag: format!("\"{size}\""),
+    };
+    let large = body(5 * 1024 * 1024);
+    cache.put(query.clone(), rev.clone(), large.clone(), false);
+    assert_eq!(
+        cache
+            .get(&query, &rev, false)
+            .expect("cache a large view")
+            .0
+            .etag,
+        large.etag
+    );
+    db.execute_batch("UPDATE sessions SET input_tokens=101;")
+        .unwrap();
+    let next = Revision::current(&app.db, now());
+    cache.put(
+        query.clone(),
+        next.clone(),
+        body(64 * 1024 * 1024 + 1),
+        false,
+    );
+    assert!(cache.get(&query, &next, false).is_none());
+    let (stale, refresh) = cache.get(&query, &next, true).expect("keep prior view");
+    assert_eq!(stale.etag, large.etag);
     assert!(refresh);
 }

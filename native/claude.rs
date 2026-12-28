@@ -408,14 +408,29 @@ fn expand(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 fn revision(path: &Path) -> Result<Value, String> {
-    use std::os::unix::fs::MetadataExt;
     let p = fs::canonicalize(path).map_err(|e| e.to_string())?;
     let m = fs::metadata(&p).map_err(|e| e.to_string())?;
     let source = format!("{:x}", Sha256::digest(p.as_os_str().as_encoded_bytes()));
-    let mt = (m.mtime() as i128) * 1_000_000_000 + i128::from(m.mtime_nsec());
-    let ct = (m.ctime() as i128) * 1_000_000_000 + i128::from(m.ctime_nsec());
+    #[cfg(unix)]
+    let (mt, ct) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            ((m.mtime() as i128) * 1_000_000_000 + i128::from(m.mtime_nsec())) as i64,
+            ((m.ctime() as i128) * 1_000_000_000 + i128::from(m.ctime_nsec())) as i64,
+        )
+    };
+    #[cfg(not(unix))]
+    let (mt, ct) = {
+        let modified = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i64)
+            .ok_or("missing file time")?;
+        (modified, modified)
+    };
     Ok(
-        json!({"capture_source_hash":source,"capture_mtime_ns":mt as i64,"capture_ctime_ns":ct as i64,"capture_size":m.len()}),
+        json!({"capture_source_hash":source,"capture_mtime_ns":mt,"capture_ctime_ns":ct,"capture_size":m.len()}),
     )
 }
 fn with_revision(mut s: Snapshot, meta: Value) -> Snapshot {

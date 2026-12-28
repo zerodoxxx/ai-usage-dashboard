@@ -178,7 +178,7 @@ struct Model<'a> {
 }
 const MISSING: [&str; 4] = ["unavailable", "unknown", "unpriced", "ambiguous"];
 impl<'a> Model<'a> {
-    fn add(&mut self, e: &'a Event, id: usize, tool: &'a str, source: &'a str) {
+    fn add(&mut self, e: &'a Event, id: usize, tool: &'a str, source: &'a str, timing: bool) {
         self.token_source = if self.token_source.is_empty() {
             source
         } else if self.token_source != source {
@@ -187,7 +187,9 @@ impl<'a> Model<'a> {
             source
         };
         self.totals.add(e, id);
-        self.measured.add(e);
+        if timing {
+            self.measured.add(e);
+        }
         if e.reported {
             self.reported = true;
         } else if e.status.as_ref() == "known" {
@@ -212,7 +214,7 @@ impl<'a> Model<'a> {
     fn key(&self) -> String {
         format!("{}|{}", self.provider, self.name)
     }
-    fn render(&mut self, key: &str) -> Value {
+    fn render(&mut self, key: &str, timing: bool) -> Value {
         let has_price = self.reported || self.estimated;
         let (status, source) =
             if (self.reported && self.estimated) || (self.unavailable && has_price) {
@@ -266,7 +268,9 @@ impl<'a> Model<'a> {
            "priced":!self.unavailable,"unpriced":self.unavailable,"estimated":token_source=="estimated","token_source":token_source,
         });
         row["tools"] = Value::Array(tools);
-        self.measured.write(&mut row);
+        if timing {
+            self.measured.write(&mut row);
+        }
         row
     }
 }
@@ -413,15 +417,24 @@ fn render_hours(hours: &[Bucket], by_weekday: bool) -> Value {
     Value::Array(rows)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    History,
+    Calendar,
+    Bill,
+}
+
 /// Main history receives sessions already sliced to the requested range.
 /// The standalone calendar can also consume a wider snapshot.
 fn collect<'a>(
     sessions: &'a [Session],
     tool: &'a str,
     window: &Window,
-    calendar_only: bool,
+    view: View,
     reused: Option<&Window>,
 ) -> Value {
+    let calendar_only = view == View::Calendar;
+    let detailed = view == View::History;
     let mut indices: HashMap<(&str, &str), usize> = HashMap::new();
     let mut models: Vec<Model<'a>> = Vec::new();
     let mut tools: Vec<(&str, Series)> = Vec::new();
@@ -502,7 +515,7 @@ fn collect<'a>(
                 model.tool = "all";
             }
             if !calendar_only {
-                model.add(e, index, session_tool, source);
+                model.add(e, index, session_tool, source, detailed);
                 let n = e.tokens.total();
                 event_total += n;
                 summary.coverage(
@@ -515,6 +528,11 @@ fn collect<'a>(
                 );
             }
             if let Some((date, hour)) = point {
+                daily.entry(date).or_default().add(e, index);
+                model.days.entry(date).or_default().add(e);
+                if view == View::Bill {
+                    continue;
+                }
                 let idx = *tool_idx.get_or_insert_with(|| {
                     tools
                         .iter()
@@ -524,10 +542,8 @@ fn collect<'a>(
                             tools.len() - 1
                         })
                 });
-                daily.entry(date).or_default().add(e, index);
-                model.days.entry(date).or_default().add(e);
                 tools[idx].1.entry(date).or_default().add(e);
-                if !calendar_only && let Some(hour) = hour {
+                if detailed && let Some(hour) = hour {
                     hours[hour].add(e, index);
                     weekdays[date.weekday().num_days_from_monday() as usize * 24 + hour]
                         .add(e, index);
@@ -566,7 +582,7 @@ fn collect<'a>(
         model_index.insert(key.clone(), json!({"model":model.name,"tool":model.tool}));
         by_model.insert(key.clone(), aligned(&span, &model.days, true));
         if !calendar_only {
-            let row = model.render(&key);
+            let row = model.render(&key, detailed);
             if model.unavailable {
                 unpriced.push(json!({
                     "model": model.name, "provider": model.provider, "pricing_status": row["pricing_status"]
@@ -592,20 +608,26 @@ fn collect<'a>(
         result.insert("models".into(), Value::Array(model_rows));
         result.insert("timeline".into(), timeline);
         result.insert("timeline_by_model".into(), Value::Object(by_model));
-        result.insert("timeline_by_tool".into(), Value::Object(by_tool));
-        result.insert("hourly_timeline".into(), render_hours(&hours, false));
-        result.insert("weekday_hour".into(), render_hours(&weekdays, true));
-        result.insert("unpriced_models".into(), Value::Array(unpriced));
+        if detailed {
+            result.insert("timeline_by_tool".into(), Value::Object(by_tool));
+            result.insert("hourly_timeline".into(), render_hours(&hours, false));
+            result.insert("weekday_hour".into(), render_hours(&weekdays, true));
+            result.insert("unpriced_models".into(), Value::Array(unpriced));
+        }
     }
     Value::Object(result)
 }
 
 pub fn aggregate(sessions: &[Session], tool: &str, window: &Window) -> Value {
-    collect(sessions, tool, window, false, None)
+    collect(sessions, tool, window, View::History, None)
+}
+
+pub(crate) fn landing(sessions: &[Session], window: &Window) -> Value {
+    collect(sessions, "all", window, View::Bill, None)
 }
 
 pub fn heatmap(sessions: &[Session], tool: &str, window: &Window) -> Value {
-    collect(sessions, tool, window, true, None)
+    collect(sessions, tool, window, View::Calendar, None)
 }
 
 /// A model can be present in either time range. The selected window owns its display label.
@@ -663,7 +685,7 @@ pub fn calendar_extra(
         if full { &[] } else { sessions },
         tool,
         calendar,
-        true,
+        View::Calendar,
         Some(window),
     )
 }

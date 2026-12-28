@@ -218,6 +218,11 @@ pub(super) fn prepare(s: &mut Snapshot) {
         if !event.metadata.is_object() {
             event.metadata = json!({});
         }
+        event
+            .metadata
+            .as_object_mut()
+            .unwrap()
+            .remove("_retained_row_id");
         if sources.len() == 1 && event.metadata["capture_source_hash"].is_null() {
             event.metadata["capture_source_hash"] = json!(sources.keys().next().unwrap());
         }

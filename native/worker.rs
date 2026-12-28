@@ -49,12 +49,10 @@ impl From<io::Error> for Error {
 struct Meta {
     observed: Vec<(String, String)>,
     cacheable: bool,
-    bill: Option<Value>,
 }
 pub struct Reply {
     pub observed: Vec<(String, String)>,
     pub body: Body,
-    pub bill: Option<Body>,
     pub cacheable: bool,
 }
 
@@ -114,7 +112,6 @@ impl Process {
         Ok(Ok(Reply {
             observed: meta.observed,
             body,
-            bill: meta.bill.as_ref().map(Body::new),
             cacheable: meta.cacheable,
         }))
     }
@@ -185,13 +182,14 @@ impl Worker {
     }
 }
 
-// Only packed session headers for the two common filter windows survive between
-// requests in a burst. Never keep the call history or cache across DB revisions.
+// Keep packed session headers for the two common filter windows. The priced
+// month has a single consumer and expires on the next request or worker exit.
 #[derive(Default)]
 struct Pages {
     revision: Option<Revision>,
     month: Option<groups::PackedRows>,
     all: Option<groups::PackedRows>,
+    billed: Option<views::Month>,
 }
 impl Pages {
     fn slot(&mut self, q: &Query, revision: Revision) -> Option<&mut Option<groups::PackedRows>> {
@@ -217,20 +215,16 @@ impl Pages {
             .with_timezone(&period::timezone());
         let window = q.window(now).map_err(Error::Invalid)?;
         let db = store::db_path();
+        let mut staged = self
+            .billed
+            .take()
+            .filter(|_| matches!(req.action, Action::Usage));
         let slot = self.slot(&q, Revision::current(&db, now));
-        let mut bill = None;
         let result = match req.action {
             Action::Usage => {
-                let details = if q.view == "bill" {
-                    q.details()
-                } else {
-                    q.clone()
-                };
-                let result = views::usage(&db, prices, &details, now, &window, slot)
+                let result = views::usage(&db, prices, &q, now, &window, slot, &mut staged)
                     .map_err(Error::Internal)?;
-                if q.view == "bill" {
-                    bill = Some(views::bill(&result));
-                }
+                self.billed = staged;
                 result
             }
             Action::Simulation(params) => {
@@ -267,7 +261,6 @@ impl Pages {
         let meta = Meta {
             cacheable: result["store"]["readable"] == true,
             observed: prices.observed(),
-            bill,
         };
         Ok((meta, result))
     }

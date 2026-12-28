@@ -7,7 +7,15 @@ pub mod capability;
 pub mod claude;
 pub mod codex;
 pub mod compare;
+#[cfg(unix)]
 pub mod configure;
+#[cfg(not(unix))]
+pub mod configure {
+    /// Private key storage requires filesystem permission support.
+    pub fn run(_args: &[String]) -> Result<(), String> {
+        Err("Artificial Analysis key configuration is unsupported on this platform".into())
+    }
+}
 pub mod groups;
 pub mod install;
 pub mod period;

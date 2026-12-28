@@ -13,9 +13,9 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, Query as Search, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode, Uri, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
 use chrono::Utc;
@@ -174,7 +174,7 @@ impl Dashboard {
             }
             q.window(current).map_err(invalid)?;
             let reply = read(current)?;
-            let result = reply.bill.unwrap_or_else(|| reply.body.clone());
+            let result = reply.body;
             let end = Revision::current(&self.db, now());
             let changed = revision != end;
             if !reply.cacheable {
@@ -186,11 +186,10 @@ impl Dashboard {
             // A consistent read under sustained writes still advances automatic
             // polls. A fresh request must re-read, even if the WAL cycles back.
             if reply.cacheable && revision.compatible(&end) {
-                let mut cache = self.cache.lock().unwrap();
-                if q.view == "bill" {
-                    cache.put(q.details(), revision.clone(), reply.body, changed);
-                }
-                cache.put(q.clone(), revision, result.clone(), changed);
+                self.cache
+                    .lock()
+                    .unwrap()
+                    .put(q.clone(), revision, result.clone(), changed);
             }
             return Ok(result);
         }
@@ -199,7 +198,28 @@ impl Dashboard {
     async fn response(self: &Arc<Self>, q: Query, stale: bool) -> Api<Body> {
         self.refresh();
         let revision = Revision::current(&self.db, now());
-        let hit = self.cache.lock().unwrap().get(&q, &revision, stale);
+        let (mut hit, probe) = {
+            let mut cache = self.cache.lock().unwrap();
+            let probe = stale && cache.needs_store_probe(&q, &revision);
+            (cache.get(&q, &revision, stale), probe)
+        };
+        if hit.is_some() && probe {
+            // Filesystem stamps do not prove that SQLite can still open and
+            // read a store. Validate changed stores before returning a stale
+            // response, including after an in-place corruption or chmod.
+            // Reading the schema touches only a few pages and avoids a scan of
+            // the sessions table on every otherwise cheap poll.
+            let path = self.db.clone();
+            let readable = tokio::task::spawn_blocking(move || store::readable(&path))
+                .await
+                .unwrap_or(false);
+            if !readable {
+                let mut cache = self.cache.lock().unwrap();
+                cache.clear();
+                cache.finish_refresh(&q, false);
+                hit = None;
+            }
+        }
         let app = self.clone();
         if let Some((body, refresh)) = hit {
             if refresh {
@@ -311,6 +331,15 @@ async fn asset(Path(name): Path<String>) -> Response {
     };
     ([(header::CONTENT_TYPE, mime)], Bytes::from_static(data)).into_response()
 }
+async fn without_trailing_slash(uri: Uri) -> Redirect {
+    let mut location = uri.path().trim_end_matches('/').to_owned();
+    if let Some(query) = uri.query() {
+        location.push('?');
+        location.push_str(query);
+    }
+    Redirect::temporary(&location)
+}
+
 fn routes(app: App) -> Router {
     Router::new()
         .route(
@@ -318,6 +347,30 @@ fn routes(app: App) -> Router {
             get(|| async { Html(include_str!(concat!(env!("OUT_DIR"), "/index.html"))) }),
         )
         .route("/static/{*name}", get(asset))
+        // Keep the pre-rewrite API description available without importing
+        // a framework or generating a schema when the dashboard starts.
+        .route(
+            "/openapi.json",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    include_str!("../docs/openapi.json"),
+                )
+            }),
+        )
+        .route(
+            "/docs",
+            get(|| async { Html(include_str!("server/docs.html")) }),
+        )
+        .route(
+            "/redoc",
+            get(|| async { Html(include_str!("server/redoc.html")) }),
+        )
+        .route("/api/health/", get(without_trailing_slash))
+        .route("/api/pricing/", get(without_trailing_slash))
+        .route("/api/usage/", get(without_trailing_slash))
+        .route("/api/usage/sessions/", get(without_trailing_slash))
+        .route("/api/routing-simulation/", get(without_trailing_slash))
         .route(
             "/api/health",
             get(|| async {

@@ -14,6 +14,8 @@ const SESSION_KEYS: &[&str] = &[
     "t3_capture_fingerprint",
 ];
 const EVENT_KEYS: &[&str] = &[
+    "token_source",
+    "estimated",
     "service_tier",
     "request_input_tokens",
     "capture_source_hash",
@@ -34,9 +36,7 @@ pub(super) fn metadata(text: Option<String>) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 pub(super) fn parse_time(text: Option<String>) -> Option<Time> {
-    chrono::DateTime::parse_from_rfc3339(&text?)
-        .ok()
-        .map(|at| at.with_timezone(&chrono_tz::UTC))
+    crate::period::parse_timestamp_str(&text?, chrono_tz::UTC)
 }
 fn safe(value: &Value, fields: &[&str]) -> String {
     let mut out = json!({});
@@ -56,8 +56,12 @@ fn cost(r: &Row) -> rusqlite::Result<Option<Cost>> {
     if r.get_ref("cost_source")?.as_str()? == "unpriced" {
         return Ok(None);
     }
+    let mut usd: f64 = r.get("cost_cached_estimate_usd")?;
+    if usd == 0.0 && r.get::<_, String>("cost_source")? != "reported" {
+        usd = r.get("cost_usd")?;
+    }
     Ok(Some(Cost {
-        usd: r.get("cost_cached_estimate_usd")?,
+        usd,
         baseline: r.get("cost_uncached_usd")?,
         savings: r.get("savings_usd")?,
         split: [0.; 4],
@@ -75,8 +79,9 @@ fn tokens(r: &Row) -> rusqlite::Result<Tokens> {
         w1: r.get("cache_write_1h_tokens")?,
         ..Tokens::default()
     };
-    if tokens.uncached == 0 && tokens.cached == 0 && tokens.output == 0 && tokens.writes == 0 {
-        tokens.unclassified = r.get::<_, i64>("total_tokens")?.max(0);
+    let reported: i64 = r.get("total_tokens")?;
+    if reported > 0 {
+        tokens.unclassified = (reported - tokens.total()).max(0);
     }
     Ok(tokens)
 }
@@ -103,6 +108,10 @@ fn read_events(db: &Connection, provider: &str, id: &str) -> DbResult<Vec<Call>>
         "SELECT * FROM token_events WHERE provider=? AND session_id=? ORDER BY step_index",
     )?;
     let rows = stmt.query_map([provider, id], |r| {
+        let mut meta = metadata(r.get("metadata_json")?);
+        // Internal marker identifying the exact stored row if this event wins
+        // reconciliation. The marker is removed by the metadata allowlist.
+        meta["_retained_row_id"] = json!(r.get::<_, i64>("id")?);
         Ok(Call {
             id: r.get::<_, Option<String>>("event_id")?.unwrap_or_default(),
             at: if r.get::<_, bool>("timestamp_missing")? {
@@ -114,7 +123,7 @@ fn read_events(db: &Connection, provider: &str, id: &str) -> DbResult<Vec<Call>>
             tokens: tokens(r)?,
             cost: cost(r)?,
             reported: r.get("reported_cost_usd")?,
-            metadata: metadata(r.get("metadata_json")?),
+            metadata: meta,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -365,8 +374,32 @@ fn persist(
     if changed != 1 {
         return Err("usage session provider conflict".into());
     }
-    db.prepare_cached("DELETE FROM token_events WHERE provider=? AND session_id=?")?
-        .execute([provider, id])?;
+    // A retained event can predate the current writer and contain fields that
+    // cannot be represented by Call. Preserve its original columns exactly.
+    let retained_ids: Vec<i64> = s
+        .events
+        .iter()
+        .filter_map(|e| e.metadata["_retained_row_id"].as_i64())
+        .collect();
+    if retained_ids.is_empty() {
+        db.prepare_cached("DELETE FROM token_events WHERE provider=? AND session_id=?")?
+            .execute([provider, id])?;
+    } else {
+        db.prepare_cached(
+            "DELETE FROM token_events WHERE provider=? AND session_id=?
+             AND id NOT IN (SELECT value FROM json_each(?))",
+        )?
+        .execute(params![provider, id, serde_json::to_string(&retained_ids)?])?;
+        // Move retained indices beyond both ranges before reordering them.
+        // The unique (session_id, step_index) constraint stays valid even if
+        // a new fragment sorts before every retained event.
+        db.prepare_cached(
+            "UPDATE token_events SET step_index=step_index + ?3 + (
+                SELECT MAX(step_index) + 1 FROM token_events WHERE provider=?1 AND session_id=?2
+             ) WHERE provider=?1 AND session_id=?2",
+        )?
+        .execute(params![provider, id, s.events.len() as i64])?;
+    }
     let mut stmt = db.prepare_cached(
         "INSERT INTO token_events (
             session_id, step_index, timestamp, timestamp_missing, model, input_tokens,
@@ -377,6 +410,10 @@ fn persist(
         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,2,'additive',?,?,?,?,?,?,?,?,'USD',?)",
     )?;
     let prev: HashMap<_, _> = prior.iter().map(|e| (e.id.as_str(), e)).collect();
+    let mut update_retained = db.prepare_cached(
+        "UPDATE token_events SET step_index=?,metadata_json=?
+         WHERE provider=? AND session_id=? AND id=?",
+    )?;
     for (i, e) in s.events.iter().enumerate() {
         let eid = event_id(provider, id, i, e);
         let name = if e.model.trim().is_empty() {
@@ -385,6 +422,12 @@ fn persist(
             e.model.trim()
         };
         let data = persisted_meta(provider, s, e, prev.get(eid.as_str()).copied(), name);
+        if let Some(row_id) = e.metadata["_retained_row_id"].as_i64() {
+            if update_retained.execute(params![i as i64, data, provider, id, row_id])? != 1 {
+                return Err("retained event row is missing".into());
+            }
+            continue;
+        }
         let t = e.tokens;
         let c = e.cost.unwrap_or_default();
         stmt.execute(params![

@@ -15,7 +15,7 @@ pub struct Tokens {
     pub writes: i64,
     pub w5: i64,
     pub w1: i64,
-    /// Provider total when no input/output/cache-write breakdown was supplied.
+    /// Portion of the provider total without an input/output/cache-write breakdown.
     pub unclassified: i64,
 }
 impl Tokens {

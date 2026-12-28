@@ -20,6 +20,7 @@ fn recorded(path: &Path) -> Option<Vec<Call>> {
     let mut events = vec![];
     let mut seen = HashSet::new();
     let mut complete = true;
+    let zone = crate::period::timezone();
     lines(path, |i, step| {
         if !complete || step["type"] != "PLANNER_RESPONSE" {
             return;
@@ -48,7 +49,7 @@ fn recorded(path: &Path) -> Option<Vec<Call>> {
         }
         let at = step["created_at"]
             .as_str()
-            .and_then(|_| crate::period::parse_timestamp(&step["created_at"], chrono_tz::UTC));
+            .and_then(|_| crate::period::capture_timestamp(&step["created_at"], zone));
         events.push(Call {
             id: index.to_string(),
             tokens,
@@ -107,9 +108,10 @@ pub(super) fn read(
     let mut context = 0i64;
     let mut steps = 0u64;
     let (mut first, mut last) = (None, None);
+    let zone = crate::period::timezone();
     lines(&path, |i, step| {
         steps += 1;
-        let at = crate::period::parse_timestamp(&step["created_at"], chrono_tz::UTC)
+        let at = crate::period::capture_timestamp(&step["created_at"], zone)
             .unwrap_or_else(|| Utc::now().with_timezone(&chrono_tz::UTC));
         first.get_or_insert(at);
         last = Some(at);

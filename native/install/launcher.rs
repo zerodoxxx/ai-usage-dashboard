@@ -5,7 +5,7 @@ use super::*;
 
 pub(super) const NAME: &str = "launch.py";
 // The exact launcher shipped by PR #34. Never replace an unrelated script.
-const LEGACY: &str = "5d6e135be4aa5ae4c418fa7219926e913cac7a59702ea23060d9d2fbe62a7921";
+pub(super) const LEGACY: &str = "5d6e135be4aa5ae4c418fa7219926e913cac7a59702ea23060d9d2fbe62a7921";
 
 pub(super) fn installed(publisher: &Path) -> Result<Option<String>, String> {
     let launcher = publisher.join(NAME);
