@@ -373,28 +373,45 @@ fn codex_migration_refuses_custom_expanded_launcher_paths_without_changes() {
         "\"${CODEX_HOME}/usage-publisher/launch.py\"",
         "\"$HOME/.codex/usage-publisher/launch.py\"; echo done",
     ] {
-        let f = Fixture::new();
-        let codex = f.home().join(".codex");
-        let publisher = codex.join("usage-publisher");
-        fs::create_dir_all(&publisher).unwrap();
-        let launcher = publisher.join("launch.py");
-        let legacy = include_bytes!("../test/fixtures/legacy_codex_launcher.txt");
-        fs::write(&launcher, legacy).unwrap();
-        let command = format!(
+        assert_launcher_unchanged(&format!(
             "PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 {script} --db /tmp/test.db --deadline-seconds 25"
-        );
-        let original = serde_json::to_vec(&json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":command,"timeout":30,"async":false}]}]}})).unwrap();
-        let config = codex.join("hooks.json");
-        fs::write(&config, &original).unwrap();
-        let root = codex.to_str().unwrap();
-        for args in [&["codex", "--dry-run"][..], &["codex"][..]] {
-            let output = f.run(args, &[("CODEX_HOME", root)]);
-            assert!(!output.status.success(), "{script} {args:?}");
-            assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized"));
-            assert_eq!(fs::read(&config).unwrap(), original);
-            assert_eq!(fs::read(&launcher).unwrap(), legacy);
-            assert!(!publisher.join("releases").exists());
-        }
+        ));
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn codex_migration_guards_redirected_and_defaulted_launcher_commands() {
+    for command in [
+        r#"/usr/bin/python3 "$HOME"/.codex/usage-publisher/launch.py 2>/dev/null"#,
+        r#"/usr/bin/python3 "$CODEX_HOME"/usage-publisher/launch.py || true"#,
+        r#"/usr/bin/python3 "${CODEX_HOME:-$HOME/.codex}/usage-publisher/launch.py""#,
+        r#"/usr/bin/python3 "${CODEX_HOME:-${HOME}/.codex}"/usage-publisher/launch.py 2>> "$HOME/hook.log""#,
+    ] {
+        assert_launcher_unchanged(command);
+    }
+}
+
+#[cfg(unix)]
+fn assert_launcher_unchanged(command: &str) {
+    let f = Fixture::new();
+    let codex = f.home().join(".codex");
+    let publisher = codex.join("usage-publisher");
+    fs::create_dir_all(&publisher).unwrap();
+    let launcher = publisher.join("launch.py");
+    let legacy = include_bytes!("../test/fixtures/legacy_codex_launcher.txt");
+    fs::write(&launcher, legacy).unwrap();
+    let original = serde_json::to_vec(&json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":command,"timeout":30,"async":false}]}]}})).unwrap();
+    let config = codex.join("hooks.json");
+    fs::write(&config, &original).unwrap();
+    let root = codex.to_str().unwrap();
+    for args in [&["codex", "--dry-run"][..], &["codex"][..]] {
+        let output = f.run(args, &[("CODEX_HOME", root)]);
+        assert!(!output.status.success(), "{command} {args:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized"));
+        assert_eq!(fs::read(&config).unwrap(), original);
+        assert_eq!(fs::read(&launcher).unwrap(), legacy);
+        assert!(!publisher.join("releases").exists());
     }
 }
 
@@ -415,6 +432,7 @@ fn codex_migration_keeps_unrelated_expanded_commands() {
         "/usr/bin/python3 \"$HOME/unrelated/usage-publisher/launch.py\"",
         "/usr/bin/python3 '$HOME/.codex/usage-publisher/launch.py'",
         "/usr/bin/python3 '~/.codex/usage-publisher/launch.py'",
+        r#"/usr/bin/python3 "${CODEX_HOME_OTHER}/usage-publisher/launch.py" 2>/dev/null"#,
     ];
     let original = json!({"hooks":{"Stop":[{"hooks":commands.iter().map(|command|
         json!({"type":"command","command":command})).collect::<Vec<_>>()}]}});

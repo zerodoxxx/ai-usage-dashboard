@@ -517,6 +517,31 @@ fn managed(handler: &Value, p: Provider, install: &Path) -> bool {
                     == Some("scripts")))
 }
 
+// For compound commands, look for the configured launcher even if a
+// redirection or shell operator prevents parsing the full argument list.
+// Never evaluate a parameter's fallback expression or execute the command.
+fn mentions_launcher(command: &str, publisher: &Path, roots: &[(&str, &str)]) -> bool {
+    let unquoted = command.replace('"', "");
+    if unquoted.split("${CODEX_HOME").skip(1).any(|tail| {
+        tail.starts_with([':', '-', '?'])
+            && tail.contains(&format!("}}/usage-publisher/{}", launcher::NAME))
+    }) {
+        return true;
+    }
+    std::iter::once(publisher.to_owned())
+        .chain(fs::canonicalize(publisher).ok())
+        .map(|dir| dir.join(launcher::NAME))
+        .any(|path| {
+            path.to_str()
+                .is_some_and(|s| command.contains(s) || unquoted.contains(s))
+                || roots.iter().any(|(alias, root)| {
+                    path.strip_prefix(root).is_ok_and(|relative| {
+                        unquoted.contains(&format!("{alias}/{}", relative.display()))
+                    })
+                })
+        })
+}
+
 // A custom interpreter can use the same stable Python launcher as managed
 // hooks. Keep that launcher intact unless every such consumer was identified.
 fn has_unrecognized_codex_launcher_consumer(doc: &Value, publisher: &Path) -> bool {
@@ -553,22 +578,7 @@ fn has_unrecognized_codex_launcher_consumer(doc: &Value, publisher: &Path) -> bo
                 return false;
             };
             let Some(words) = shell_words_with_roots(command, &roots) else {
-                // A compound shell expression cannot be parsed safely. Check
-                // for a launcher reference conservatively, without running it.
-                let mut expanded = command.to_owned();
-                for (alias, path) in &roots {
-                    expanded = expanded.replace(alias, path);
-                }
-                let configured = publisher.join(launcher::NAME);
-                let canonical = fs::canonicalize(publisher)
-                    .ok()
-                    .map(|path| path.join(launcher::NAME));
-                return std::iter::once(&configured)
-                    .chain(canonical.iter())
-                    .any(|path| {
-                        path.to_str()
-                            .is_some_and(|path| command.contains(path) || expanded.contains(path))
-                    });
+                return mentions_launcher(command, publisher, &roots);
             };
             let mut index = usize::from(words.first().is_some_and(|word| word == "env"));
             while words
