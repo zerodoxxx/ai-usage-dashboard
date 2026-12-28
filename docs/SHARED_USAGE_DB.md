@@ -64,7 +64,9 @@ target/release/ai-usage-dashboard install-hooks claude
 target/release/ai-usage-dashboard install-hooks agy
 ```
 
-**Review new or changed Codex definitions in `/hooks` after installation.** The executable path contains the binary's digest. Installing a different build changes all four commands, and [Codex skips changed hooks until you trust them](https://developers.openai.com/codex/hooks/#review-and-trust-hooks). Building or restarting the dashboard leaves the installed commands unchanged. Start a fresh Codex session or reopen Desktop after approval.
+**Review new or changed Codex definitions in `/hooks` after installation.** The four handlers execute the native binary at the fixed path `~/.codex/usage-publisher/launch.py` (or under your `CODEX_HOME`). Migrating from a Python interpreter command or a versioned Rust executable changes the command. [Codex skips changed hooks until you trust them](https://developers.openai.com/codex/hooks/#review-and-trust-hooks). Start a fresh session or reopen Desktop after approval.
+
+This approval also covers future builds you install at that path while the definitions stay the same. Install only builds you trust. The installer verifies the staged executable against the release digest before replacing the active file. The doctor checks the active file against the frozen release without running either. To roll back a native update, run the previous stable-path build's `install-hooks codex` with the same database and home. To return to the old Python command, restore its matching launcher and settings backups and ensure the pinned interpreter is still available.
 
 Installers save timestamped backups of changed configuration. AGY's installer replaces the external `agy-token-tracker` entry and preserves other named entries.
 

@@ -73,7 +73,9 @@ bin=target/release/ai-usage-dashboard
 
 Remove `--dry-run` for each provider you want to install. Each installer stores a frozen executable under the provider's `usage-publisher/releases` directory, pins the database path and backs up changed configuration. The AGY installer replaces the managed `agy-token-tracker` commands. Use `--uninstall` to remove managed hooks. The other providers' settings are independent.
 
-Changing the binary can change the command path. Approve changed Codex definitions in `/hooks`, then start a fresh session or reopen Codex Desktop. A service restart alone does not update installed hooks. Check the [writer reference](SHARED_USAGE_DB.md#writers-and-hooks) for provider paths, backfill and status commands.
+Codex runs `$CODEX_HOME/usage-publisher/launch.py` directly (by default, `~/.codex/usage-publisher/launch.py`). Despite its historical name this file is a native executable. The installer backs up the recognized Python launcher and refuses to replace an unknown file or symlink.
+
+On first install or migration from Python or a versioned Rust command, review the four changed definitions in `/hooks`, then start a fresh session or reopen Codex Desktop. Later binary-only installs switch the executable atomically and leave `hooks.json` untouched. Changes to the hook command, including the database path, still require review. A service restart alone does not update installed hooks. Check the [writer reference](SHARED_USAGE_DB.md#writers-and-hooks) for provider paths, backfill and status commands.
 
 ### Maintenance tools
 

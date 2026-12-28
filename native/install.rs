@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+mod launcher;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Provider {
@@ -291,9 +292,9 @@ fn pinned_legacy_digest_matches(install: &Path, script: &Path, digest: &str) -> 
     })
 }
 
-// Match the shape actually emitted by the old installers before claiming an
-// interpreter whose name alone does not establish it is Python.
-fn custom_legacy_matches(
+// Both the legacy Python launcher and the stable native command use the
+// same database and deadline arguments. Leave ambiguous commands alone.
+fn publisher_matches(
     handler: &Value,
     p: Provider,
     install: &Path,
@@ -390,7 +391,7 @@ fn managed(handler: &Value, p: Provider, install: &Path) -> bool {
         let args = &words[1 + usize::from(pinned)..];
         if let [interpreter, script, tail @ ..] = args
             && Path::new(interpreter).is_absolute()
-            && custom_legacy_matches(handler, p, install, Path::new(script), tail)
+            && publisher_matches(handler, p, install, Path::new(script), tail)
             && fs::canonicalize(interpreter).is_ok_and(|path| {
                 path.is_file()
                     && path
@@ -423,6 +424,13 @@ fn managed(handler: &Value, p: Provider, install: &Path) -> bool {
     };
     let path = Path::new(exec);
     if path.is_absolute() {
+        if p == Provider::Codex
+            && index == 0
+            && path == install.join(launcher::NAME)
+            && words.get(1).is_some_and(|word| word == p.subcommand())
+        {
+            return publisher_matches(handler, p, install, path, &words[2..]);
+        }
         let Ok(normalized) = absolute(path.to_path_buf()) else {
             return false;
         };
@@ -778,6 +786,22 @@ fn write_atomic(
     result
 }
 
+fn copy_verified(source: &Path, dest: &Path, hash: &str) -> Result<(), String> {
+    let mut input = File::open(source).map_err(|e| e.to_string())?;
+    let mut output = create_file(dest, 0o700).map_err(|e| e.to_string())?;
+    let copied = std::io::copy(&mut input, &mut output)
+        .and_then(|_| output.sync_all())
+        .map_err(|e| e.to_string())
+        .and_then(|_| digest(dest));
+    if !matches!(&copied, Ok(actual) if actual == hash) {
+        let _ = fs::remove_file(dest);
+        return Err(copied
+            .err()
+            .unwrap_or_else(|| "Publisher executable changed while copying".into()));
+    }
+    Ok(())
+}
+
 fn release(install: &Path, source: &Path, hash: &str) -> Result<PathBuf, String> {
     let releases = install.join("releases");
     for p in [install, releases.as_path()] {
@@ -802,14 +826,7 @@ fn release(install: &Path, source: &Path, hash: &str) -> Result<PathBuf, String>
     fs::create_dir(&stage).map_err(|e| format!("Cannot stage release: {e}"))?;
     let result = (|| {
         let dest = stage.join("ai-usage-dashboard");
-        let mut input = File::open(source).map_err(|e| e.to_string())?;
-        let mut output = create_file(&dest, 0o700).map_err(|e| e.to_string())?;
-        std::io::copy(&mut input, &mut output)
-            .and_then(|_| output.sync_all())
-            .map_err(|e| e.to_string())?;
-        if digest(&dest)? != hash {
-            return Err("Publisher executable changed while copying".into());
-        }
+        copy_verified(source, &dest, hash)?;
         match fs::rename(&stage, &version) {
             Ok(()) => Ok(()),
             Err(_) if version.is_dir() && !version.is_symlink() && digest(&exe)? == hash => Ok(()),
@@ -837,10 +854,14 @@ fn install(p: Provider, options: &Options, source: &Path) -> Result<(), String> 
     } else {
         digest(source)?
     };
-    let program = publisher
-        .join("releases")
-        .join(&hash)
-        .join("ai-usage-dashboard");
+    let program = if p == Provider::Codex {
+        publisher.join(launcher::NAME)
+    } else {
+        publisher
+            .join("releases")
+            .join(&hash)
+            .join("ai-usage-dashboard")
+    };
     let command = if options.uninstall {
         None
     } else {
@@ -881,6 +902,9 @@ fn install(p: Provider, options: &Options, source: &Path) -> Result<(), String> 
         merge_nested(&existing, p, &publisher, command.as_deref())?
     };
     if options.dry_run {
+        if p == Provider::Codex && !options.uninstall {
+            launcher::installed(&publisher)?;
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(if p == Provider::Agy {
@@ -892,11 +916,25 @@ fn install(p: Provider, options: &Options, source: &Path) -> Result<(), String> 
         );
         return Ok(());
     }
-    if !options.uninstall {
-        release(&publisher, source, &hash)?;
-    }
+    let publish = || {
+        if merged != existing {
+            write_atomic(&config, original.as_deref(), &merged)
+        } else {
+            Ok(None)
+        }
+    };
+    let backup = if options.uninstall {
+        publish()?
+    } else {
+        let frozen = release(&publisher, source, &hash)?;
+        if p == Provider::Codex {
+            launcher::activate(&publisher, &frozen, &hash, publish)?
+        } else {
+            publish()?
+        }
+    };
     if merged != existing {
-        if let Some(backup) = write_atomic(&config, original.as_deref(), &merged)? {
+        if let Some(backup) = backup {
             println!("Previous settings backed up to {}", backup.display());
         }
         println!("Updated hooks {}", config.display());
@@ -934,6 +972,166 @@ mod tests {
         let exe = t.path().join("source");
         fs::write(&exe, b"compiled executable test").unwrap();
         (t, exe)
+    }
+    #[test]
+    #[cfg(unix)]
+    fn codex_upgrade_keeps_all_commands_and_activates_the_new_release() {
+        use std::os::unix::fs::MetadataExt;
+        let (t, source) = fixture();
+        let home = t.path().join("Codex ' upgrade");
+        let options = opts(&home);
+        let config = home.join("hooks.json");
+        let publisher = home.join("usage-publisher");
+        let path = publisher.join("launch.py");
+        fs::write(&source, "#!/bin/sh\necho first\n").unwrap();
+        install(Provider::Codex, &options, &source).unwrap();
+        let first = fs::read(&config).unwrap();
+        let doc: Value = serde_json::from_slice(&first).unwrap();
+        let inode = fs::metadata(&config).unwrap().ino();
+        let run = |command: &str| {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", command])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let commands: Vec<_> = Provider::Codex
+            .events()
+            .iter()
+            .map(|event| {
+                doc["hooks"][*event][0]["hooks"][0]["command"]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(commands.len(), 4);
+        assert_eq!(run(commands[0]), "first\n");
+        let old = publisher
+            .join("releases")
+            .join(digest(&source).unwrap())
+            .join("ai-usage-dashboard");
+        fs::write(&source, "#!/bin/sh\necho second\n").unwrap();
+        install(Provider::Codex, &options, &source).unwrap();
+        assert_eq!(
+            fs::read(&config).unwrap(),
+            first,
+            "hook definitions changed"
+        );
+        assert_eq!(fs::metadata(&config).unwrap().ino(), inode);
+        assert_eq!(fs::read_to_string(old).unwrap(), "#!/bin/sh\necho first\n");
+        for command in commands {
+            let argv = shell_words(command).unwrap();
+            assert_eq!(Path::new(&argv[0]), path);
+            assert_eq!(argv[1], "codex-hook");
+            assert_eq!(run(command), "second\n");
+        }
+        assert!(!path.is_symlink());
+        assert_eq!(digest(&path).unwrap(), digest(&source).unwrap());
+    }
+
+    #[test]
+    fn codex_migrates_versioned_commands_once_and_keeps_unrelated_entries() {
+        let (t, source) = fixture();
+        let home = t.path().join("codex");
+        let publisher = home.join("usage-publisher");
+        let config = home.join("hooks.json");
+        let mut options = opts(&home);
+        let old = release(&publisher, &source, &digest(&source).unwrap()).unwrap();
+        let old_command = format!(
+            "{} codex-hook --db {}",
+            shell_quote(old.to_str().unwrap()),
+            shell_quote(options.database.to_str().unwrap())
+        );
+        let original = merge_nested(
+            &json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":"keep"}]}]}}),
+            Provider::Codex,
+            &publisher,
+            Some(&old_command),
+        )
+        .unwrap();
+        fs::write(&config, serde_json::to_vec(&original).unwrap()).unwrap();
+        fs::write(&source, b"new publisher build").unwrap();
+        install(Provider::Codex, &options, &source).unwrap();
+        let after = fs::read(&config).unwrap();
+        let doc: Value = serde_json::from_slice(&after).unwrap();
+        assert!(!doc.to_string().contains("/releases/"));
+        assert_eq!(doc.to_string().matches("launch.py codex-hook").count(), 4);
+        assert_eq!(fs::read(&old).unwrap(), b"compiled executable test");
+        install(Provider::Codex, &options, &source).unwrap();
+        assert_eq!(fs::read(&config).unwrap(), after);
+        options.uninstall = true;
+        install(Provider::Codex, &options, &source).unwrap();
+        let remaining: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+        assert_eq!(
+            remaining,
+            json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":"keep"}]}]}})
+        );
+    }
+
+    #[test]
+    fn conflicting_settings_update_restores_the_previous_codex_launcher() {
+        let (t, source) = fixture();
+        let home = t.path().join("codex");
+        let publisher = home.join("usage-publisher");
+        let config = home.join("hooks.json");
+        install(Provider::Codex, &opts(&home), &source).unwrap();
+        let original = fs::read(&config).unwrap();
+        let launcher = publisher.join("launch.py");
+        let before = fs::read(&launcher).unwrap();
+        fs::write(&source, b"new publisher build").unwrap();
+        let hash = digest(&source).unwrap();
+        let next = release(&publisher, &source, &hash).unwrap();
+        let err = launcher::activate(&publisher, &next, &hash, || {
+            assert_eq!(fs::read(&launcher).unwrap(), b"new publisher build");
+            fs::write(&config, b"{\"user_change\":true}").unwrap();
+            write_atomic(&config, Some(&original), &json!({}))
+        })
+        .unwrap_err();
+        assert!(err.contains("changed during installation"));
+        assert_eq!(fs::read(config).unwrap(), b"{\"user_change\":true}");
+        assert_eq!(fs::read(launcher).unwrap(), before);
+    }
+
+    #[test]
+    fn codex_preserves_the_recognized_python_launcher_on_migration() {
+        let (t, source) = fixture();
+        let home = t.path().join("codex");
+        let publisher = home.join("usage-publisher");
+        fs::create_dir_all(&publisher).unwrap();
+        let legacy = include_bytes!("../test/fixtures/legacy_codex_launcher.txt");
+        let launcher = publisher.join("launch.py");
+        fs::write(&launcher, legacy).unwrap();
+        let mut options = opts(&home);
+        options.dry_run = true;
+        install(Provider::Codex, &options, &source).unwrap();
+        assert_eq!(fs::read(&launcher).unwrap(), legacy);
+        assert!(!home.join("hooks.json").exists());
+        options.dry_run = false;
+        install(Provider::Codex, &options, &source).unwrap();
+        assert_eq!(fs::read(&launcher).unwrap(), fs::read(&source).unwrap());
+        assert!(fs::read_dir(publisher).unwrap().flatten().any(|entry| {
+            entry.file_name().to_string_lossy().ends_with(".bak")
+                && fs::read(entry.path()).unwrap() == legacy
+        }));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn codex_does_not_take_over_an_unknown_launcher_or_symlink() {
+        let (t, source) = fixture();
+        let home = t.path().join("codex");
+        let publisher = home.join("usage-publisher");
+        fs::create_dir_all(&publisher).unwrap();
+        let path = publisher.join("launch.py");
+        fs::write(&path, "my own script").unwrap();
+        assert!(install(Provider::Codex, &opts(&home), &source).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "my own script");
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&source, &path).unwrap();
+        assert!(install(Provider::Codex, &opts(&home), &source).is_err());
+        assert_eq!(fs::read_link(&path).unwrap(), source);
+        assert!(!home.join("hooks.json").exists());
     }
     #[test]
     fn codex_preserves_custom_hooks_replaces_legacy_and_is_idempotent() {

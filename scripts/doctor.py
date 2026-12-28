@@ -287,7 +287,9 @@ def diagnose(home: Path | None = None) -> dict:
             if len(parts) < 2:
                 return False
             root = provider_home.resolve() / "usage-publisher"
-            native = (parts[1] == f"{name}-hook" and Path(parts[0]).name == "ai-usage-dashboard")
+            stable_native = (name == "codex" and parts[1] == "codex-hook"
+                             and Path(parts[0]).is_absolute() and Path(parts[0]) == root / "launch.py")
+            native = stable_native or (parts[1] == f"{name}-hook" and Path(parts[0]).name == "ai-usage-dashboard")
             script = parts[1]
             legacy_name = {"codex": "codex_usage_writer.py", "claude": "claude_usage_writer.py", "agy": "agy_usage_writer.py"}[name]
             legacy = (Path(script).is_absolute() or script.startswith("~/")) and (
@@ -297,7 +299,7 @@ def diagnose(home: Path | None = None) -> dict:
                 if not (Path(parts[0]).is_absolute() or parts[0].startswith("~/")):
                     return False
                 path = _expand(parts[0], home)
-                if path.parent.parent != root / "releases" or not re.fullmatch(r"[0-9a-f]{64}", path.parent.name):
+                if not stable_native and (path.parent.parent != root / "releases" or not re.fullmatch(r"[0-9a-f]{64}", path.parent.name)):
                     return False
             elif legacy:
                 if name == "codex" and not Path(parts[0]).name.lower().startswith("python"):
@@ -360,8 +362,17 @@ def diagnose(home: Path | None = None) -> dict:
                     digest = _file_digest(path)
                 except OSError:
                     pass
-            ok(prefix + ".release", digest is not None and digest == path.parent.name,
-               f"deployed={digest}; release={path.parent}")
+            release = root / "releases" / (digest or "") / "ai-usage-dashboard" if stable_native else path
+            valid = digest is not None and (stable_native or digest == path.parent.name)
+            if stable_native:
+                valid = bool(valid and not release.parent.is_symlink() and not release.is_symlink()
+                             and release.is_file() and os.access(release, os.X_OK))
+                if valid:
+                    try:
+                        valid = _file_digest(release) == digest
+                    except OSError:
+                        valid = False
+            ok(prefix + ".release", valid, f"deployed={digest}; release={release}")
             current = PROJECT_ROOT / "target/release/ai-usage-dashboard"
             if current.is_file() and digest:
                 try:

@@ -17,6 +17,8 @@ Large queries can temporarily use substantially more memory than the idle server
 
 `install-hooks` copies a frozen executable into a content-addressed release for each selected provider. Its command identifies the provider and database. Existing installed hooks keep working independently of a server upgrade. See [setup and updates](docs/SETUP.md#capture-and-history) for installation, approval and rollback.
 
+Codex keeps the fixed `usage-publisher/launch.py` filename from the Python installer. The installer stages a verified native copy next to the active file, then switches it with an atomic rename. Already-running hooks finish on the previous executable. If publishing new settings fails, the installer restores the prior launcher. A binary-only update leaves the four hook definitions byte-for-byte unchanged. Claude and Antigravity still run their versioned executables directly.
+
 `native/writer.rs` uses an immediate transaction to replace a session snapshot and its events together. Capture revisions protect newer snapshots from older parses, and stable event IDs support deduplication. A failed write rolls back the transaction. The capture metadata allowlist excludes transcript bodies. The [shared database guide](docs/SHARED_USAGE_DB.md) describes schema, backup and recovery.
 
 Codex and Claude accept epoch seconds and milliseconds as numbers or numeric strings. ISO timestamps with an explicit offset preserve that instant. When an offset is missing, the hook uses the dashboard timezone (`AI_USAGE_TIMEZONE`, then `TZ`, then the system timezone) and converts the result to UTC for storage.

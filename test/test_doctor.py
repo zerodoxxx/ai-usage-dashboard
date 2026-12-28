@@ -1033,3 +1033,31 @@ def test_custom_interpreter_requires_prior_installer_prefix_order(healthy, tmp_p
     command = prefix + shlex.join([str(alias), str(home / '.codex/usage-publisher/launch.py'), '--db', str(db), '--deadline-seconds', '25'])
     _change_hook(home, 'codex', 'Stop', 'command', command)
     assert _rows(doctor.diagnose(home))['codex.Stop.present']['status'] == 'FAIL'
+
+
+def test_stable_native_launcher_checks_active_release_without_execution(native_home):
+    import hashlib
+    home, db = native_home
+    root = home / '.codex/usage-publisher'
+    launcher = root / 'launch.py'
+    binary = Path(os.environ.get('AI_USAGE_TEST_BINARY', str(doctor.PROJECT_ROOT / 'target/release/ai-usage-dashboard')))
+    payload = binary.read_bytes()
+    digest = hashlib.sha256(payload).hexdigest()
+    release = root / 'releases' / digest / 'ai-usage-dashboard'
+    launcher.write_bytes(payload)
+    launcher.chmod(0o700)
+    if not release.exists():
+        release.parent.mkdir(parents=True)
+        release.write_bytes(payload)
+        release.chmod(0o700)
+    _change_hook(home, 'codex', 'Stop', 'command', shlex.join([str(launcher), 'codex-hook', '--db', str(db), '--deadline-seconds', '25']))
+    rows = _rows(doctor.diagnose(home))
+    assert rows['codex.Stop.present']['status'] == 'OK'
+    assert rows['codex.Stop.release']['status'] == 'OK'
+    release.write_bytes(b'tampered')
+    assert _rows(doctor.diagnose(home))['codex.Stop.release']['status'] == 'FAIL'
+    release.write_bytes(payload)
+    outside = home / 'outside-release'
+    release.parent.rename(outside)
+    release.parent.symlink_to(outside)
+    assert _rows(doctor.diagnose(home))['codex.Stop.release']['status'] == 'FAIL'
