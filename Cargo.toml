@@ -1,0 +1,32 @@
+[package]
+name = "ai-usage-dashboard"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "native/lib.rs"
+
+[[bin]]
+name = "ai-usage-dashboard"
+path = "native/main.rs"
+
+[features]
+benchmark-clock = []
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "time", "signal", "sync"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+chrono = "0.4"
+chrono-tz = "0.10"
+sha2 = "0.10"
+regex = "1"
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = "debuginfo"
+overflow-checks = true

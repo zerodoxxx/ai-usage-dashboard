@@ -5,14 +5,12 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from native_support import NativeDashboard
 from pathlib import Path
 
 import pytest
 
-from src.parsers import aggregator
-from src.parsers.contracts import CostEstimate, TokenUsage, UsageEvent, UsageSession
-from src.usage_store import write_usage_sessions
 
 
 NODE_HARNESS = r"""
@@ -1324,58 +1322,36 @@ def test_spend_drivers_label_vanished_and_current_shared_models() -> None:
     _run_dashboard_harness("sharedSpendDrivers")
 
 
-def _write_daily_usage(tool: str, model: str, day: str, tokens: int) -> None:
-    timestamp = datetime.fromisoformat(f"{day}T12:00:00+00:00")
-    usage = TokenUsage(input_tokens=tokens, total_tokens=tokens)
-    session_id = f"{day}-{tool}-{model}"
-    write_usage_sessions(tool, [UsageSession(
-        id=session_id,
-        tool=tool,
-        model=model,
-        created_at=timestamp,
-        activity_at=timestamp,
-        usage=usage,
-        call_count=1,
-        events=[UsageEvent(
-            timestamp=timestamp, model=model, usage=usage, event_id=session_id,
-            cost=CostEstimate(reported_usd=tokens / 100, source="reported"),
-        )],
-    )])
-
-
-@pytest.fixture
-def fixed_usage_clock(monkeypatch):
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            current = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
-            return current.astimezone(tz) if tz is not None else current.replace(tzinfo=None)
-
-    monkeypatch.setattr(aggregator, "datetime", Clock)
-    monkeypatch.setenv("AI_USAGE_TIMEZONE", "UTC")
-
-
-def test_linked_tool_focus_shows_shared_and_single_tool_usage(fixed_usage_clock) -> None:
-    day = "2026-09-30"
-    _write_daily_usage("claude-code", "claude-sonnet-5-5", day, 20)
-    _write_daily_usage("antigravity", "claude-sonnet-5-5", day, 100)
-    _write_daily_usage("claude-code", "claude-haiku-4-5", day, 30)
-    _write_daily_usage("codex", "gpt-6-luna", day, 200)
-
-    payload = aggregator.get_tool_usage(include_sessions=False)
+def test_linked_tool_focus_shows_shared_and_single_tool_usage(tmp_path: Path) -> None:
+    day = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+    fixture = NativeDashboard(tmp_path)
+    for tool, model, tokens in [
+        ("claude-code", "claude-sonnet-5-5", 20),
+        ("antigravity", "claude-sonnet-5-5", 100),
+        ("claude-code", "claude-haiku-4-5", 30),
+        ("codex", "gpt-6-luna", 200),
+    ]:
+        fixture.add(tool, model, day, tokens, reported=tokens / 100)
+    with fixture as server:
+        payload = server.get("/api/usage", view="summary", time_range="30d")
     _run_dashboard_harness("toolDailyFocus", {
         "payload": payload, "dailyDate": day, "expectedDaily": [50, 2, 0.5],
         "heatmapDate": day, "expectedHeatmap": [50, 2, 0.5], "checkModel": True,
     })
 
 
-def test_linked_tool_heatmap_uses_history_outside_selected_range(fixed_usage_clock) -> None:
-    historical, recent = "2026-09-20", "2026-09-30"
-    _write_daily_usage("claude-code", "claude-sonnet-5-5", historical, 20)
-    _write_daily_usage("antigravity", "claude-sonnet-5-5", historical, 100)
-    _write_daily_usage("claude-code", "claude-sonnet-5-5", recent, 10)
-
-    payload = aggregator.get_tool_usage(time_range="7d", include_sessions=False)
+def test_linked_tool_heatmap_uses_history_outside_selected_range(tmp_path: Path) -> None:
+    now = datetime.now(timezone.utc).date()
+    historical, recent = (now - timedelta(days=11)).isoformat(), (now - timedelta(days=1)).isoformat()
+    fixture = NativeDashboard(tmp_path)
+    for tool, day, tokens in [
+        ("claude-code", historical, 20),
+        ("antigravity", historical, 100),
+        ("claude-code", recent, 10),
+    ]:
+        fixture.add(tool, "claude-sonnet-5-5", day, tokens, reported=tokens / 100)
+    with fixture as server:
+        payload = server.get("/api/usage", view="summary", time_range="7d")
     assert [model["tool"] for model in payload["models"]] == ["claude-code"]
     _run_dashboard_harness("toolDailyFocus", {
         "payload": payload, "dailyDate": recent, "expectedDaily": [10, 1, 0.1],

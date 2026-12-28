@@ -18,7 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.usage_store import resolve_db_path
+from scripts.maintenance_store import resolve_db_path
 
 _BACKUP_NAME = re.compile(r"usage-\d{8}T\d{6}\.\d{6}Z\.db\Z")
 

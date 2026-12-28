@@ -1,10 +1,10 @@
 # Shared usage database
 
-The dashboard's only usage source is `~/.local/share/ai-usage/usage.db`. Set `AI_USAGE_DB_PATH` to override it; writers also accept `--db`. Writers, including the background T3 Code Antigravity importer, create directories and ensure the schema. They also refresh the summary view definitions when those have drifted, without changing `PRAGMA user_version`. Dashboard requests read the shared database only.
+The dashboard's only usage source is `~/.local/share/ai-usage/usage.db`. Set `AI_USAGE_DB_PATH` to override it; writers also accept `--db`. Native writers can initialize an empty database. They reject unversioned legacy tables and unknown schema versions. The optional T3 importer is a writer. Dashboard requests read the shared database only.
 
 ## Schema
 
-`src/usage_store.py` maintains schema version 1 in `PRAGMA user_version`. This schema version is separate from the per-row token semantics version.
+`native/writer/schema.sql` defines the schema. The writer records version 1 in `PRAGMA user_version`. This schema version is separate from the per-row token semantics version.
 
 | Table or view | Purpose |
 |:--------------|:--------|
@@ -14,7 +14,7 @@ The dashboard's only usage source is `~/.local/share/ai-usage/usage.db`. Set `AI
 | `provider_daily_summary`, `provider_model_summary` | Summaries grouped by provider and day/model |
 | `daily_summary`, `model_summary` | Legacy Antigravity-only views |
 
-Canonical providers are `codex`, `claude-code`, and `antigravity`. Codex IDs are stored as `codex:<native-id>`; Claude IDs as `claude-code:<native-id>`. **AGY session IDs remain raw**, preserving compatibility with the external tracker. Reads return native IDs. Old rows without a provider column are treated only as Antigravity data; schema migration adds defaults without changing counters.
+Canonical providers are `codex`, `claude-code`, and `antigravity`. Codex IDs are stored as `codex:<native-id>`; Claude IDs as `claude-code:<native-id>`. **AGY session IDs remain raw**, preserving compatibility with the external tracker. Reads return native IDs. Old rows without a provider column are treated only as Antigravity data; the reader can inspect these stores but the native writer requires version 1.
 
 Both usage tables retain input, cached input, output, reasoning output, cache writes (including 5-minute and 1-hour splits), and total tokens. Session activity fields support filtering; events preserve missing timestamps through `timestamp_missing`. `metadata_json` uses an allowlist for token provenance, capture revisions, response identities, and safe TPS facts. Transcript bodies, prompts, responses, and tool-output text are not stored.
 
@@ -36,39 +36,32 @@ The **estimated flag is metadata**, not a standalone table column: `metadata_jso
 
 Cost provenance is separate. `cost_usd` retains the compatible payable/estimated amount; `cost_source`, `reported_cost_usd`, `cost_cached_estimate_usd`, `cost_uncached_usd`, `savings_usd`, and `cost_currency` retain the distinctions. A calculated cost remains estimated even when its token counts are reported. Unknown rates remain unpriced.
 
-Events written by the AGY hook (and backfill) carry only the cost known at write time, so model ids whose rates exist only in the LiteLLM index are stored as unpriced with zero cost. The dashboard re-prices from the raw model id every time it reads, so its numbers are right. Raw SQL consumers and the SQL summary views (`provider_daily_summary`, `provider_model_summary`) see the write-time cost fields and understate AGY cost.
+The AGY hook prices using the bundled catalog and local feed cache. A missing rate leaves the usage unpriced. The SQL summaries use the saved cost. The dashboard can reprice estimated usage using newer rates.
 
 ## Writer contract
 
-```python
-from src.usage_store import read_usage_sessions, write_usage_sessions
-
-write_usage_sessions("claude-code", [usage_session])
-sessions = read_usage_sessions("claude-code")
-```
-
-Writes replace full `UsageSession` snapshots and their event lists atomically; they are not token deltas. Replaying a snapshot cannot add the same session twice, and a shorter corrected snapshot removes old tail events. Stable event IDs support deduplication. Codex/Claude capture revisions prevent an older parse from replacing a newer snapshot; Claude additionally claims response ownership to avoid counting copied history twice.
+Writes replace full session snapshots and their event lists atomically; they are not token deltas. Replaying a snapshot cannot add the same session twice, and a shorter corrected snapshot removes old tail events. Stable event IDs support deduplication. Codex/Claude capture revisions prevent an older parse from replacing a newer snapshot; Claude additionally claims response ownership to avoid counting copied history twice.
 
 The first session to record a Claude response ID keeps that response. A resumed transcript can supply a later cumulative usage record for the same ID without moving the response to the resumed session. A newer revision of the winning transcript can also correct a count at the same response timestamp. These updates require transcript revisions on both sides. An unrevisioned legacy session cannot be replaced from a copied fragment.
 
-For AGY the store ranks snapshots by `token_origin`: `agy-conversation-db` above `agy-transcript-json` above none. A lower-ranked snapshot never replaces a higher-ranked one, and a snapshot with fewer calls, or the same number of calls with fewer total tokens, never replaces a real one of the same rank, because agy may prune old conversation databases. Replays are idempotent. To correct an overcounted session, restore a backup or delete its rows and re-run the AGY backfill; see the recovery steps and SQL in [How it works](../HOW_IT_WORKS.md#antigravity-agy).
+For AGY the store ranks snapshots by `token_origin`: `agy-conversation-db` above `agy-transcript-json` above none. A lower-ranked snapshot never replaces a higher-ranked one, and a snapshot with fewer calls, or the same number of calls with fewer total tokens, never replaces a real one of the same rank, because agy may prune old conversation databases. Replays are idempotent. Check an apparent overcount on a private copy before considering [recovery](#backup-and-restore).
 
 Capture state records backfill completion, not hook configuration or approval. Dashboard reads do not require `enabled=1`.
 
 ## Writers and hooks
 
-All three installers deploy frozen, content-addressed releases and pin the interpreter and database path. Reinstall after code or path changes; branch switches do not change a deployed release.
+All three installers deploy frozen, content-addressed executables and pin the database path. Reinstall after code or path changes; branch switches do not change a deployed release.
 
 | Tool | Writer | Hook events | Configuration |
 |:-----|:-------|:------------|:--------------|
-| Codex | `scripts/codex_usage_writer.py` | Synchronous `Stop`, `SubagentStop`, `Interrupt`, and `SessionEnd` | `~/.codex/hooks.json` |
-| Claude Code | `scripts/claude_usage_writer.py` | `Stop`, `SubagentStop`, `SessionEnd`; asynchronous | `~/.claude/settings.json` |
-| AGY CLI, App, and IDE | `scripts/agy_usage_writer.py` | `PostInvocation`, `Stop` | `~/.gemini/config/hooks.json` |
+| Codex | `codex-hook` | Synchronous `Stop`, `SubagentStop`, `Interrupt`, and `SessionEnd` | `~/.codex/hooks.json` |
+| Claude Code | `claude-hook` | `Stop`, `SubagentStop`, `SessionEnd`; asynchronous | `~/.claude/settings.json` |
+| AGY CLI, App, and IDE | `agy-hook` | `PostInvocation`, `Stop` | `~/.gemini/config/hooks.json` |
 
 ```bash
-python scripts/install_codex_usage_hooks.py
-python scripts/install_claude_usage_hooks.py
-python scripts/install_agy_usage_hooks.py
+target/release/ai-usage-dashboard install-hooks codex
+target/release/ai-usage-dashboard install-hooks claude
+target/release/ai-usage-dashboard install-hooks agy
 ```
 
 **Approve the exact Codex definitions through `/hooks` after every install.** Start a fresh Codex session or reopen Desktop before relying on capture. Installers save timestamped backups of changed configuration. AGY's installer replaces the external `agy-token-tracker` entry; other named entries are preserved.
@@ -77,22 +70,22 @@ Codex parses only the hook transcript and matching thread metadata. `SubagentSto
 
 AGY takes token counts from the best source available for each session, in priority order:
 
-1. **Conversation database.** Real per-call usage that agy records in `conversations/<conversationId>.db` under its data directory (table `gen_metadata`, protobuf). Google does not document this schema; the field layout was reverse engineered and verified locally, and it may change between agy releases. Each call gives uncached input, cache-read tokens, output tokens (with the thinking subset), and the model that ran. Snapshots carry `estimated: false`, `token_source: "reported"`, and `token_origin: "agy-conversation-db"`. If more than 5% of a conversation database's non-empty rows fail to decode (a sign the undocumented schema changed), the database is treated as unrecognised and the session falls to the next tier instead of storing partial numbers as recorded. agy's databases are opened read-only and never modified; reading through a live write-ahead log may update agy's own shared-memory index, which holds no durable data. The call count is the number of real model calls, one per `gen_metadata` row with non-zero usage. Events carry the per-call model id as recorded (for example `gemini-3.8-flash`), and a session that used several models is labelled `mixed`. Routing variants such as `gemini-3.7-flash-tiered` are priced through explicit aliases in `src/litellm_pricing.py`. The aliases assume a variant has the same per-token rates as its base model. That is an inference: Google does not publish them, and a "tiered" variant may in reality be priced differently. Unknown ids stay unpriced.
+1. **Conversation database.** Real per-call usage that agy records in `conversations/<conversationId>.db` under its data directory (table `gen_metadata`, protobuf). Google does not document this schema; the field layout was reverse engineered and verified locally, and it may change between agy releases. Each call gives uncached input, cache-read tokens, output tokens (with the thinking subset), and the model that ran. Snapshots carry `estimated: false`, `token_source: "reported"`, and `token_origin: "agy-conversation-db"`. If more than 5% of a conversation database's non-empty rows fail to decode (a sign the undocumented schema changed), the database is treated as unrecognised and the session falls to the next tier instead of storing partial numbers as recorded. agy's databases are opened read-only and never modified; reading through a live write-ahead log may update agy's own shared-memory index, which holds no durable data. The call count is the number of real model calls, one per `gen_metadata` row with non-zero usage. Events carry the per-call model id as recorded (for example `gemini-3.8-flash`), and a session that used several models is labelled `mixed`. Routing variants such as `gemini-3.7-flash-tiered` are priced through explicit aliases in `native/pricing/feed.rs`. The aliases assume a variant has the same per-token rates as its base model. That is an inference: Google does not publish them, and a "tiered" variant may in reality be priced differently. Unknown ids stay unpriced.
 2. **Transcript JSON.** Plain JSON keys `input_tokens` (uncached input only; cached reads are the separate `cache_read_tokens`), `cache_read_tokens`, and `output_tokens` on each `PLANNER_RESPONSE` line of `brain/<id>/.system_generated/logs/transcript.jsonl`. Each line holds that call's own counts, not running totals. They exist only for sessions started on or after 2026-10-03 and are used only when every such line has them (all or nothing). Reasoning tokens are unknown and stored as 0. Snapshots carry `estimated: false`, `token_source: "reported"`, and `token_origin: "agy-transcript-json"`.
-3. **Estimate.** Used only when neither real source exists. The writer estimates tokens from transcript text with `tiktoken` when available, otherwise a regex/character fallback. It treats a flat 45% of accumulated context as cached after the first call, and single-turn sessions get 0% cached. It still counts every model-source transcript line as a call, so its call counts run high. Snapshots carry `estimated: true` and no `token_origin`.
+3. **Estimate.** If both recorded sources are missing, the standalone writer estimates tokens from transcript text using a regex with a character-count fallback. Estimates are labeled in the dashboard.
 
 All three tiers use zero additive cache writes. The AGY hook emits `{}` and nonfatal diagnostics.
 
 ```bash
-python scripts/codex_usage_writer.py --backfill
-python scripts/claude_usage_writer.py --backfill
-python scripts/agy_usage_writer.py --backfill
-python scripts/codex_usage_writer.py --status
-python scripts/claude_usage_writer.py --status
-python scripts/agy_usage_writer.py --status
+target/release/ai-usage-dashboard codex-hook --backfill
+target/release/ai-usage-dashboard claude-hook --backfill
+target/release/ai-usage-dashboard agy-hook --backfill
+target/release/ai-usage-dashboard codex-hook --status
+target/release/ai-usage-dashboard claude-hook --status
+target/release/ai-usage-dashboard agy-hook --status
 ```
 
-Codex `--backfill` imports history once. Use `python scripts/codex_usage_writer.py --refresh-history` to re-import retained rollouts after a parser update. Claude and AGY backfills can be repeated. The AGY backfill re-imports every conversation, conversation databases first and then transcript-only sessions, and is idempotent. Take a backup with `scripts/backup_usage_db.py` before refreshing the store. Claude's `--no-enable-capture` suppresses its backfill flag. Status commands report database counts/state, not hook approval. Use `--codex-dir`, `--claude-dir`, or `--agy-dir` on the corresponding writer for alternate history roots.
+Codex `--backfill` imports history once. Use `target/release/ai-usage-dashboard codex-hook --refresh-history` to re-import retained rollouts after a parser update. Claude and AGY backfills can be repeated. The AGY backfill re-imports every conversation, conversation databases first and then transcript-only sessions, and is idempotent. Take a backup with `scripts/backup_usage_db.py` before refreshing the store. Claude's `--no-enable-capture` suppresses its backfill flag. Status commands report database counts/state, not hook approval. Use `--codex-dir`, `--claude-dir`, or `--agy-dir` on the corresponding writer for alternate history roots.
 
 ## Concurrency
 
@@ -124,7 +117,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import shutil
 import sqlite3
-from src.usage_store import resolve_db_path
+from scripts.maintenance_store import resolve_db_path
 
 db = resolve_db_path().expanduser().resolve()
 backups = sorted((db.parent / "backups").glob("usage-*.db"))
@@ -170,4 +163,4 @@ python scripts/migrate_usage_db.py --force
 
 `--force` first backs up the target to a timestamped `.bak` beside it, then replaces it. This removes target-only rows from the active database. If you already backfilled all tools, do not treat migration as an additive import. `--source` and `--target` can instead select a separate destination for inspection.
 
-After selecting the active database path, re-run all three hook installers, approve Codex definitions with `/hooks`, and run doctor. Backfill any remaining local history into the migrated store as needed; Codex still skips backfill if the copied store already marks capture enabled.
+Check the copied schema version before changing your hooks. A path migration leaves the original schema intact. For an old unversioned store, retain the original and use a separate version 1 database for new captures until the legacy copy has been upgraded. When changing to a version 1 path, reinstall the selected hooks, approve changed Codex definitions with `/hooks`, and run doctor. Backfill any remaining local history into the migrated store as needed; Codex still skips backfill if the copied store already marks capture enabled.

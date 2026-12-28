@@ -65,3 +65,90 @@ def test_correction_accepts_any_provider_and_only_changes_selected_event():
         assert db.execute('SELECT id, input_tokens, total_tokens FROM token_events ORDER BY id').fetchall() == [
             (1, 3, 5), (2, 6, 9), (3, 7, 11), (4, 7, 11),
         ]
+
+
+def native_benchmark_store(tmp_path):
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    db = tmp_path / 'usage.db'
+    with sqlite3.connect(db) as conn:
+        conn.executescript((root / 'native/writer/schema.sql').read_text())
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute("""INSERT INTO sessions
+            (session_id, timestamp, date, model, provider, cache_write_mode,
+             input_tokens, output_tokens, total_tokens, call_count, updated_at, activity_at)
+             VALUES ('codex:test', ?, ?, 'gpt-5.5', 'codex', 'additive', 100, 20, 120, 1, ?, ?)""",
+            (now, now[:10], now, now))
+        conn.execute("""INSERT INTO token_events
+            (session_id, step_index, timestamp, model, provider, cache_write_mode,
+             input_tokens, output_tokens, total_tokens, event_id)
+             VALUES ('codex:test', 0, ?, 'gpt-5.5', 'codex', 'additive', 100, 20, 120, 'resp_test')""",
+            (now,))
+    return db
+
+
+def test_native_benchmark_runs_without_a_python_backend(tmp_path):
+    """The normal mode exercises a private copy through the Rust HTTP boundary."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    binary = Path(os.environ.get('AI_USAGE_TEST_BINARY', root / 'target/release/ai-usage-dashboard')).resolve()
+    assert binary.is_file(), 'build the native binary before running this test'
+    db = native_benchmark_store(tmp_path)
+    before = db.read_bytes()
+    result = subprocess.run(
+        [sys.executable, str(root / 'scripts/benchmark_native.py'), '--db', str(db),
+         '--binary', str(binary), '--pairs', '1'],
+        cwd=tmp_path, env={**os.environ, 'AI_USAGE_TIMEZONE': 'UTC'}, capture_output=True, text=True, timeout=80,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'candidate' in result.stdout and 'corrected' in result.stdout
+    assert db.read_bytes() == before
+
+
+def test_benchmark_baseline_must_be_explicit(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, str(root / 'scripts/benchmark_native.py'), '--baseline-dir', str(tmp_path)],
+        env={**os.environ}, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode != 0
+    assert 'baseline' in result.stderr.lower()
+
+
+
+def test_explicit_legacy_baseline_runs_from_its_directory(tmp_path):
+    """Run two real HTTP processes using a synthetic baseline executable."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    binary = Path(os.environ.get('AI_USAGE_TEST_BINARY', root / 'target/release/ai-usage-dashboard')).resolve()
+    db = native_benchmark_store(tmp_path)
+    before = db.read_bytes()
+    baseline = tmp_path / 'explicit-baseline'
+    (baseline / 'src').mkdir(parents=True)
+    (baseline / 'src/app.py').touch()
+    (baseline / 'run.py').write_text(
+        "import os, sys\nos.execv(" + repr(str(binary)) + ", [" + repr(str(binary)) +
+        ", *sys.argv[1:]])\n", encoding='utf-8',
+    )
+    result = subprocess.run(
+        [sys.executable, str(root / 'scripts/benchmark_native.py'), '--db', str(db),
+         '--binary', str(binary), '--baseline-dir', str(baseline), '--pairs', '1'],
+        cwd=tmp_path, env={**os.environ, 'AI_USAGE_TIMEZONE': 'UTC'}, capture_output=True, text=True, timeout=80,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'cumulative mismatches: 0' in result.stdout
+    assert '(Python / candidate)' in result.stdout
+    assert db.read_bytes() == before

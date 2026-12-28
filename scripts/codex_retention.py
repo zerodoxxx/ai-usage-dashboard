@@ -29,7 +29,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts.backup_usage_db import BackupError, backup_usage_db
-from src.usage_store import LEGACY_DB_RELATIVE_PATH, read_usage_sessions, resolve_db_path
+from scripts.maintenance_store import LEGACY_DB_RELATIVE_PATH, read_usage_sessions, resolve_db_path
 
 DEFAULT_DAYS = 15
 SAFE_CODEX_VERSION = "0.159.2"

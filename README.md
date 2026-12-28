@@ -1,6 +1,6 @@
 # AI usage and cost dashboard
 
-A local dashboard that prices your Codex, Claude Code, and Antigravity usage at pay-as-you-go API rates.
+A local Rust and SQLite dashboard that prices your Codex, Claude Code, and Antigravity usage at pay-as-you-go API rates.
 
 - Hooks, history backfills, and a T3 Code importer write token counts into one SQLite file on your machine.
 - The dashboard reads that file and estimates costs from locally available pricing: a bundled catalog and a cached LiteLLM rate list. AGY capture uses this local data without fetching rates.
@@ -77,7 +77,7 @@ Antigravity records time to first token directly. Codex reports it once per turn
 - A model without a known rate gets an `unpriced` tag instead of a guessed price, and the dashboard marks totals that include it as partial.
 - The Model Simulator's default capability assessment uses bundled [Artificial Analysis](https://artificialanalysis.ai/) chart data and selectable effort assumptions without a key. With capability adjustments turned off, the cost-only simulator uses Medium effort for Gemini Neon and GPT Astra and High for other models, regardless of recorded effort. If either required benchmark is missing or ambiguous, it estimates using observed tokens and target model rates. Set up an optional key for cost-only estimates using the [setup guide](docs/SETUP.md#optional-model-simulator-setup).
 - SQL summaries sum the costs stored with usage rows; those stored costs may differ from dashboard totals when aggregation reprices usage.
-- Some standalone Antigravity sessions have no recorded token counts. For those, the writer estimates tokens from transcript text with `tiktoken`, or with a regex count if `tiktoken` is not installed.
+- Some standalone Antigravity sessions have no recorded token counts. For those, the writer estimates tokens from transcript text using a regex and character-count fallback.
 - Estimated rows carry an `est.` tag. Totals that combine estimated and reported counts show `mixed`.
 - Insights shows the estimated-token share and any tokens with unknown provenance. This is about token counts; whether costs are estimated or unavailable is tracked separately.
 - Token provenance is recorded at session level, with finer event-level provenance where available.
@@ -85,16 +85,18 @@ Antigravity records time to first token directly. Codex reports it once per turn
 
 ## Quick start
 
-Use Python 3.12 or newer and run these from the repository root.
+Use a current stable Rust toolchain with Cargo and a C compiler for bundled SQLite. On macOS, install the Xcode command line tools if needed. Run these commands from the checkout.
 
 ```bash
 ./setup.sh
-./launch.sh
+./launch_background.sh
 ```
 
-Setup creates a local `.venv`, installs the required packages, and offers to configure the Model Simulator with a free Artificial Analysis API key. It also asks separately whether to install hooks and import local history for Codex, Claude Code, and AGY. Each choice defaults to no.
+Setup builds the executable and asks separately about an optional simulator key, capture hooks and history imports. Each prompt defaults to no. For a foreground session use `./launch.sh`. Both launchers build automatically when the executable is missing. Rebuild after pulling changes with `./launch_background.sh --restart --setup`.
 
-When Codex hook definitions change (including first install and old-to-new migration), review and approve the exact definitions via `/hooks` in Codex, then start a fresh session or reopen Codex Desktop. One-time trust covers future installed updates to the fixed `~/.codex/usage-publisher/launch.py` launcher unless the hook definitions themselves change. On macOS, `./launch_background.sh` starts the dashboard in the background.
+**Upgrading an existing dashboard?** Run `./launch_background.sh --restart` to replace the previous server. Rust reads your existing version 1 SQLite file directly. No migration, backfill or hook reinstall is required. Your existing capture hooks can keep using their frozen releases. Keep any interpreter they reference until you replace those hooks.
+
+New hooks use the Rust executable. Review changed Codex commands in `/hooks` and start a fresh session or reopen Codex Desktop. The [setup guide](docs/SETUP.md) explains how to preview hook changes and check capture.
 
 The dashboard runs at http://127.0.0.1:8765.
 

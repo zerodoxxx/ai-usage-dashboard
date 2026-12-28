@@ -88,11 +88,19 @@ managed_process() {
   [[ "$RUNNING_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
 
   PROCESS_STARTING=false
+  RUNNING_BACKEND=""
   case "$command" in
+    "$APP_DIR/bin/ai-usage-dashboard --port $RUNNING_PORT --no-reload")
+      cwd_fields="$(lsof -a -p "$RUNNING_PID" -d cwd -Fn 2>/dev/null)" || return 1
+      [[ "$cwd_fields" == *$'\n'"n$APP_DIR"$'\n'* || "$cwd_fields" == *$'\n'"n$APP_DIR" ]] || return 1
+      RUNNING_BACKEND=rust
+      return 0
+      ;;
     *"/envs/ai-usage-dashboard/bin/python run.py --port $RUNNING_PORT --no-reload"|\
     *"/Resources/Python.app/Contents/MacOS/Python run.py --port $RUNNING_PORT --no-reload"|\
     "$APP_DIR/.venv/bin/python run.py --port $RUNNING_PORT --no-reload"|\
     "$SCRIPT_DIR/.venv/bin/python run.py --port $RUNNING_PORT --no-reload")
+      RUNNING_BACKEND=python
       cwd_fields="$(lsof -a -p "$RUNNING_PID" -d cwd -Fn 2>/dev/null)" || return 1
       # Dashboards started by older launchers run from the checkout instead of the copy.
       for dir in "$APP_DIR" "$SCRIPT_DIR"; do
@@ -160,9 +168,34 @@ cleanup_owned_markers() {
 sync_app() {
   [[ "$SCRIPT_DIR" == "$APP_DIR" ]] && return 0
   mkdir -p "$APP_DIR"
-  rsync -a --delete --exclude=/.git --exclude=/.worktrees --exclude=/.claude --exclude=/.omc \
-    --exclude=/.pytest_cache --exclude=/.ruff_cache --exclude=/test --exclude=/tmp --exclude=__pycache__ \
-    --exclude=node_modules --exclude=.env --exclude='*.db' --exclude='*.db-*' "$SCRIPT_DIR/" "$APP_DIR/"
+  cp -p "$SCRIPT_DIR/launch.sh" "$APP_DIR/launch.sh"
+}
+
+prepare_native_binary() {
+  NATIVE_SOURCE="$SCRIPT_DIR/target/release/ai-usage-dashboard"
+  if [[ "$SCRIPT_DIR" == "$APP_DIR" ]]; then
+    NATIVE_SOURCE="$APP_DIR/bin/ai-usage-dashboard"
+  fi
+  if $FORCE_SETUP || [[ ! -x "$NATIVE_SOURCE" ]]; then
+    if [[ "$SCRIPT_DIR" == "$APP_DIR" ]]; then
+      echo "Native dashboard executable is missing. Start from the source checkout." >&2
+      return 1
+    fi
+    "$SCRIPT_DIR/scripts/build_native.sh" || return 1
+    FORCE_SETUP=false
+  fi
+  [[ -x "$NATIVE_SOURCE" ]] || { echo "Native dashboard build did not produce an executable." >&2; return 1; }
+}
+
+stage_native_binary() {
+  [[ "$SCRIPT_DIR" != "$APP_DIR" ]] || return 0
+  local staged
+  mkdir -p "$APP_DIR/bin"
+  staged="$(mktemp "$APP_DIR/bin/.ai-usage-dashboard.XXXXXX")"
+  if ! cp -p "$NATIVE_SOURCE" "$staged" || ! mv -f "$staged" "$APP_DIR/bin/ai-usage-dashboard"; then
+    rm -f "$staged"
+    return 1
+  fi
 }
 
 ensure_runner_app() {
@@ -263,12 +296,17 @@ if managed_process; then
         echo "Port $PORT is already in use by another process." >&2
         exit 1
       fi
+      prepare_native_binary
       stop_dashboard
       ;;
     start|status)
       if healthy "$RUNNING_PID" "$RUNNING_PORT"; then
         show_running "$RUNNING_PID" "$RUNNING_PORT"
         if [[ "$ACTION" == start ]]; then
+          if [[ "$RUNNING_BACKEND" == python ]]; then
+            echo "Use --restart to replace the running legacy dashboard with the native dashboard." >&2
+            exit 1
+          fi
           if $FORCE_SETUP || [[ -n "$PORT" && "$PORT" != "$RUNNING_PORT" ]]; then
             echo "Use --restart to apply setup or change the running dashboard's port." >&2
             exit 1
@@ -289,6 +327,7 @@ else
 fi
 
 PORT="${PORT:-8765}"
+prepare_native_binary
 if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t >/dev/null 2>&1; then
   echo "Port $PORT is already in use by another process." >&2
   exit 1
@@ -308,16 +347,16 @@ if ! $OPEN_BROWSER; then
 fi
 
 launch_args=(--port "$PORT" --no-browser)
-if $FORCE_SETUP; then
-  launch_args+=(--setup)
-fi
-
 : > "$LOG_FILE"
 echo "Starting dashboard in the background..."
 echo "Logs: $LOG_FILE"
 
 if ! sync_app >>"$LOG_FILE" 2>&1; then
   echo "Could not copy the dashboard to $APP_DIR. See $LOG_FILE" >&2
+  exit 1
+fi
+if ! stage_native_binary >>"$LOG_FILE" 2>&1; then
+  echo "Could not stage the native dashboard executable. See $LOG_FILE" >&2
   exit 1
 fi
 ensure_runner_app
@@ -368,8 +407,7 @@ shopt -s execfail
 exec nice -n "$nice_level" "$launch_script" "$@"
 '
 
-# LaunchServices inherits open's environment unless cleared; pass only what launch.sh and run.py read.
-export DASHBOARD_SOURCE_ROOT="$APP_DIR"
+# LaunchServices inherits open's environment unless cleared; pass only dashboard settings.
 open_env=(/usr/bin/env -i)
 while IFS= read -r name; do
   if [[ -n "${!name+set}" ]]; then

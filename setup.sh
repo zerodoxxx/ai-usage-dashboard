@@ -3,10 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 cd "$SCRIPT_DIR"
-DASHBOARD_LOCAL_ONLY=true
-DASHBOARD_SOURCE_ROOT="$SCRIPT_DIR"
-source "$SCRIPT_DIR/scripts/dashboard_env.sh"
-prepare_dashboard_environment true
+"$SCRIPT_DIR/scripts/build_native.sh"
+NATIVE="$SCRIPT_DIR/target/release/ai-usage-dashboard"
 
 ask_yes_no() {
   local answer
@@ -28,32 +26,32 @@ echo
 echo "Are you planning to use the model routing simulator? It can help you understand how your spends would change specific to your usage if you were to switch from one model to another."
 echo "A free Artificial Analysis (AA) API key is sufficient for task-based estimates. Without a key, the simulator uses token-pricing estimates."
 if ask_yes_no "Configure the simulator key?"; then
-  "$PYTHON" scripts/configure_artificial_analysis.py
+  "$NATIVE" configure-aa
 fi
 
 echo
 echo "Hook installation changes the configuration of each selected tool."
 if ask_yes_no "Install Codex usage hooks?"; then
-  "$PYTHON" scripts/install_codex_usage_hooks.py
+  "$NATIVE" install-hooks codex
 fi
 if ask_yes_no "Install Claude Code usage hooks?"; then
-  "$PYTHON" scripts/install_claude_usage_hooks.py
+  "$NATIVE" install-hooks claude
 fi
 echo "AGY hook installation replaces the agy-token-tracker entry and saves a timestamped configuration backup."
 if ask_yes_no "Install AGY usage hooks?"; then
-  "$PYTHON" scripts/install_agy_usage_hooks.py
+  "$NATIVE" install-hooks agy
 fi
 
 echo
 echo "You can import local usage history for each tool."
 if ask_yes_no "Import Codex history?"; then
-  "$PYTHON" scripts/codex_usage_writer.py --backfill
+  "$NATIVE" codex-hook --backfill
 fi
 if ask_yes_no "Import Claude Code history?"; then
-  "$PYTHON" scripts/claude_usage_writer.py --backfill
+  "$NATIVE" claude-hook --backfill
 fi
 if ask_yes_no "Import AGY history?"; then
-  "$PYTHON" scripts/agy_usage_writer.py --backfill
+  "$NATIVE" agy-hook --backfill
 fi
 
 echo

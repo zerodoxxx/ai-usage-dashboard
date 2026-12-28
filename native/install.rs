@@ -1,0 +1,989 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use chrono::Utc;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Provider {
+    Codex,
+    Claude,
+    Agy,
+}
+
+impl Provider {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "codex" => Ok(Self::Codex),
+            "claude" | "claude-code" => Ok(Self::Claude),
+            "agy" | "antigravity" => Ok(Self::Agy),
+            _ => Err(format!("Unknown hook provider {s:?}")),
+        }
+    }
+    fn subcommand(self) -> &'static str {
+        match self {
+            Self::Codex => "codex-hook",
+            Self::Claude => "claude-hook",
+            Self::Agy => "agy-hook",
+        }
+    }
+    fn events(self) -> &'static [&'static str] {
+        match self {
+            Self::Codex => &["Stop", "SubagentStop", "Interrupt", "SessionEnd"],
+            Self::Claude => &["Stop", "SubagentStop", "SessionEnd"],
+            Self::Agy => &["PostInvocation", "Stop"],
+        }
+    }
+    fn legacy(self) -> &'static str {
+        match self {
+            Self::Codex => "codex_usage_writer.py",
+            Self::Claude => "claude_usage_writer.py",
+            Self::Agy => "agy_usage_writer.py",
+        }
+    }
+    fn config(self, home: &Path) -> PathBuf {
+        match self {
+            Self::Codex => home.join("hooks.json"),
+            Self::Claude => home.join("settings.json"),
+            Self::Agy => home.join("config/hooks.json"),
+        }
+    }
+    fn home_flag(self) -> &'static str {
+        match self {
+            Self::Codex => "--codex-home",
+            Self::Claude => "--claude-home",
+            Self::Agy => "--gemini-home",
+        }
+    }
+    fn default_home(self) -> PathBuf {
+        let host = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        match self {
+            Self::Codex => std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| host.join(".codex")),
+            Self::Claude => std::env::var_os("CLAUDE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| host.join(".claude")),
+            Self::Agy => std::env::var_os("GEMINI_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| host.join(".gemini")),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Options {
+    home: PathBuf,
+    database: PathBuf,
+    dry_run: bool,
+    uninstall: bool,
+}
+
+fn absolute(p: PathBuf) -> Result<PathBuf, String> {
+    let p = if p == Path::new("~") {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or("HOME is not set")?
+    } else if let Some(t) = p.to_str().and_then(|s| s.strip_prefix("~/")) {
+        PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?).join(t)
+    } else {
+        p
+    };
+    let p = if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir().map_err(|e| e.to_string())?.join(p)
+    };
+    // Normalise dot components without following the final symlink.
+    let mut result = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                result.pop();
+            }
+            other => result.push(other.as_os_str()),
+        }
+    }
+    Ok(result)
+}
+
+fn options(provider: Provider, args: &[String]) -> Result<Options, String> {
+    let default_db = std::env::var_os("AI_USAGE_DB_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                .join(".local/share/ai-usage/usage.db")
+        });
+    let mut result = Options {
+        home: provider.default_home(),
+        database: default_db,
+        dry_run: false,
+        uninstall: false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dry-run" => result.dry_run = true,
+            "--uninstall" => result.uninstall = true,
+            flag if flag == provider.home_flag() || flag == "--db" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| format!("Missing value for {flag}"))?;
+                if value.is_empty() {
+                    return Err(format!("Empty value for {flag}"));
+                }
+                if flag == "--db" {
+                    result.database = PathBuf::from(value);
+                } else {
+                    result.home = PathBuf::from(value);
+                }
+            }
+            flag => return Err(format!("Unknown option {flag:?}")),
+        }
+        i += 1;
+    }
+    result.home = absolute(result.home)?;
+    result.database = absolute(result.database)?;
+    Ok(result)
+}
+
+fn read_document(path: &Path) -> Result<(Value, Option<Vec<u8>>), String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((json!({}), None)),
+        Err(e) => Err(format!("Cannot inspect {}: {e}", path.display())),
+        Ok(meta) if !meta.file_type().is_file() => Err(format!(
+            "Refusing non-regular configuration file {}",
+            path.display()
+        )),
+        Ok(_) => {
+            let raw = fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+            let data: Value = serde_json::from_slice(&raw)
+                .map_err(|e| format!("Invalid configuration {}: {e}", path.display()))?;
+            if !data.is_object() {
+                return Err(format!(
+                    "Configuration must be an object: {}",
+                    path.display()
+                ));
+            }
+            Ok((data, Some(raw)))
+        }
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b))
+    {
+        return s.to_owned();
+    }
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+fn shell_words(s: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut part = String::new();
+    let mut state = 0;
+    let mut active = false;
+    let mut iter = s.chars();
+    while let Some(c) = iter.next() {
+        match state {
+            0 => match c {
+                '\'' => {
+                    state = 1;
+                    active = true
+                }
+                '"' => {
+                    state = 2;
+                    active = true
+                }
+                '\\' => {
+                    part.push(iter.next()?);
+                    active = true
+                }
+                '\n' | '\r' => return None,
+                c if c.is_whitespace() => {
+                    if active {
+                        out.push(std::mem::take(&mut part));
+                        active = false
+                    }
+                }
+                ';' | '|' | '&' | '<' | '>' | '\x60' | '$' => return None,
+                _ => {
+                    part.push(c);
+                    active = true
+                }
+            },
+            1 => {
+                if c == '\'' {
+                    state = 0
+                } else {
+                    part.push(c)
+                }
+            }
+            2 => match c {
+                '"' => state = 0,
+                '\\' => part.push(iter.next()?),
+                '\x60' | '$' => return None,
+                _ => part.push(c),
+            },
+            _ => unreachable!(),
+        }
+    }
+    if state != 0 {
+        return None;
+    }
+    if active {
+        out.push(part)
+    }
+    Some(out)
+}
+
+fn managed(handler: &Value, p: Provider, install: &Path) -> bool {
+    let Some(command) = handler.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(words) = shell_words(command) else {
+        return false;
+    };
+    let mut index = 0;
+    if words.first().is_some_and(|word| word == "env") {
+        index += 1;
+    }
+    while words.get(index).is_some_and(|word| {
+        let Some((key, _)) = word.split_once('=') else {
+            return false;
+        };
+        !key.is_empty()
+            && key
+                .chars()
+                .enumerate()
+                .all(|(i, c)| c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
+    }) {
+        index += 1;
+    }
+    let Some(exec) = words.get(index) else {
+        return false;
+    };
+    let path = Path::new(exec);
+    if path.is_absolute() {
+        let Ok(normalized) = absolute(path.to_path_buf()) else {
+            return false;
+        };
+        if normalized.starts_with(install)
+            && normalized.file_name().and_then(|v| v.to_str()) == Some("ai-usage-dashboard")
+            && words.get(index + 1).is_some_and(|v| v == p.subcommand())
+            && normalized.parent().and_then(Path::parent)
+                == Some(install.join("releases").as_path())
+        {
+            return true;
+        }
+    }
+    let python_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if !python_name.to_ascii_lowercase().starts_with("python") {
+        return false;
+    }
+    let Some(script) = words.get(index + 1) else {
+        return false;
+    };
+    let raw = Path::new(script);
+    if !raw.is_absolute() {
+        return false;
+    }
+    let Ok(candidate) = absolute(raw.to_path_buf()) else {
+        return false;
+    };
+    if !candidate.starts_with(install) {
+        return false;
+    }
+    (p == Provider::Codex && candidate == install.join("launch.py"))
+        || (candidate.file_name().and_then(|v| v.to_str()) == Some(p.legacy())
+            && candidate
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|v| v.to_str())
+                == Some("scripts"))
+}
+
+fn handler(command: &str, p: Provider, event: &str) -> Value {
+    match p {
+        Provider::Codex => {
+            let short = matches!(event, "Interrupt" | "SessionEnd");
+            json!({"type":"command","command":format!("{command} --deadline-seconds {}",if short{"2.5"}else{"25"}),"timeout":if short{3}else{30},"async":false})
+        }
+        Provider::Claude => json!({"type":"command","command":command,"timeout":30,"async":true}),
+        Provider::Agy => json!({"type":"command","command":command}),
+    }
+}
+
+fn merge_nested(
+    existing: &Value,
+    p: Provider,
+    install: &Path,
+    command: Option<&str>,
+) -> Result<Value, String> {
+    let mut doc = existing.clone();
+    let root = doc
+        .as_object_mut()
+        .ok_or("Configuration must be an object")?;
+    if !root.contains_key("hooks") && command.is_none() {
+        return Ok(doc);
+    }
+    let hooks = root
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or("Existing hooks value must be an object")?;
+    for event in p.events() {
+        let groups = hooks
+            .get(*event)
+            .map(|v| {
+                v.as_array()
+                    .cloned()
+                    .ok_or_else(|| format!("Existing {event} hooks must be a list"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let desired = command.map(|c| handler(c, p, event));
+        let own: Vec<_> = groups
+            .iter()
+            .filter_map(|g| g.get("hooks").and_then(Value::as_array))
+            .flatten()
+            .filter(|h| managed(h, p, install))
+            .collect();
+        if desired
+            .as_ref()
+            .is_some_and(|h| own.len() == 1 && own[0] == h)
+        {
+            continue;
+        }
+        let mut result = Vec::new();
+        for mut group in groups {
+            if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+                let old = handlers.len();
+                handlers.retain(|h| !managed(h, p, install));
+                if old != handlers.len() && handlers.is_empty() {
+                    let obj = group.as_object().unwrap();
+                    if obj.len() == 1
+                        || (p == Provider::Claude
+                            && obj.len() == 2
+                            && obj
+                                .get("matcher")
+                                .is_some_and(|m| m.is_null() || m.as_str() == Some("")))
+                    {
+                        continue;
+                    }
+                }
+            }
+            result.push(group);
+        }
+        if let Some(h) = desired {
+            result.push(json!({"hooks":[h]}));
+        }
+        if result.is_empty() {
+            hooks.remove(*event);
+        } else {
+            hooks.insert((*event).to_string(), Value::Array(result));
+        }
+    }
+    if hooks.is_empty() && command.is_none() {
+        root.remove("hooks");
+    }
+    Ok(doc)
+}
+
+fn valid_flat(h: &Value) -> bool {
+    let Some(o) = h.as_object() else { return false };
+    if o.get("type").is_some_and(|v| v.as_str() != Some("command")) {
+        return false;
+    }
+    if !o
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    if let Some(t) = o.get("timeout") {
+        if !t.as_i64().is_some_and(|n| n > 0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_agy(doc: &Value) -> Result<(), String> {
+    for (name, item) in doc
+        .as_object()
+        .ok_or("Antigravity hooks must be an object")?
+    {
+        let entry = item
+            .as_object()
+            .ok_or_else(|| format!("Hook entry {name:?} must be an object"))?;
+        for (event, config) in entry {
+            if event == "enabled" {
+                if !config.is_boolean() {
+                    return Err(format!("{name}/enabled must be boolean"));
+                }
+                continue;
+            }
+            let items = config
+                .as_array()
+                .ok_or_else(|| format!("{name}/{event} must be an array"))?;
+            if ["PreInvocation", "PostInvocation", "Stop"].contains(&event.as_str()) {
+                for h in items {
+                    if !valid_flat(h) || h.get("hooks").is_some() || h.get("matcher").is_some() {
+                        return Err(format!("Malformed {name}/{event} hook"));
+                    }
+                }
+            }
+            if ["PreToolUse", "PostToolUse"].contains(&event.as_str()) {
+                for group in items {
+                    let g = group
+                        .as_object()
+                        .ok_or_else(|| format!("Malformed {name}/{event} matcher"))?;
+                    if g.get("matcher").is_some_and(|m| !m.is_string()) {
+                        return Err(format!("Malformed {name}/{event} matcher"));
+                    }
+                    let hs = g
+                        .get("hooks")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| format!("Missing {name}/{event} hooks"))?;
+                    if hs.is_empty() || !hs.iter().all(valid_flat) {
+                        return Err(format!("Malformed {name}/{event} handlers"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn merge_agy(existing: &Value, install: &Path, command: Option<&str>) -> Result<Value, String> {
+    let mut doc = existing.clone();
+    let root = doc
+        .as_object_mut()
+        .ok_or("Configuration must be an object")?;
+    if let Some(c) = command {
+        root.insert("agy-token-tracker".into(),json!({"enabled":true,"PostInvocation":[handler(c,Provider::Agy,"PostInvocation")],"Stop":[handler(c,Provider::Agy,"Stop")]}));
+    } else if let Some(entry) = root
+        .get_mut("agy-token-tracker")
+        .and_then(Value::as_object_mut)
+    {
+        let mut removed = false;
+        for event in ["PreInvocation", "PostInvocation", "Stop"] {
+            if let Some(list) = entry.get_mut(event).and_then(Value::as_array_mut) {
+                let old = list.len();
+                list.retain(|h| !managed(h, Provider::Agy, install));
+                removed |= old != list.len();
+                if old != 0 && list.is_empty() {
+                    entry.remove(event);
+                }
+            }
+        }
+        for event in ["PreToolUse", "PostToolUse"] {
+            if let Some(list) = entry.get_mut(event).and_then(Value::as_array_mut) {
+                list.retain_mut(|group| {
+                    if let Some(hs) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+                        let old = hs.len();
+                        hs.retain(|h| !managed(h, Provider::Agy, install));
+                        if old != hs.len() {
+                            removed = true;
+                            return !hs.is_empty();
+                        }
+                    }
+                    true
+                });
+                if list.is_empty() {
+                    entry.remove(event);
+                }
+            }
+        }
+        if removed && entry.keys().all(|k| k == "enabled") {
+            root.remove("agy-token-tracker");
+        }
+    }
+    validate_agy(&doc)?;
+    Ok(doc)
+}
+
+fn checked_directory(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_dir() => Err(format!(
+            "Refusing non-directory or symlink: {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot inspect {}: {e}", path.display())),
+    }
+}
+fn temp_name(path: &Path, label: &str) -> PathBuf {
+    path.join(format!(
+        ".{label}-{}-{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+fn create_file(path: &Path, mode: u32) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    opts.open(path)
+}
+fn digest(path: &Path) -> Result<String, String> {
+    let mut f =
+        File::open(path).map_err(|e| format!("Cannot read executable {}: {e}", path.display()))?;
+    let mut sha = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", sha.finalize()))
+}
+
+fn write_atomic(
+    path: &Path,
+    previous: Option<&[u8]>,
+    value: &Value,
+) -> Result<Option<PathBuf>, String> {
+    let parent = path.parent().ok_or("Configuration has no parent")?;
+    fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    let tmp = temp_name(parent, "hook-settings");
+    let mut f = create_file(&tmp, 0o600).map_err(|e| format!("Cannot stage settings: {e}"))?;
+    let result = (|| {
+        let mut bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        f.write_all(&bytes)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("Cannot stage settings: {e}"))?;
+        #[cfg(unix)]
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "Refusing non-regular configuration file {}",
+                    path.display()
+                ));
+            }
+            fs::set_permissions(
+                &tmp,
+                fs::Permissions::from_mode(meta.permissions().mode() & 0o777),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let current = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                Some(fs::read(path).map_err(|e| e.to_string())?)
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "Refusing non-regular configuration file {}",
+                    path.display()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        if current.as_deref() != previous {
+            return Err(format!(
+                "Configuration changed during installation: {}",
+                path.display()
+            ));
+        }
+        let mut backup = None;
+        if let Some(data) = previous {
+            let candidate = parent.join(format!(
+                "{}.{}.{}.bak",
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                Utc::now().format("%Y%m%dT%H%M%S%.6fZ"),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut b =
+                create_file(&candidate, 0o600).map_err(|e| format!("Cannot create backup: {e}"))?;
+            b.write_all(data)
+                .and_then(|_| b.sync_all())
+                .map_err(|e| format!("Cannot write backup: {e}"))?;
+            backup = Some(candidate);
+        }
+        fs::rename(&tmp, path).map_err(|e| format!("Cannot publish settings: {e}"))?;
+        Ok(backup)
+    })();
+    if tmp.exists() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+fn release(install: &Path, source: &Path, hash: &str) -> Result<PathBuf, String> {
+    let releases = install.join("releases");
+    for p in [install, releases.as_path()] {
+        checked_directory(p)?;
+    }
+    let version = releases.join(hash);
+    checked_directory(&version)?;
+    let exe = version.join("ai-usage-dashboard");
+    if version.exists() {
+        if !fs::symlink_metadata(&exe).is_ok_and(|m| m.file_type().is_file())
+            || digest(&exe)? != hash
+        {
+            return Err(format!(
+                "Existing publisher release is corrupt: {}",
+                version.display()
+            ));
+        }
+        return Ok(exe);
+    }
+    fs::create_dir_all(&releases).map_err(|e| format!("Cannot create releases: {e}"))?;
+    let stage = temp_name(&releases, "release");
+    fs::create_dir(&stage).map_err(|e| format!("Cannot stage release: {e}"))?;
+    let result = (|| {
+        let dest = stage.join("ai-usage-dashboard");
+        let mut input = File::open(source).map_err(|e| e.to_string())?;
+        let mut output = create_file(&dest, 0o700).map_err(|e| e.to_string())?;
+        std::io::copy(&mut input, &mut output)
+            .and_then(|_| output.sync_all())
+            .map_err(|e| e.to_string())?;
+        if digest(&dest)? != hash {
+            return Err("Publisher executable changed while copying".into());
+        }
+        match fs::rename(&stage, &version) {
+            Ok(()) => Ok(()),
+            Err(_) if version.is_dir() && !version.is_symlink() && digest(&exe)? == hash => Ok(()),
+            Err(e) => Err(format!("Cannot publish release: {e}")),
+        }?;
+        Ok(exe)
+    })();
+    if stage.exists() {
+        let _ = fs::remove_dir_all(stage);
+    }
+    result
+}
+
+fn install(p: Provider, options: &Options, source: &Path) -> Result<(), String> {
+    let config = p.config(&options.home);
+    let publisher = options.home.join("usage-publisher");
+    if p == Provider::Agy {
+        checked_directory(&options.home.join("config"))?;
+    }
+    let (existing, original) = read_document(&config)?;
+    checked_directory(&publisher)?;
+    checked_directory(&publisher.join("releases"))?;
+    let hash = if options.uninstall {
+        String::new()
+    } else {
+        digest(source)?
+    };
+    let program = publisher
+        .join("releases")
+        .join(&hash)
+        .join("ai-usage-dashboard");
+    let command = if options.uninstall {
+        None
+    } else {
+        let mut parts = vec![
+            program
+                .to_str()
+                .ok_or("Publisher path is not valid UTF-8")?
+                .to_string(),
+            p.subcommand().into(),
+            "--db".into(),
+            options
+                .database
+                .to_str()
+                .ok_or("Database path is not valid UTF-8")?
+                .to_string(),
+        ];
+        if p == Provider::Agy {
+            parts.extend([
+                "--gemini-home".into(),
+                options
+                    .home
+                    .to_str()
+                    .ok_or("Home path is not valid UTF-8")?
+                    .to_string(),
+            ]);
+        }
+        Some(
+            parts
+                .iter()
+                .map(|s| shell_quote(s))
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    };
+    let merged = if p == Provider::Agy {
+        merge_agy(&existing, &publisher, command.as_deref())?
+    } else {
+        merge_nested(&existing, p, &publisher, command.as_deref())?
+    };
+    if options.dry_run {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(if p == Provider::Agy {
+                &merged
+            } else {
+                merged.get("hooks").unwrap_or(&Value::Null)
+            })
+            .map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    if !options.uninstall {
+        release(&publisher, source, &hash)?;
+    }
+    if merged != existing {
+        if let Some(backup) = write_atomic(&config, original.as_deref(), &merged)? {
+            println!("Previous settings backed up to {}", backup.display());
+        }
+        println!("Updated hooks {}", config.display());
+        if p == Provider::Codex && !options.uninstall {
+            println!("Review and trust the exact definitions with /hooks in Codex CLI.")
+        }
+    } else {
+        println!("Hooks are already up to date.");
+    }
+    Ok(())
+}
+
+/// Install or remove the explicit native capture hooks. Nothing runs at startup.
+pub fn run(provider: &str, args: &[String]) -> Result<(), String> {
+    let p = Provider::parse(provider)?;
+    let opts = options(p, args)?;
+    let source =
+        std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {e}"))?;
+    install(p, &opts, &source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn opts(home: &Path) -> Options {
+        Options {
+            home: home.to_path_buf(),
+            database: home.join("history with spaces.db"),
+            dry_run: false,
+            uninstall: false,
+        }
+    }
+    fn fixture() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let exe = t.path().join("source");
+        fs::write(&exe, b"compiled executable test").unwrap();
+        (t, exe)
+    }
+    #[test]
+    fn codex_preserves_custom_hooks_replaces_legacy_and_is_idempotent() {
+        let (t, exe) = fixture();
+        let home = t.path().join("codex home");
+        fs::create_dir(&home).unwrap();
+        let old = home.join("usage-publisher/launch.py");
+        let doc = json!({"extra":"keep","hooks":{"Stop":[{"matcher":"X","hooks":[{"command":"other"}]},{"hooks":[{"command":format!("PYTHONDONTWRITEBYTECODE=1 python3 {} --db /old --deadline-seconds 25",shell_quote(old.to_str().unwrap()))}]}]}});
+        let original = serde_json::to_vec(&doc).unwrap();
+        fs::write(home.join("hooks.json"), &original).unwrap();
+        install(Provider::Codex, &opts(&home), &exe).unwrap();
+        let result: Value =
+            serde_json::from_slice(&fs::read(home.join("hooks.json")).unwrap()).unwrap();
+        assert_eq!(result["extra"], "keep");
+        assert_eq!(result["hooks"]["Stop"][0]["hooks"][0]["command"], "other");
+        for e in Provider::Codex.events() {
+            let h =
+                &result["hooks"][*e][result["hooks"][*e].as_array().unwrap().len() - 1]["hooks"][0];
+            assert!(managed(h, Provider::Codex, &home.join("usage-publisher")));
+            assert_eq!(h["async"], false);
+            assert_eq!(
+                h["timeout"],
+                if ["Interrupt", "SessionEnd"].contains(e) {
+                    3
+                } else {
+                    30
+                }
+            );
+        }
+        let backups: Vec<_> = fs::read_dir(&home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".bak"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(backups[0].path()).unwrap(), original);
+        let before = fs::read(home.join("hooks.json")).unwrap();
+        install(Provider::Codex, &opts(&home), &exe).unwrap();
+        assert_eq!(before, fs::read(home.join("hooks.json")).unwrap());
+        assert_eq!(
+            fs::read_dir(&home)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".bak"))
+                .count(),
+            1
+        );
+    }
+    #[test]
+    fn dry_run_and_uninstall_only_change_ours() {
+        let (t, exe) = fixture();
+        let home = t.path().join("Claude 'home");
+        let mut o = opts(&home);
+        o.dry_run = true;
+        install(Provider::Claude, &o, &exe).unwrap();
+        assert!(!home.exists());
+        o.dry_run = false;
+        install(Provider::Claude, &o, &exe).unwrap();
+        let file = home.join("settings.json");
+        let mut d: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        d["hooks"]["Stop"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"matcher":"Bash","hooks":[{"command":"keep"}]}));
+        fs::write(&file, serde_json::to_vec(&d).unwrap()).unwrap();
+        o.uninstall = true;
+        install(Provider::Claude, &o, &exe).unwrap();
+        let after: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(after["hooks"]["Stop"][0]["hooks"][0]["command"], "keep");
+        assert!(after["hooks"].get("SubagentStop").is_none());
+    }
+    #[test]
+    fn agy_preserves_other_entries_and_refuses_malformed_hooks() {
+        let (t, exe) = fixture();
+        let home = t.path().join("gemini");
+        fs::create_dir_all(home.join("config")).unwrap();
+        let file = home.join("config/hooks.json");
+        let d = json!({"unrelated":{"enabled":true,"Stop":[{"command":"keep"}]},"agy-token-tracker":{"enabled":true,"Stop":[{"command":"old"}]}});
+        fs::write(&file, serde_json::to_vec(&d).unwrap()).unwrap();
+        install(Provider::Agy, &opts(&home), &exe).unwrap();
+        let a: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(a["unrelated"], d["unrelated"]);
+        assert!(managed(
+            &a["agy-token-tracker"]["Stop"][0],
+            Provider::Agy,
+            &home.join("usage-publisher")
+        ));
+        fs::write(&file, br#"{"unrelated":{"enabled":"wrong"}}"#).unwrap();
+        assert!(install(Provider::Agy, &opts(&home), &exe).is_err());
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            br#"{"unrelated":{"enabled":"wrong"}}"#
+        );
+    }
+    #[test]
+    fn existing_corrupt_release_and_symlinked_config_are_rejected() {
+        let (t, exe) = fixture();
+        let home = t.path().join("codex");
+        fs::create_dir(&home).unwrap();
+        let o = opts(&home);
+        install(Provider::Codex, &o, &exe).unwrap();
+        let hash = digest(&exe).unwrap();
+        fs::write(
+            home.join("usage-publisher/releases")
+                .join(hash)
+                .join("ai-usage-dashboard"),
+            b"bad",
+        )
+        .unwrap();
+        assert!(
+            install(Provider::Codex, &o, &exe)
+                .unwrap_err()
+                .contains("corrupt")
+        );
+        #[cfg(unix)]
+        {
+            fs::remove_file(home.join("hooks.json")).unwrap();
+            std::os::unix::fs::symlink(&exe, home.join("hooks.json")).unwrap();
+            assert!(
+                install(Provider::Codex, &o, &exe)
+                    .unwrap_err()
+                    .contains("non-regular")
+            );
+            assert_eq!(fs::read(&exe).unwrap(), b"compiled executable test");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn installed_commands_execute_frozen_binary_with_quoted_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let (t, source) = fixture();
+        fs::write(&source, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+        let home = t.path().join("Codex ' quoted home");
+        install(Provider::Codex, &opts(&home), &source).unwrap();
+        fs::write(&source, "#!/bin/sh\nexit 42\n").unwrap();
+        let result: Value =
+            serde_json::from_slice(&fs::read(home.join("hooks.json")).unwrap()).unwrap();
+        let command = result["hooks"]["Stop"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        let result = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(command)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let args = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(
+            args,
+            format!(
+                "codex-hook\n--db\n{}\n--deadline-seconds\n25\n",
+                home.join("history with spaces.db").display()
+            )
+        );
+    }
+
+    #[test]
+    fn unrelated_commands_containing_a_publisher_path_remain_intact() {
+        let install = Path::new("/tmp/publisher");
+        let unrelated = json!({"command":"echo /tmp/publisher/launch.py"});
+        assert!(!managed(&unrelated, Provider::Codex, install));
+        let traversing =
+            json!({"command":"python3 /tmp/publisher/../scripts/codex_usage_writer.py"});
+        assert!(!managed(&traversing, Provider::Codex, install));
+        let old = json!({"command":"env PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 /tmp/publisher/launch.py --db /tmp/test --deadline-seconds 25"});
+        assert!(managed(&old, Provider::Codex, install));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn agy_symlinked_config_directory_is_rejected() {
+        let (t, source) = fixture();
+        let home = t.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let actual = t.path().join("actual");
+        fs::create_dir(&actual).unwrap();
+        std::os::unix::fs::symlink(&actual, home.join("config")).unwrap();
+        assert!(
+            install(Provider::Agy, &opts(&home), &source)
+                .unwrap_err()
+                .contains("symlink")
+        );
+        assert!(!actual.join("hooks.json").exists());
+    }
+    #[test]
+    fn quote_roundtrips_and_rejects_compound_commands() {
+        for s in ["hello", "path with spaces", "a'b", "x\"y", ""] {
+            assert_eq!(shell_words(&shell_quote(s)).unwrap(), vec![s.to_string()]);
+        }
+        assert!(shell_words("a; touch other").is_none());
+        assert!(shell_words("python3 /tmp/publisher/launch.py\necho other").is_none());
+    }
+}

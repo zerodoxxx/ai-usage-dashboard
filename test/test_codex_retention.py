@@ -19,9 +19,9 @@ from scripts.codex_retention import (
     build_retention_plan,
     find_active_codex_processes,
 )
-from src.parsers.contracts import TokenUsage, UsageEvent, UsageSession
-from src.parsers.codex import extract_codex_session_for_capture
-from src.usage_store import LEGACY_DB_RELATIVE_PATH, mark_provider_capture_enabled, read_usage_sessions, write_usage_sessions
+from maintenance_support import (TokenUsage, UsageEvent, UsageSession, capture_native,
+    mark_provider_capture_enabled, read_usage_sessions, write_usage_sessions)
+from scripts.maintenance_store import LEGACY_DB_RELATIVE_PATH
 
 
 _ROOT_ID = "11111111-1111-4111-8111-111111111111"
@@ -595,9 +595,10 @@ def _capture_raw_records(tmp_path: Path, records: list[dict]) -> tuple[Path, Pat
     path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
     old_ns = int(activity.timestamp() * 1_000_000_000)
     os.utime(path, ns=(old_ns, old_ns))
-    captured = extract_codex_session_for_capture(path, _ROOT_ID, codex_dir=root)
-    assert captured is not None
-    write_usage_sessions("codex", [captured], db_path=db)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM token_events WHERE session_id=?", ("codex:" + _ROOT_ID,))
+        connection.execute("DELETE FROM sessions WHERE session_id=?", ("codex:" + _ROOT_ID,))
+    capture_native(path, _ROOT_ID, root, db)
     return root, db, path, now
 
 
@@ -888,3 +889,27 @@ def test_genuine_legacy_contradictions_still_rejected(tmp_path: Path) -> None:
         _verify(tmp_path, [_tc(_u(10, 1), _u(10, 1)), _tc(_u(50, 5), _u(10, 1))])
     with pytest.raises(ValueError):  # counter decreases
         _verify(tmp_path, [_tc(_u(20, 2), _u(20, 2)), _tc(_u(10, 1), _u(0, 0))])
+
+
+@pytest.mark.parametrize('damage', ['missing-column', 'malformed-metadata', 'negative-counter', 'fractional-counter', 'missing-event'])
+def test_retention_fails_closed_with_invalid_sqlite_capture(tmp_path: Path, damage: str) -> None:
+    now = datetime(2026, 10, 2, 12, tzinfo=timezone.utc)
+    root = tmp_path / 'codex'
+    root.mkdir()
+    db = tmp_path / 'usage.db'
+    paths, _ = _make_capture(root, db, now=now, capture_child=False, root_fragments=1)
+    with sqlite3.connect(db) as connection:
+        if damage == 'missing-column':
+            connection.execute('ALTER TABLE sessions RENAME COLUMN cache_write_1h_tokens TO missing_counter')
+        elif damage == 'malformed-metadata':
+            connection.execute("UPDATE sessions SET metadata_json='[]'")
+        elif damage == 'negative-counter':
+            connection.execute('UPDATE sessions SET input_tokens=-1')
+        elif damage == 'fractional-counter':
+            connection.execute('UPDATE sessions SET input_tokens=10.5')
+        else:
+            connection.execute('DELETE FROM token_events')
+    plan = build_retention_plan(now=now, codex_dir=root, db_path=db)
+    assert plan.trees == []
+    assert plan.error or plan.skipped
+    assert all(path.exists() for path in paths)

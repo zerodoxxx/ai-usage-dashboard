@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from datetime import datetime, timezone
 import json
 import os
@@ -22,37 +23,17 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts import install_claude_usage_hooks as claude_installer  # noqa: E402
-from scripts import install_codex_usage_hooks as codex_installer  # noqa: E402
-from src.usage_store import DEFAULT_DB_RELATIVE_PATH, SCHEMA_VERSION, resolve_db_path  # noqa: E402
 
+DEFAULT_DB_RELATIVE_PATH = Path(".local/share/ai-usage/usage.db")
+SCHEMA_VERSION = 1
 LABEL = "com.zerodoxxx.ai-usage-dashboard.codex-retention"
 STALE_SECONDS = 24 * 60 * 60
 _RELEASE_TARGET_RE = re.compile(r"releases/[0-9a-f]{64}")
-
-
-class _PayloadView:
-    """Expose the installer's selected files to its digest helper without copying."""
-
-    def __init__(self, installer):
-        self.root = installer.REPOSITORY_ROOT
-        self.entrypoint = installer.PUBLISHER_RELATIVE_PATH
-
-    def __fspath__(self):
-        return str(self.root)
-
-    def rglob(self, pattern):
-        entrypoint = self.root / self.entrypoint
-        package = self.root / "src"
-        if entrypoint.is_symlink() or not entrypoint.is_file():
-            raise OSError(f"missing publisher: {entrypoint}")
-        if package.is_symlink() or not package.is_dir():
-            raise OSError(f"missing dependencies: {package}")
-        return [entrypoint] + [
-            path for path in package.rglob(pattern)
-            if path.is_file() and not path.is_symlink()
-            and not codex_installer._is_denied_source_path(path.relative_to(self.root))
-        ]
+EVENTS = {"codex": ("Stop", "SubagentStop", "Interrupt", "SessionEnd"),
+          "claude": ("Stop", "SubagentStop", "SessionEnd"),
+          "agy": ("PostInvocation", "Stop")}
+# Validate existing pinned publishers without bundling or executing a Python launcher.
+LEGACY_LAUNCHER_SHA256 = "5d6e135be4aa5ae4c418fa7219926e913cac7a59702ea23060d9d2fbe62a7921"
 
 
 def _retention_skips_backups(plist: Path) -> bool:
@@ -63,8 +44,25 @@ def _retention_skips_backups(plist: Path) -> bool:
         return False
     return isinstance(document, dict) and "--no-backup" in document.get("ProgramArguments", [])
 
-def expected_digest(installer) -> str:
-    return codex_installer._artifact_digest(_PayloadView(installer))
+
+def _artifact_digest(root: Path) -> str:
+    digest = hashlib.sha256()
+    for item in sorted(path for path in root.rglob("*") if path.is_file() and not path.is_symlink()):
+        relative = item.relative_to(root).as_posix().encode("utf-8")
+        digest.update(len(relative).to_bytes(4, "big"))
+        digest.update(relative)
+        with item.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _expand(value: str | Path, home: Path) -> Path:
@@ -82,7 +80,7 @@ def _valid_launcher(path: Path) -> bool:
     if path.is_symlink() or not path.is_file():
         return False
     try:
-        return path.read_bytes() == codex_installer._LAUNCHER_SOURCE.encode("utf-8")
+        return _file_digest(path) == LEGACY_LAUNCHER_SHA256
     except OSError:
         return False
 
@@ -131,25 +129,19 @@ def _check_stable_launcher(
     return release
 
 
+def _is_env_assignment(token: str) -> bool:
+    return "=" in token and not token.startswith(("/", ".", "~")) and token.split("=", 1)[0].isidentifier()
+
+
 def _command(command: str) -> tuple[list[str], dict[str, str]]:
     parts = shlex.split(command)
     environment = {}
     if parts and parts[0] == "env":
         parts.pop(0)
-    while parts and codex_installer._is_env_assignment(parts[0]):
+    while parts and _is_env_assignment(parts[0]):
         key, value = parts.pop(0).split("=", 1)
         environment[key] = value
     return parts, environment
-
-
-def _codex_handler_for_home(handler: dict, home: Path) -> dict:
-    """Expand ``~/`` tokens against *home* so ``--home`` fixtures match installer rules."""
-    parts = shlex.split(handler["command"])
-    expanded = [
-        str(home) + part[1:] if part == "~" or part.startswith("~/") else part
-        for part in parts
-    ]
-    return handler if expanded == parts else {**handler, "command": shlex.join(expanded)}
 
 
 def _option(parts: list[str], name: str) -> str | None:
@@ -204,9 +196,6 @@ def diagnose(home: Path | None = None) -> dict:
     home = (home or Path.home()).expanduser().resolve()
     configured = os.environ.get("AI_USAGE_DB_PATH")
     db = _path(configured or home / DEFAULT_DB_RELATIVE_PATH, home)
-    # Use the shared resolver for normal HOME, and remap ~ for --home fixtures.
-    if home == Path.home().resolve():
-        db = resolve_db_path().resolve()
     now = datetime.now(timezone.utc)
     checks = []
 
@@ -278,95 +267,97 @@ def diagnose(home: Path | None = None) -> dict:
             if connection is not None:
                 connection.close()
 
-    for name, installer, config in (
-        ("codex", codex_installer, home / ".codex/hooks.json"),
-        ("claude", claude_installer, home / ".claude/settings.json"),
-    ):
-        document = load(config, f"{name}.config")
+    def inspect(name, event, handler, provider_home):
+        prefix = f"{name}.{event}"
         try:
-            wanted_digest = expected_digest(installer)
-        except OSError as exc:
-            add(f"{name}.repo_digest", "FAIL", str(exc))
-            wanted_digest = None
-        expected_launcher = None
-        if name == "codex":
+            parts, environment = _command(handler.get("command", ""))
+            if len(parts) < 2:
+                return False
+            root = provider_home.resolve() / "usage-publisher"
+            native = (parts[1] == f"{name}-hook" and Path(parts[0]).name == "ai-usage-dashboard")
+            script = parts[1]
+            legacy_name = {"codex": "codex_usage_writer.py", "claude": "claude_usage_writer.py", "agy": "agy_usage_writer.py"}[name]
+            legacy = (Path(script).is_absolute() or script.startswith("~/")) and (
+                _expand(script, home) == root / "launch.py" or Path(script).name == legacy_name
+            )
+            if native:
+                if not (Path(parts[0]).is_absolute() or parts[0].startswith("~/")):
+                    return False
+                path = _expand(parts[0], home)
+                if path.parent.parent != root / "releases" or not re.fullmatch(r"[0-9a-f]{64}", path.parent.name):
+                    return False
+            elif legacy:
+                if name == "codex" and not (Path(parts[0]).name.lower().startswith("python") or
+                                             environment.get("PYTHONDONTWRITEBYTECODE") == "1"):
+                    return False
+                path = _expand(script, home)
+                try:
+                    path.relative_to(root)
+                except ValueError:
+                    return False
+            else:
+                return False
+        except (OSError, ValueError, RuntimeError):
+            return False
+        ok(prefix + ".type", handler.get("type") == "command", f"type={handler.get('type')}")
+        pinned = _option(parts, "--db") or environment.get("AI_USAGE_DB_PATH")
+        ok(prefix + ".db", bool(pinned) and _path(pinned, home) == db, f"pinned={pinned}; resolved={db}")
+        is_async = handler.get("async", False)
+        ok(prefix + ".sync", name != "codex" or is_async is False, f"async={is_async}")
+        if native:
+            safe = (not root.is_symlink() and not (root/"releases").is_symlink() and
+                    not path.parent.is_symlink() and not path.is_symlink() and
+                    path.is_file() and os.access(path, os.X_OK))
+            digest = None
+            if safe:
+                try:
+                    digest = _file_digest(path)
+                except OSError:
+                    pass
+            ok(prefix + ".release", digest is not None and digest == path.parent.name,
+               f"deployed={digest}; release={path.parent}")
+            current = PROJECT_ROOT / "target/release/ai-usage-dashboard"
+            if current.is_file() and digest:
+                try:
+                    current_hash = _file_digest(current)
+                    ok(prefix + ".digest", digest == current_hash, f"deployed={digest}; current={current_hash}", "WARN")
+                except OSError as exc:
+                    add(prefix + ".digest", "WARN", str(exc))
+            return True
+        # Existing frozen Python publishers continue to be inspected without executing them.
+        _check_interpreter(prefix, parts[0], home, name == "codex", add, ok)
+        if name == "codex" and path.name == "launch.py":
+            release = _check_stable_launcher(prefix, script, root / "launch.py", ok)
+            path = release / "scripts" / legacy_name if release else None
+        else:
+            release = path.parent.parent
+        valid = bool(path and not path.is_symlink() and path.is_file() and release and not release.is_symlink())
+        digest = None
+        if valid:
             try:
-                codex_home = config.parent.resolve()
-            except (OSError, RuntimeError):
-                codex_home = _expand(config.parent, home)
-            expected_launcher = codex_home / "usage-publisher" / codex_installer.LAUNCHER_NAME
+                digest = _artifact_digest(release)
+            except OSError:
+                pass
+        ok(prefix + ".release", bool(digest and digest == release.name), f"deployed={digest}; release={release}")
+        add(prefix + ".digest", "WARN" if digest else "FAIL", "Legacy Python publisher cannot be compared to the native executable.")
+        if name == "codex" and path and path.name == legacy_name and _expand(script, home) != root / "launch.py":
+            ok(prefix + ".pinned_digest", environment.get("CODEX_USAGE_PUBLISHER_SHA256") == digest and digest is not None,
+               f"pinned={environment.get('CODEX_USAGE_PUBLISHER_SHA256')}")
+        return True
+
+    for name, directory, filename in (("codex", ".codex", "hooks.json"), ("claude", ".claude", "settings.json")):
+        provider_home = home / directory
+        document = load(provider_home / filename, f"{name}.config")
         hooks = document.get("hooks", {}) if document else {}
         if not isinstance(hooks, dict):
             add(f"{name}.hooks", "FAIL", "hooks must be an object")
             hooks = {}
-        for event in installer.HOOK_EVENTS:
-            handlers = []
+        for event in EVENTS[name]:
             groups = hooks.get(event, [])
-            if isinstance(groups, list):
-                for group in groups:
-                    if isinstance(group, dict) and isinstance(group.get("hooks"), list):
-                        for handler in group["hooks"]:
-                            if not isinstance(handler, dict) or not isinstance(handler.get("command"), str):
-                                continue
-                            try:
-                                parts, environment = _command(handler["command"])
-                            except ValueError:
-                                continue
-                            if name == "codex":
-                                interpreter = codex_installer._managed_command_interpreter(
-                                    _codex_handler_for_home(handler, home),
-                                    expected_launcher.parent,
-                                )
-                                if interpreter is None:
-                                    continue
-                                script_part = parts[1]
-                                is_launcher = Path(script_part).name == codex_installer.LAUNCHER_NAME
-                                handlers.append((handler, parts, environment, interpreter, script_part, is_launcher))
-                            else:
-                                for part in parts:
-                                    if Path(part).name == installer.PUBLISHER_RELATIVE_PATH.name:
-                                        handlers.append((handler, parts, environment, parts[0] if parts else "", part, False))
-                                        break
-            prefix = f"{name}.{event}"
-            ok(prefix + ".present", bool(handlers), f"{len(handlers)} usage hooks")
-            for index, (handler, parts, environment, interpreter, script_part, is_launcher) in enumerate(handlers):
-                label = prefix if len(handlers) == 1 else f"{prefix}.{index}"
-                ok(label + ".type", handler.get("type") == "command",
-                   f"type={handler.get('type')}")
-                pinned = _option(parts, "--db")
-                ok(label + ".db", bool(pinned) and _path(pinned, home) == db,
-                   f"pinned={pinned}; resolved={db}")
-                # Codex kills async hook children; Claude Code runs them to completion.
-                is_async = handler.get("async", False)
-                ok(label + ".sync", name != "codex" or is_async is False, f"async={is_async}")
-                _check_interpreter(label, interpreter, home, name == "codex", add, ok)
-                if is_launcher:
-                    release = _check_stable_launcher(label, script_part, expected_launcher, ok)
-                    script = (release / installer.PUBLISHER_RELATIVE_PATH) if release is not None else None
-                    has_script = (
-                        script is not None
-                        and not script.parent.is_symlink()
-                        and not script.is_symlink()
-                        and script.is_file()
-                    )
-                    check_pinned_digest = False
-                else:
-                    script = _path(script_part, home)
-                    release = script.parent.parent
-                    has_script = script.is_file()
-                    check_pinned_digest = name == "codex"
-                try:
-                    digest = codex_installer._artifact_digest(release) if has_script else None
-                    ok(label + ".release", digest is not None and digest == release.name,
-                       f"deployed={digest}; release={release}")
-                    ok(label + ".digest", digest is not None and digest == wanted_digest,
-                       f"deployed={digest}; repo={wanted_digest}", "WARN" if digest else "FAIL")
-                    if check_pinned_digest:
-                        pinned_digest = environment.get("CODEX_USAGE_PUBLISHER_SHA256")
-                        ok(label + ".pinned_digest", pinned_digest == digest and digest is not None,
-                           f"pinned={pinned_digest}")
-                except OSError as exc:
-                    add(label + ".digest", "FAIL", str(exc))
+            handlers = [h for g in groups if isinstance(g, dict) and isinstance(g.get("hooks"), list)
+                        for h in g["hooks"] if isinstance(h, dict)] if isinstance(groups, list) else []
+            selected = [h for h in handlers if inspect(name, event, h, provider_home)]
+            ok(f"{name}.{event}.present", len(selected) == 1, f"{len(selected)} usage hooks")
 
     agy = load(home / ".gemini/config/hooks.json", "agy.config")
     entries = []
@@ -397,15 +388,29 @@ def diagnose(home: Path | None = None) -> dict:
         walk(agy)
     ok("agy.entries", not malformed, "malformed entries: " + (", ".join(malformed) or "none"))
     writers = []
-    for location, command in entries:
-        try:
-            parts, environment = _command(command)
-            if any(Path(part).name in ("track_usage.py", "agy_usage_writer.py") for part in parts) or "usage-writer" in location:
-                writers.append(command)
-                destination = _option(parts, "--db") or environment.get("AI_USAGE_DB_PATH") or configured or home / DEFAULT_DB_RELATIVE_PATH
-                ok(f"agy.db.{len(writers)}", _path(destination, home) == db, f"destination={destination}; resolved={db}")
-        except ValueError as exc:
-            add("agy.command", "FAIL", f"{location}: {exc}")
+    for event in EVENTS["agy"]:
+        handlers = []
+        for entry in (agy or {}).values():
+            if isinstance(entry, dict) and entry.get("enabled", True) is not False:
+                event_handlers = entry.get(event, [])
+                if isinstance(event_handlers, list):
+                    handlers.extend(h for h in event_handlers if isinstance(h, dict))
+        selected = [h for h in handlers if inspect("agy", event, h, home / ".gemini")]
+        writers.extend(selected)
+        # Historical trackers may expose Stop only.
+        if not selected and event == "Stop":
+            legacy = [command for location, command in entries if "usage-writer" in location or "track_usage.py" in command]
+            for command in legacy:
+                try:
+                    parts, environment = _command(command)
+                    destination = _option(parts, "--db") or environment.get("AI_USAGE_DB_PATH") or configured or home / DEFAULT_DB_RELATIVE_PATH
+                    ok("agy.db.1", _path(destination, home) == db, f"destination={destination}; resolved={db}")
+                except ValueError as exc:
+                    add("agy.command", "FAIL", str(exc))
+            if legacy:
+                add("agy.Stop.legacy", "WARN", "Legacy Antigravity tracker detected; verify its capture configuration.")
+                writers.extend(legacy)
+        ok(f"agy.{event}.present", len(selected) == 1 or (event == "Stop" and bool(writers)), f"{len(selected)} native hooks", "WARN" if event == "PostInvocation" else "FAIL")
     ok("agy.writer", bool(writers), f"{len(writers)} usage-writer entries")
 
     plist = home / "Library/LaunchAgents" / f"{LABEL}.plist"

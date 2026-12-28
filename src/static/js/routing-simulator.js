@@ -329,10 +329,10 @@
     let body = '';
     if (status === 'unconfigured') {
       chip = 'Optional';
-      body = `Task-cost benchmarks are not configured. Get a free ${keyLink} API key, run <code style="overflow-wrap: anywhere;">python scripts/configure_artificial_analysis.py</code> from the repo, then refresh or reopen.`;
+      body = `Task-cost benchmarks are not configured. Get a free ${keyLink} API key, run <code style="overflow-wrap: anywhere;">target/release/ai-usage-dashboard configure-aa</code> from the repo, then refresh or reopen.`;
     } else if (status === 'invalid_key') {
       chip = 'Key invalid';
-      body = `Artificial Analysis API key was rejected. Get a free ${keyLink} API key, run <code style="overflow-wrap: anywhere;">python scripts/configure_artificial_analysis.py</code> from the repo, then refresh or reopen.`;
+      body = `Artificial Analysis API key was rejected. Get a free ${keyLink} API key, run <code style="overflow-wrap: anywhere;">target/release/ai-usage-dashboard configure-aa</code> from the repo, then refresh or reopen.`;
     } else if (status === 'stale') {
       const dateText = formatBenchmarkDate(benchmark.fetched_at);
       chip = 'Stale';

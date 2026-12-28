@@ -23,7 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.usage_store import LEGACY_DB_RELATIVE_PATH, resolve_db_path  # noqa: E402
+from scripts.maintenance_store import LEGACY_DB_RELATIVE_PATH, resolve_db_path  # noqa: E402
 
 LEGACY_PROVIDER = "antigravity"  # rows predating the provider column
 

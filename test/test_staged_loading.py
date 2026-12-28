@@ -2664,11 +2664,11 @@ def test_insights_averages_show_placeholders_before_usage_loads() -> None:
         assert average.group(1).strip() == "–"
 
 
-def test_large_visualizations_are_deferred_and_versioned() -> None:
-    from src.app import version_static_assets
+def test_large_visualizations_are_deferred_and_versioned(tmp_path) -> None:
+    from native_support import NativeDashboard
 
-    root = Path(__file__).resolve().parents[1]
-    html = version_static_assets((root / "src/templates/index.html").read_text(encoding="utf-8"))
+    with NativeDashboard(tmp_path) as server:
+        html = server.get("/")
     scripts = []
 
     class ScriptParser(HTMLParser):

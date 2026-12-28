@@ -97,4 +97,4 @@ Each feature owns its own JS and CSS. `dashboard.js` calls `update(data, ctx)` o
 
 1. Screenshot full pages at 1440, 768 and 390 in dark and light, plus hover states for any chart you touched. Look at them.
 2. Check the console for errors, and check `tool=claude-code` (short ledger) and `time_range=all` (long timeline). Trigger a milestone by hand with `DashboardMilestones.celebrate('cost', 500)`. For the boot sequence, capture frames during the first ~1.6s.
-3. Run `python -m pytest -q test_server.py`; the index test asserts key ids and copy.
+3. Run `cargo test --locked --release --test dashboard` to check the embedded index and assets.

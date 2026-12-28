@@ -1,0 +1,377 @@
+[
+  {
+    "previous": {
+      "session_count": 1,
+      "call_count": 10,
+      "total_tokens": 1000000,
+      "cost_cached_usd": 5.4
+    },
+    "current": {
+      "session_count": 1,
+      "call_count": 10,
+      "total_tokens": 1000000,
+      "cost_cached_usd": 4.395
+    },
+    "previous_models": [
+      {
+        "key": "claude|Claude Sonnet 4.6",
+        "model": "Claude Sonnet 4.6",
+        "provider": "claude",
+        "tool": "claude",
+        "uncached_input": 800000,
+        "cached_input": 0,
+        "cache_write": 0,
+        "output": 200000,
+        "total_tokens": 1000000,
+        "call_count": 10,
+        "est_cost_cached_usd": 5.4,
+        "est_cost_uncached_usd": 5.4,
+        "pricing_status": "known",
+        "cost_source": "estimated",
+        "priced": true
+      }
+    ],
+    "current_models": [
+      {
+        "key": "claude|Claude Sonnet 4.6",
+        "model": "Claude Sonnet 4.6",
+        "provider": "claude",
+        "tool": "claude",
+        "uncached_input": 300000,
+        "cached_input": 400000,
+        "cache_write": 100000,
+        "output": 200000,
+        "total_tokens": 1000000,
+        "call_count": 10,
+        "est_cost_cached_usd": 4.395,
+        "est_cost_uncached_usd": 5.4,
+        "pricing_status": "known",
+        "cost_source": "estimated",
+        "priced": true
+      }
+    ],
+    "expected": {
+      "components": {
+        "sessions": 0.0,
+        "calls_per_session": 0.0,
+        "tokens_per_call": 0.0,
+        "model_mix": 0.0,
+        "token_composition": 0.0,
+        "caching": -1.005,
+        "rate_tier": 0.0,
+        "other": 0.0
+      },
+      "cost_complete": true
+    }
+  },
+  {
+    "previous": {
+      "session_count": 1,
+      "call_count": 10,
+      "total_tokens": 1000000,
+      "cost_cached_usd": 5.4
+    },
+    "current": {
+      "session_count": 1,
+      "call_count": 10,
+      "total_tokens": 1000000,
+      "cost_cached_usd": 9.0
+    },
+    "previous_models": [
+      {
+        "key": "claude|Claude Sonnet 4.6",
+        "model": "Claude Sonnet 4.6",
+        "provider": "claude",
+        "tool": "claude",
+        "uncached_input": 800000,
+        "cached_input": 0,
+        "cache_write": 0,
+        "output": 200000,
+        "total_tokens": 1000000,
+        "call_count": 10,
+        "est_cost_cached_usd": 5.4,
+        "est_cost_uncached_usd": 5.4,
+        "pricing_status": "known",
+        "cost_source": "estimated",
+        "priced": true
+      }
+    ],
+    "current_models": [
+      {
+        "key": "claude|Claude Sonnet 4.6",
+        "model": "Claude Sonnet 4.6",
+        "provider": "claude",
+        "tool": "claude",
+        "uncached_input": 500000,
+        "cached_input": 0,
+        "cache_write": 0,
+        "output": 500000,
+        "total_tokens": 1000000,
+        "call_count": 10,
+        "est_cost_cached_usd": 9.0,
+        "est_cost_uncached_usd": 9.0,
+        "pricing_status": "known",
+        "cost_source": "estimated",
+        "priced": true
+      }
+    ],
+    "expected": {
+      "components": {
+        "sessions": 0.0,
+        "calls_per_session": 0.0,
+        "tokens_per_call": 0.0,
+        "model_mix": 0.0,
+        "token_composition": 3.6,
+        "caching": 0.0,
+        "rate_tier": 0.0,
+        "other": 0.0
+      },
+      "cost_complete": true
+    }
+  },
+  {
+    "previous": {
+      "session_count": 1,
+      "call_count": 10,
+      "total_tokens": 1000000,
+      "cost_cached_usd": 1.4
+    },
+    "current": {
+      "session_count": 1,
+      "call_count": 10,
+      "total_tokens": 1000000,
+      "cost_cached_usd": 4.4
+    },
+    "previous_models": [
+      {
+        "key": "codex|gpt-5.6-luna",
+        "model": "gpt-5.6-luna",
+        "provider": "codex",
+        "tool": "codex",
+        "uncached_input": 640000,
+        "cached_input": 0,
+        "cache_write": 0,
+        "output": 160000,
+        "total_tokens": 800000,
+        "call_count": 8,
+        "est_cost_cached_usd": 0.32,
+        "est_cost_uncached_usd": 0.32,
+        "pricing_status": "known",
+        "cost_source": "estimated",
+        "priced": true
+      },
+      {
+        "key": "claude|Claude Sonnet 4.6",
+        "model": "Claude Sonnet 4.6",
+        "provider": "claude",
+        "tool": "claude",
+        "uncached_input": 160000,
+        "cached_input": 0,
+        "cache_write": 0,
+        "output": 40000,
+        "total_tokens": 200000,
+        "call_count": 2,
+        "est_cost_cached_usd": 1.08,
+        "est_cost_uncached_usd": 1.08,
+        "pricing_status": "known",
+        "cost_source": "estimated",
+        "priced": true
+      }
+    ],
+    "current_models": [
+      {
+        "key": "codex|gpt-5.6-luna",
+        "model": "gpt-5.6-luna",
+        "provider": "codex",
+        "tool": "codex",
+        "uncached_input": 160000,
+        "cached_input": 0,
+        "cache_write": 0,
+        "output": 40000,
+        "total_tokens": 200000,
+        "call_count": 2,
+        "est_cost_cached_usd": 0.08,
+        "est_cost_uncached_usd": 0.08,
+        "pricing_status": "known",
+        "cost_source": "estimated",
+        "priced": true
+      },
+      {
+        "key": "claude|Claude Sonnet 4.6",
+        "model": "Claude Sonnet 4.6",
+        "provider": "claude",
+        "tool": "claude",
+        "uncached_input": 640000,
+        "cached_input": 0,
+        "cache_write": 0,
+        "output": 160000,
+        "total_tokens": 800000,
+        "call_count": 8,
+        "est_cost_cached_usd": 4.32,
+        "est_cost_uncached_usd": 4.32,
+        "pricing_status": "known",
+        "cost_source": "estimated",
+        "priced": true
+      }
+    ],
+    "expected": {
+      "components": {
+        "sessions": 0.0,
+        "calls_per_session": 0.0,
+        "tokens_per_call": 0.0,
+        "model_mix": 3.0,
+        "token_composition": 0.0,
+        "caching": 0.0,
+        "rate_tier": 0.0,
+        "other": 0.0
+      },
+      "cost_complete": true
+    }
+  },
+  {
+    "previous": {
+      "session_count": 1,
+      "call_count": 10,
+      "total_tokens": 1000000,
+      "cost_cached_usd": 4.4
+    },
+    "current": {
+      "session_count": 1,
+      "call_count": 10,
+      "total_tokens": 1000000,
+      "cost_cached_usd": 1.4
+    },
+    "previous_models": [
+      {
+        "key": "codex|gpt-5.6-luna",
+        "model": "gpt-5.6-luna",
+        "provider": "codex",
+        "tool": "codex",
+        "uncached_input": 160000,
+        "cached_input": 0,
+        "cache_write": 0,
+        "output": 40000,
+        "total_tokens": 200000,
+        "call_count": 2,
+        "est_cost_cached_usd": 0.08,
+        "est_cost_uncached_usd": 0.08,
+        "pricing_status": "known",
+        "cost_source": "estimated",
+        "priced": true
+      },
+      {
+        "key": "claude|Claude Sonnet 4.6",
+        "model": "Claude Sonnet 4.6",
+        "provider": "claude",
+        "tool": "claude",
+        "uncached_input": 640000,
+        "cached_input": 0,
+        "cache_write": 0,
+        "output": 160000,
+        "total_tokens": 800000,
+        "call_count": 8,
+        "est_cost_cached_usd": 4.32,
+        "est_cost_uncached_usd": 4.32,
+        "pricing_status": "known",
+        "cost_source": "estimated",
+        "priced": true
+      }
+    ],
+    "current_models": [
+      {
+        "key": "codex|gpt-5.6-luna",
+        "model": "gpt-5.6-luna",
+        "provider": "codex",
+        "tool": "codex",
+        "uncached_input": 640000,
+        "cached_input": 0,
+        "cache_write": 0,
+        "output": 160000,
+        "total_tokens": 800000,
+        "call_count": 8,
+        "est_cost_cached_usd": 0.32,
+        "est_cost_uncached_usd": 0.32,
+        "pricing_status": "known",
+        "cost_source": "estimated",
+        "priced": true
+      },
+      {
+        "key": "claude|Claude Sonnet 4.6",
+        "model": "Claude Sonnet 4.6",
+        "provider": "claude",
+        "tool": "claude",
+        "uncached_input": 160000,
+        "cached_input": 0,
+        "cache_write": 0,
+        "output": 40000,
+        "total_tokens": 200000,
+        "call_count": 2,
+        "est_cost_cached_usd": 1.08,
+        "est_cost_uncached_usd": 1.08,
+        "pricing_status": "known",
+        "cost_source": "estimated",
+        "priced": true
+      }
+    ],
+    "expected": {
+      "components": {
+        "sessions": 0.0,
+        "calls_per_session": 0.0,
+        "tokens_per_call": 0.0,
+        "model_mix": -3.0,
+        "token_composition": 0.0,
+        "caching": 0.0,
+        "rate_tier": 0.0,
+        "other": 0.0
+      },
+      "cost_complete": true
+    }
+  },
+  {
+    "previous": {
+      "session_count": 1,
+      "call_count": 10,
+      "total_tokens": 1000000,
+      "cost_cached_usd": 5.4
+    },
+    "current": {
+      "session_count": 0,
+      "call_count": 0,
+      "total_tokens": 0,
+      "cost_cached_usd": 0
+    },
+    "previous_models": [
+      {
+        "key": "claude|Claude Sonnet 4.6",
+        "model": "Claude Sonnet 4.6",
+        "provider": "claude",
+        "tool": "claude",
+        "uncached_input": 800000,
+        "cached_input": 0,
+        "cache_write": 0,
+        "output": 200000,
+        "total_tokens": 1000000,
+        "call_count": 10,
+        "est_cost_cached_usd": 5.4,
+        "est_cost_uncached_usd": 5.4,
+        "pricing_status": "known",
+        "cost_source": "estimated",
+        "priced": true
+      }
+    ],
+    "current_models": [],
+    "expected": {
+      "components": {
+        "sessions": -5.4,
+        "calls_per_session": 0.0,
+        "tokens_per_call": 0.0,
+        "model_mix": 0.0,
+        "token_composition": 0.0,
+        "caching": 0.0,
+        "rate_tier": 0.0,
+        "other": 0.0
+      },
+      "cost_complete": true
+    }
+  }
+]
