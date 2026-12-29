@@ -83,6 +83,8 @@ On first install or migration from Python or a versioned Rust command, review th
 
 The optional backup, migration, diagnostic and [Codex retention](CODEX_RETENTION.md) scripts use Python 3.12+ and its standard library. Run `python3 scripts/doctor.py` to inspect the database, backups, launch agent and hook configuration. It never approves hooks. Its immutable database check reports the last checkpoint and warns when the WAL contains newer data.
 
+If a provider home is a symlink, doctor recognizes hook commands using either the symlink or its resolved directory. It still rejects symlinks at the native publisher directory, release directories and executable.
+
 ## Optional Model Simulator setup
 
 When capability adjustments are turned off, the cost-only simulator can use the Artificial Analysis Intelligence Index to estimate the cost of the selected workload on another model. The default capability assessment instead uses bundled chart data and selectable efforts without a key. To configure cost-only estimates, create a free key in [Artificial Analysis API key management](https://artificialanalysis.ai/api-key-management-redirect). Run this command from the repository root.

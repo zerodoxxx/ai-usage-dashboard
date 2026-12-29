@@ -287,18 +287,28 @@ def diagnose(home: Path | None = None) -> dict:
             if len(parts) < 2:
                 return False
             root = provider_home.resolve() / "usage-publisher"
+
+            def publisher_path(value: str) -> Path:
+                path = _expand(value, home)
+                try:
+                    # Resolve only the provider home, not components that must
+                    # still be checked for symlinks in the publisher tree.
+                    return root.parent / path.relative_to(provider_home)
+                except ValueError:
+                    return path
+
             stable_native = (name == "codex" and parts[1] == "codex-hook"
-                             and Path(parts[0]).is_absolute() and Path(parts[0]) == root / "launch.py")
+                             and Path(parts[0]).is_absolute() and publisher_path(parts[0]) == root / "launch.py")
             native = stable_native or (parts[1] == f"{name}-hook" and Path(parts[0]).name == "ai-usage-dashboard")
             script = parts[1]
             legacy_name = {"codex": "codex_usage_writer.py", "claude": "claude_usage_writer.py", "agy": "agy_usage_writer.py"}[name]
             legacy = (Path(script).is_absolute() or script.startswith("~/")) and (
-                _expand(script, home) == root / "launch.py" or Path(script).name == legacy_name
+                publisher_path(script) == root / "launch.py" or Path(script).name == legacy_name
             )
             if native:
                 if not (Path(parts[0]).is_absolute() or parts[0].startswith("~/")):
                     return False
-                path = _expand(parts[0], home)
+                path = publisher_path(parts[0])
                 if not stable_native and (path.parent.parent != root / "releases" or not re.fullmatch(r"[0-9a-f]{64}", path.parent.name)):
                     return False
             elif legacy:
@@ -311,7 +321,7 @@ def diagnose(home: Path | None = None) -> dict:
                     pin = environment.get("CODEX_USAGE_PUBLISHER_SHA256")
                     if pin is not None:
                         command_prefix.append("CODEX_USAGE_PUBLISHER_SHA256=" + pin)
-                    script_path = _expand(script, home)
+                    script_path = publisher_path(script)
                     relative_script = script_path.relative_to(root)
                     valid_script = script_path == root / "launch.py" or (
                         len(relative_script.parts) == 4
@@ -338,7 +348,7 @@ def diagnose(home: Path | None = None) -> dict:
                             and parts[4] == "--deadline-seconds"
                             and parts[5] in ("2.5", "25", "25.0")):
                         return False
-                path = _expand(script, home)
+                path = publisher_path(script)
                 try:
                     path.relative_to(root)
                 except ValueError:
@@ -397,7 +407,7 @@ def diagnose(home: Path | None = None) -> dict:
                 pass
         ok(prefix + ".release", bool(digest and digest == release.name), f"deployed={digest}; release={release}")
         add(prefix + ".digest", "WARN" if digest else "FAIL", "Legacy Python publisher cannot be compared to the native executable.")
-        if name == "codex" and path and path.name == legacy_name and _expand(script, home) != root / "launch.py":
+        if name == "codex" and path and path.name == legacy_name and publisher_path(script) != root / "launch.py":
             ok(prefix + ".pinned_digest", environment.get("CODEX_USAGE_PUBLISHER_SHA256") == digest and digest is not None,
                f"pinned={environment.get('CODEX_USAGE_PUBLISHER_SHA256')}")
         return True

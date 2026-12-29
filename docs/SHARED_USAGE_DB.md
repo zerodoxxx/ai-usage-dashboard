@@ -16,6 +16,8 @@ The dashboard's only usage source is `~/.local/share/ai-usage/usage.db`. Set `AI
 
 Canonical providers are `codex`, `claude-code`, and `antigravity`. Codex IDs are stored as `codex:<native-id>` and Claude IDs as `claude-code:<native-id>`. **AGY session IDs remain raw**, preserving compatibility with the external tracker. Reads return native IDs. Old rows without a provider column are treated only as Antigravity data. The first writer checks the original columns and unique keys, adds the missing version 1 fields and indexes, and sets the schema version in one transaction. Existing usage and custom views are preserved.
 
+Some databases contain both `<native-id>` and `antigravity:<native-id>` for the same AGY conversation. The dashboard combines them before applying date filters. It matches calls by event ID or, when both IDs are missing, by instant, model and normalized token counts. A call without a timestamp uses its own snapshot's session time. The same matches determine which reported charges count toward the bill.
+
 Both usage tables retain input, cached input, output, reasoning output, cache writes (including 5-minute and 1-hour splits), and total tokens. Session activity fields support filtering; events preserve missing timestamps through `timestamp_missing`. `metadata_json` uses an allowlist for token provenance, capture revisions, response identities, and safe TPS facts. Transcript bodies, prompts, responses, and tool-output text are not stored.
 
 ## Token and cost semantics
@@ -28,6 +30,8 @@ New snapshots written through the shared API, including the current AGY writer, 
 - `output_tokens` includes reasoning output; reasoning is a subset.
 - Codex can report either `input + output` or `input + output + cache writes` as `total_tokens`. SQLite keeps either value in both tables. The dashboard adds the components for its usage and cost estimates and exposes the original session count as `reported_total_tokens` when the counts differ.
 - When Codex reports more tokens than the input, output and cache writes explain, the excess stays on the original call. It contributes to token totals without an invented component or rate.
+
+Older Python writers sometimes added missing session usage to the last retained call's `total_tokens` without changing that call's detailed counts. When the Codex or Claude session breakdown accounts for the difference, the dashboard prices those components at the session time. Any remaining unexplained tokens stay on the original call. This calculation leaves the stored rows unchanged.
 
 Legacy AGY rows use semantics version 1 and `cache_write_mode='embedded_in_input'`. Their cache-write estimate is already included in input and total. Readers preserve those totals but zero the cache-write fields to prevent double counting. The current AGY writer emits additive snapshots with zero cache writes: no cache-write field has been observed in agy's recorded usage, so AGY cache writes are recorded as 0.
 

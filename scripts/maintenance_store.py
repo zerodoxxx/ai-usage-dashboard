@@ -34,13 +34,15 @@ def read_usage_sessions(provider: str, db_path: str | Path | None = None) -> lis
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA query_only = ON')
         conn.execute('BEGIN')
-        required = {'session_id', 'provider', 'input_tokens', 'cached_input_tokens',
+        # Retain the original reader's schema checks, including the columns
+        # used to identify models and order sessions and events.
+        required = {'session_id', 'provider', 'model', 'timestamp', 'input_tokens', 'cached_input_tokens',
                     'output_tokens', 'reasoning_output_tokens', 'total_tokens',
                     'cache_write_tokens', 'cache_write_5m_tokens', 'cache_write_1h_tokens',
                     'cache_write_mode', 'metadata_json', 'activity_at', 'end_time'}
         columns = {row[1] for row in conn.execute('PRAGMA table_info(sessions)')}
         event_columns = {row[1] for row in conn.execute('PRAGMA table_info(token_events)')}
-        if not required <= columns or not {'session_id', 'provider'} <= event_columns:
+        if not required <= columns or not {'session_id', 'provider', 'step_index'} <= event_columns:
             raise sqlite3.DatabaseError('usage database lacks required retention fields')
         rows = conn.execute("""
             SELECT s.*, EXISTS (SELECT 1 FROM token_events e

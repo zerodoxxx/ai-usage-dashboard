@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 mod models;
+mod paired;
 #[cfg(test)]
 mod tests;
 
@@ -384,11 +385,11 @@ impl Totals {
         }
         self.latest = self.latest.max(e.at);
     }
-    fn residual(&self, total: Tokens, reported: bool) -> Tokens {
+    fn missing_components(&self, total: Tokens) -> Tokens {
         let t = self.tokens;
         let w5 = (total.w5 - t.w5).max(0);
         let w1 = (total.w1 - t.w1).max(0);
-        let mut remainder = Tokens {
+        Tokens {
             uncached: (total.uncached - t.uncached).max(0),
             cached: (total.cached - t.cached).max(0),
             output: (total.output - t.output).max(0),
@@ -397,7 +398,30 @@ impl Totals {
             w5,
             w1,
             unclassified: 0,
+        }
+    }
+    fn remove_legacy_padding(&mut self, total: Tokens, events: &mut [Event]) {
+        // Python's _reconcile_event_totals added a session shortfall only to
+        // the final event's total. Recover it at the session time when the
+        // header explains the entire difference in classified components.
+        // Never move a total-only call or the header's own unexplained tokens.
+        let Some(last) = events.last_mut() else {
+            return;
         };
+        let padding = self.tokens.unclassified - total.unclassified;
+        if padding > 0
+            && padding <= last.tokens.unclassified
+            && last.tokens.total() > last.tokens.unclassified
+            && self.tokens.total() == total.total()
+            && self.missing_components(total).total() == padding
+        {
+            last.tokens.unclassified -= padding;
+            self.tokens.unclassified -= padding;
+        }
+    }
+    fn residual(&self, total: Tokens, reported: bool) -> Tokens {
+        let t = self.tokens;
+        let mut remainder = self.missing_components(total);
         if reported || t.unclassified > 0 || total.unclassified > 0 {
             // Preserve components we can reconcile. If the retained calls
             // classify more of a category than the header does, the positive
@@ -439,6 +463,19 @@ impl Totals {
         }
         if bounded && let Some(t) = self.latest {
             r["activity_at"] = iso(t).into();
+        }
+        // After slicing a merged AGY history, this window may contain only
+        // recorded calls or only estimates, even though the lifetime row mixed both.
+        if r["token_source"] == "mixed"
+            && r["tool"] == "antigravity"
+            && let Some(first) = s.events.first()
+            && s.events.iter().all(|e| e.source == first.source)
+        {
+            let source = first.source.as_ref();
+            r["token_source"] = source.into();
+            r["estimated"] = (source == "estimated").into();
+            r["metadata"]["token_source"] = source.into();
+            r["metadata"]["estimated"] = (source == "estimated").into();
         }
         if r["reported_cost_usd"].is_number() {
             r["reported_cost_usd"] = self.cost.usd.into();
@@ -515,124 +552,106 @@ fn provider(tool: &'static str) -> &'static str {
         tool
     }
 }
-// Determine how much of a second reported snapshot represents new events.
-// Event IDs are the preferred identity; old rows without IDs use a fingerprint.
-fn paired_reported_cost(
-    stmt: &mut Statement<'_>,
-    id: &str,
-    raw_cost: Cost,
-    old_cost: Cost,
-) -> SqlResult<(Cost, bool)> {
-    // The final column comes from the same SQL identity predicate used to
-    // remove duplicate rows, so cost allocation cannot disagree with dedup.
-    let mut rows = stmt.query(rusqlite::params![
-        id,
-        format!("antigravity:{id}"),
-        "antigravity"
-    ])?;
-    let (mut raw_count, mut old_count, mut raw_unique, mut old_unique) = (0, 0, 0, 0);
-    let (mut total, mut unique, mut calls, mut unique_calls) = (0, 0, 0, 0);
-    while let Some(row) = rows.next()? {
-        let is_raw = text(row, 0) == id;
-        let matched = count(row, 20) > 0;
-        if is_raw {
-            raw_count += 1;
-            if !matched {
-                raw_unique += 1;
-            }
-        } else {
-            old_count += 1;
-            let tokens = usage(row, "antigravity").total();
-            let meta = serde_json::from_str::<Value>(text(row, 11)).unwrap_or_default();
-            let n = meta["call_count"].as_i64().unwrap_or(1).max(0);
-            total += tokens;
-            calls += n;
-            if !matched {
-                old_unique += 1;
-                unique += tokens;
-                unique_calls += n;
-            }
-        }
-    }
-    if raw_count == 0 || old_count == 0 {
-        return Ok((
-            if raw_cost.usd >= old_cost.usd {
-                raw_cost
+
+/// Display fields and fallback values belong to the source snapshot. An old
+/// Antigravity fragment may describe a different part of the conversation.
+struct SessionHeader<'a> {
+    id: &'a str,
+    model: &'a str,
+    title: Option<String>,
+    created: Option<Time>,
+    start: Option<Time>,
+    end: Option<Time>,
+    activity: Option<Time>,
+    meta: Value,
+    source: String,
+    estimated: bool,
+}
+
+impl<'a> SessionHeader<'a> {
+    fn read(header: &'a Row<'_>, tool: &str, zone: chrono_tz::Tz) -> SqlResult<Self> {
+        let start = parse(text(header, 20), zone).or_else(|| {
+            // Migrated AGY tables can have a null start_time and a valid timestamp.
+            if tool == "antigravity" && matches!(text(header, 10), "" | "embedded_in_input") {
+                parse(text(header, 2), zone)
             } else {
-                old_cost
-            },
-            false,
-        ));
+                None
+            }
+        });
+        let mut meta = serde_json::from_str::<Value>(text(header, 11))
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let provenance = token_source(meta["token_source"].as_str());
+        let estimated = match provenance {
+            Some("estimated") => true,
+            Some("reported") => false,
+            _ => meta["estimated"]
+                .as_bool()
+                .unwrap_or(provenance.is_none() && tool == "antigravity"),
+        };
+        let source = provenance
+            .unwrap_or(if estimated { "estimated" } else { "reported" })
+            .to_owned();
+        meta["estimated"] = estimated.into();
+        meta["token_source"] = source.as_str().into();
+        Ok(Self {
+            id: text(header, 0),
+            model: text(header, 1).trim(),
+            title: header.get(18)?,
+            created: parse(text(header, 19), zone),
+            start,
+            end: parse(text(header, 21), zone),
+            activity: parse(text(header, 22), zone),
+            meta,
+            source,
+            estimated,
+        })
     }
-    if old_unique == 0 {
-        return Ok((raw_cost, false));
+
+    fn fallback(&self) -> Option<Time> {
+        self.created.or(self.start).or(self.end).or(self.activity)
     }
-    if raw_unique == 0 {
-        return Ok((old_cost, true));
+
+    fn merge(&mut self, other: Self) {
+        self.created = self.created.into_iter().chain(other.created).min();
+        self.start = self.start.into_iter().chain(other.start).min();
+        self.end = self.end.max(other.end);
+        self.activity = self.activity.max(other.activity);
+        let length = |title: &Option<String>| title.as_deref().map_or(0, |s| s.chars().count());
+        if length(&other.title) > length(&self.title) {
+            self.title = other.title;
+        }
+        if self.source != other.source {
+            self.source = "mixed".into();
+            self.estimated = false;
+            self.meta["token_source"] = "mixed".into();
+            self.meta["estimated"] = false.into();
+        }
+        self.meta["merged_session_count"] = (self.meta["merged_session_count"]
+            .as_u64()
+            .unwrap_or(1)
+            .saturating_add(1))
+        .into();
     }
-    let share = if total > 0 {
-        unique as f64 / total as f64
-    } else if calls > 0 {
-        unique_calls as f64 / calls as f64
-    } else {
-        1.0
-    };
-    let mut cost = raw_cost;
-    cost.usd += old_cost.usd * share;
-    cost.baseline += old_cost.baseline * share;
-    cost.savings += old_cost.savings * share;
-    for (dest, value) in cost.split.iter_mut().zip(old_cost.split) {
-        *dest += value * share;
-    }
-    Ok((cost, true))
 }
 
 fn session_row(
     header: &Row<'_>,
     stmt: Option<&mut Statement<'_>>,
     paired: Option<&Row<'_>>,
-    pair_cost: Option<(Cost, bool)>,
     tool: &str,
     window: &Window,
     pricing: &mut Pricing<'_>,
 ) -> SqlResult<Option<Session>> {
-    let id = text(header, 0);
     let zone = window.end.timezone();
-    let created = parse(text(header, 19), zone);
-    // Adding the nullable start_time column to an original AGY table must
-    // not hide the timestamp that used to locate aggregate-only sessions.
-    let start = parse(text(header, 20), zone).or_else(|| {
-        if tool == "antigravity" && matches!(text(header, 10), "" | "embedded_in_input") {
-            parse(text(header, 2), zone)
-        } else {
-            None
-        }
-    });
-    let end = parse(text(header, 21), zone);
-    let activity = parse(text(header, 22), zone);
-    let fallback = created.or(start).or(end).or(activity);
-    let mut meta = serde_json::from_str::<Value>(text(header, 11))
-        .ok()
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    let provenance = token_source(meta["token_source"].as_str());
-    let estimated = match provenance {
-        Some("estimated") => true,
-        Some("reported") => false,
-        _ => meta["estimated"]
-            .as_bool()
-            .unwrap_or(provenance.is_none() && tool == "antigravity"),
-    };
-    let source = provenance
-        .unwrap_or(if estimated { "estimated" } else { "reported" })
-        .to_owned();
-    meta["estimated"] = estimated.into();
-    meta["token_source"] = source.as_str().into();
-    let state_only = meta["capture_quality"] == "state-summary";
-    let expected = count(header, 24);
-    let hmodel = text(header, 1).trim();
+    let mut info = SessionHeader::read(header, tool, zone)?;
+    let old_info = paired
+        .map(|row| SessionHeader::read(row, tool, zone))
+        .transpose()?;
+    let mut overlap = paired.map(|_| paired::Overlap::default());
     let mut header_usage = usage(header, tool);
-    let mut expected = expected;
+    let mut expected = count(header, 24);
     let mut header_cost = reported(header);
     if let Some(other) = paired {
         let prior = usage(other, tool);
@@ -645,76 +664,101 @@ fn session_row(
         header_usage.w1 = header_usage.w1.max(prior.w1);
         header_usage.unclassified = header_usage.unclassified.max(prior.unclassified);
         expected = expected.max(count(other, 24));
-        if let Some(other_cost) = reported(other) {
-            if header_cost.is_none_or(|cost| other_cost.usd > cost.usd) {
-                header_cost = Some(other_cost);
-            }
-        }
     }
-    if let Some((cost, _)) = pair_cost {
-        header_cost = Some(cost);
-    }
-    let mut combined = hmodel.to_owned();
+    let mut combined = info.model.to_owned();
     let mut mixed = false;
     let mut events = Vec::new();
     let mut totals = Totals::default();
     let mut excluded_writes = 0;
     if let Some(stmt) = stmt {
-        let mut raw = if paired.is_some() {
-            stmt.query(rusqlite::params![id, format!("antigravity:{id}"), tool])?
-        } else {
-            stmt.query(rusqlite::params![id, tool])?
-        };
-        while let Some(row) = raw.next()? {
-            let at = if count(row, 18) > 0 {
-                None
-            } else {
-                parse(text(row, 2), zone)
-            }
-            .or(fallback);
-            let t = usage(row, tool);
-            if t.writes > 0 && tool == "codex" {
-                excluded_writes += t.codex_excluded_writes(count(row, 17));
-            }
-            let raw_meta = text(row, 11);
-            let legacy;
-            let em = match serde_json::from_str::<Meta<'_>>(raw_meta) {
-                Ok(m) => m,
-                Err(_) => {
-                    legacy = serde_json::from_str::<Value>(raw_meta).unwrap_or_default();
-                    Meta::tolerant(&legacy)
-                }
-            };
-            let mut model = text(row, 1).trim();
-            if model.is_empty() {
-                model = hmodel
-            }
-            if !mixed && !matches!(model, "" | "mixed" | "unknown") && combined != model {
-                if matches!(combined.as_str(), "" | "mixed" | "unknown") {
-                    combined = model.to_owned();
+        for owner in std::iter::once(&info).chain(old_info.iter()) {
+            let mut raw = stmt.query([owner.id, tool])?;
+            let fallback = owner.fallback();
+            let state_only = owner.meta["capture_quality"] == "state-summary";
+            while let Some(row) = raw.next()? {
+                let at = if count(row, 18) > 0 {
+                    None
                 } else {
-                    mixed = true;
-                    combined = "mixed".to_owned();
+                    parse(text(row, 2), zone)
                 }
+                .or(fallback);
+                let t = usage(row, tool);
+                if t.writes > 0 && tool == "codex" {
+                    excluded_writes += t.codex_excluded_writes(count(row, 17));
+                }
+                let raw_meta = text(row, 11);
+                let legacy;
+                let em = match serde_json::from_str::<Meta<'_>>(raw_meta) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        legacy = serde_json::from_str::<Value>(raw_meta).unwrap_or_default();
+                        Meta::tolerant(&legacy)
+                    }
+                };
+                let mut model = text(row, 1).trim();
+                if model.is_empty() {
+                    model = owner.model
+                }
+                let size = if tool == "codex" && !state_only && em.single_request() {
+                    em.request_input_tokens.filter(|n| *n >= 0).or_else(|| {
+                        text(row, 19)
+                            .starts_with("resp_")
+                            .then_some(t.uncached + t.cached)
+                    })
+                } else {
+                    None
+                };
+                let e = pricing.event(model, at, t, &owner.source, em, size, reported(row));
+                if let Some(pair) = overlap.as_mut()
+                    && !pair.include(owner.id != info.id, text(row, 19), count(row, 17), &e)
+                {
+                    continue;
+                }
+                if !mixed && !matches!(model, "" | "mixed" | "unknown") && combined != model {
+                    if matches!(combined.as_str(), "" | "mixed" | "unknown") {
+                        combined = model.to_owned();
+                    } else {
+                        mixed = true;
+                        combined = "mixed".to_owned();
+                    }
+                }
+                if events.is_empty() {
+                    events.reserve(expected.clamp(1, 4096) as usize);
+                }
+                totals.add(&e);
+                events.push(e);
             }
-            let size = if tool == "codex" && !state_only && em.single_request() {
-                em.request_input_tokens.filter(|n| *n >= 0).or_else(|| {
-                    text(row, 19)
-                        .starts_with("resp_")
-                        .then_some(t.uncached + t.cached)
-                })
-            } else {
-                None
-            };
-            let e = pricing.event(model, at, t, &source, em, size, reported(row));
-            if events.is_empty() {
-                events.reserve(expected.clamp(1, 4096) as usize);
-            }
-            totals.add(&e);
-            events.push(e);
         }
     }
-    if let Some((cost, true)) = pair_cost {
+    let mut redistribute = None;
+    if let (Some(pair), Some(old)) = (&overlap, old_info) {
+        if pair.has_new_events() {
+            info.merge(old);
+        }
+        if let Some(old_cost) = paired.and_then(reported) {
+            header_cost = Some(if let Some(raw_cost) = header_cost {
+                let (cost, allocate) = pair.reported_cost(raw_cost, old_cost);
+                redistribute = allocate.then_some(cost);
+                cost
+            } else {
+                old_cost
+            });
+        }
+    }
+    let fallback = info.fallback();
+    let SessionHeader {
+        id,
+        title,
+        created,
+        start,
+        end,
+        activity,
+        meta,
+        source,
+        estimated,
+        ..
+    } = info;
+    if let Some(cost) = redistribute {
         // The old merger rebuilds event charges when reported snapshots have
         // distinct events, then allocates the merged reported total by usage.
         let token_total = totals.tokens.total();
@@ -736,6 +780,9 @@ fn session_row(
     }
     // Reconcile only after counting the entire session. Filtering rows before
     // this point would charge out-of-window usage again at the fallback time.
+    if totals.tokens.unclassified > 0 && tool != "antigravity" {
+        totals.remove_legacy_padding(header_usage, &mut events);
+    }
     let all_reported =
         header_cost.is_some() && !events.is_empty() && events.iter().all(|event| event.reported);
     // A reported header can cover more than the retained calls. Include its
@@ -842,7 +889,7 @@ fn session_row(
     };
     let prefix = format!("{tool}:");
     let mut row = json!({
-        "id":id.strip_prefix(&prefix).unwrap_or(id),"tool":tool,"title":header.get::<_,Option<String>>(18)?,
+        "id":id.strip_prefix(&prefix).unwrap_or(id),"tool":tool,"title":title,
         "model":combined,"created_at":utc(created),"start_time":utc(start),"end_time":utc(end),
         "activity_at":utc(activity),"reasoning_effort":header.get::<_,Option<String>>(23)?,
         "cost_available":available&&!unpriced_tier,"cost_source":cost_source,"pricing_status":status,
@@ -903,6 +950,13 @@ fn session_row(
             authoritative.w5 = authoritative.w5.max(totals.tokens.w5);
             authoritative.w1 = authoritative.w1.max(totals.tokens.w1);
             authoritative.unclassified = authoritative.unclassified.max(totals.tokens.unclassified);
+            // Neither individual receipt is a provider total for the union.
+            if overlap
+                .as_ref()
+                .is_some_and(paired::Overlap::has_new_events)
+            {
+                reported_total = reported_total.max(authoritative.total());
+            }
         }
         totals.tokens = authoritative;
     }
@@ -1019,8 +1073,6 @@ fn read<T>(
     // AGY IDs. Join the event streams before slicing so an event is counted
     // once even if only one copy has a timestamp inside the selected window.
     let mut pairs = HashSet::new();
-    let mut paired_details = None;
-    let mut paired_stats = None;
     let mut pair_header = None;
     if tool == "all" || tool == "antigravity" {
         let provider_filter = if headers.contains("provider") {
@@ -1042,54 +1094,6 @@ fn read<T>(
                 "SELECT {} FROM sessions WHERE session_id=?{header_filter}",
                 fields(&headers, HEAD)
             ))?);
-        }
-        if !pairs.is_empty() && events.contains("session_id") {
-            let fingerprint = [
-                "timestamp",
-                "model",
-                "input_tokens",
-                "cached_input_tokens",
-                "output_tokens",
-                "reasoning_output_tokens",
-                "cache_write_tokens",
-                "cache_write_5m_tokens",
-                "cache_write_1h_tokens",
-                "total_tokens",
-            ]
-            .into_iter()
-            .filter(|c| events.contains(*c))
-            .map(|c| format!("e.{c} IS t.{c}"))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-            let no_id_match = if fingerprint.is_empty() {
-                "0".to_string()
-            } else {
-                fingerprint
-            };
-            let same = if events.contains("event_id") {
-                format!(
-                    "((t.event_id IS NOT NULL AND t.event_id != '' AND e.event_id=t.event_id) OR ((t.event_id IS NULL OR t.event_id='') AND (e.event_id IS NULL OR e.event_id='') AND {no_id_match}))"
-                )
-            } else {
-                no_id_match
-            };
-            let order = if events.contains("step_index") {
-                " ORDER BY t.step_index, (t.session_id != ?1)"
-            } else {
-                ""
-            };
-            let event_provider = if events.contains("provider") {
-                "t.provider=?3"
-            } else {
-                "?3 IS NOT NULL"
-            };
-            let match_provider = if events.contains("provider") {
-                "e.provider=?3 AND"
-            } else {
-                ""
-            };
-            paired_details = Some(db.prepare(&format!("SELECT {} FROM token_events t WHERE t.session_id IN (?1,?2) AND {event_provider} AND (t.session_id=?1 OR NOT EXISTS (SELECT 1 FROM token_events e WHERE e.session_id=?1 AND {match_provider} {same})){order}", fields(&events, DETAIL)))?);
-            paired_stats = Some(db.prepare(&format!("SELECT {}, EXISTS (SELECT 1 FROM token_events e WHERE e.session_id=CASE WHEN t.session_id=?1 THEN ?2 ELSE ?1 END AND {match_provider} {same}) FROM token_events t WHERE t.session_id IN (?1,?2) AND {event_provider}", fields(&events, DETAIL)))?);
         }
     }
     let (coarse, lower, upper) = candidates(&headers, &events, window);
@@ -1141,33 +1145,17 @@ fn read<T>(
                     .as_mut()
                     .unwrap()
                     .query_row([format!("antigravity:{id}")], |other| {
-                        let pair_cost =
-                            match (reported(header), reported(other), paired_stats.as_mut()) {
-                                (Some(raw), Some(old), Some(stmt)) => {
-                                    Some(paired_reported_cost(stmt, id, raw, old)?)
-                                }
-                                _ => None,
-                            };
                         session_row(
                             header,
-                            paired_details.as_mut(),
+                            details.as_mut(),
                             Some(other),
-                            pair_cost,
                             source,
                             window,
                             &mut pricing,
                         )
                     })?
             } else {
-                session_row(
-                    header,
-                    details.as_mut(),
-                    None,
-                    None,
-                    source,
-                    window,
-                    &mut pricing,
-                )?
+                session_row(header, details.as_mut(), None, source, window, &mut pricing)?
             };
             if let Some(s) = session {
                 let key = text(header, 22);

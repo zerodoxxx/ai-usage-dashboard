@@ -19,6 +19,7 @@ fn main() {
         "native/pricing/feed.rs",
         "native/store.rs",
         "native/store/models.rs",
+        "native/store/paired.rs",
         "native/types.rs",
         "native/views.rs",
     ] {

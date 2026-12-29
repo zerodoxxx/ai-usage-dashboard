@@ -730,6 +730,71 @@ def test_native_hooks_are_verified_without_executing_them(native_home):
         assert rows[f'{provider}.{event}.db']['status'] == 'OK'
 
 
+@pytest.mark.parametrize('provider,directory,flag', [
+    ('codex', '.codex', '--codex-home'),
+    ('claude', '.claude', '--claude-home'),
+    ('agy', '.gemini', '--gemini-home'),
+])
+@pytest.mark.parametrize('command_path', ['alias', 'real'])
+def test_native_hooks_accept_symlinked_provider_home(
+    native_home, tmp_path, provider, directory, flag, command_path,
+):
+    home, db = native_home
+    alias = home / directory
+    real = tmp_path / (provider + '-real-home')
+    alias.rename(real)
+    alias.symlink_to(real, target_is_directory=True)
+    exe = Path(os.environ.get('AI_USAGE_TEST_BINARY', str(doctor.PROJECT_ROOT / 'target/release/ai-usage-dashboard')))
+    install_home = alias if command_path == 'alias' else real
+    with subprocess.Popen(
+        [str(exe), 'install-hooks', provider, flag, str(install_home), '--db', str(db)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as proc:
+        stdout, stderr = proc.communicate(timeout=10)
+        assert proc.returncode == 0, (stdout, stderr)
+    rows = _rows(doctor.diagnose(home))
+    for event in doctor.EVENTS[provider]:
+        assert rows[f'{provider}.{event}.present']['status'] == 'OK'
+        assert rows[f'{provider}.{event}.release']['status'] == 'OK'
+
+
+@pytest.mark.parametrize('component', ['publisher', 'releases', 'release', 'executable'])
+def test_native_hook_rejects_symlinks_below_aliased_provider_home(native_home, tmp_path, component):
+    home, _ = native_home
+    alias = home / '.claude'
+    real = tmp_path / 'claude-real-home'
+    alias.rename(real)
+    alias.symlink_to(real, target_is_directory=True)
+    config = json.loads((alias / 'settings.json').read_text())
+    executable = Path(shlex.split(config['hooks']['Stop'][0]['hooks'][0]['command'])[0])
+    publisher = real / 'usage-publisher'
+    target = {
+        'publisher': publisher,
+        'releases': publisher / 'releases',
+        'release': real / executable.relative_to(alias).parent,
+        'executable': real / executable.relative_to(alias),
+    }[component]
+    moved = tmp_path / 'outside-publisher'
+    target.rename(moved)
+    target.symlink_to(moved, target_is_directory=component != 'executable')
+    rows = _rows(doctor.diagnose(home))
+    assert rows['claude.Stop.present']['status'] == 'OK'
+    assert rows['claude.Stop.release']['status'] == 'FAIL'
+
+
+@pytest.mark.parametrize('provider', ['codex', 'claude'])
+def test_legacy_hooks_accept_symlinked_provider_home(healthy, tmp_path, provider):
+    home, _ = healthy
+    alias = home / f'.{provider}'
+    real = tmp_path / (provider + '-real-home')
+    alias.rename(real)
+    alias.symlink_to(real, target_is_directory=True)
+    rows = _rows(doctor.diagnose(home))
+    for event in doctor.EVENTS[provider]:
+        assert rows[f'{provider}.{event}.present']['status'] == 'OK'
+        assert rows[f'{provider}.{event}.release']['status'] == 'OK'
+
+
 def test_native_hook_rejects_missing_or_tampered_binary(native_home):
     home, _ = native_home
     hooks = json.loads((home/'.codex/hooks.json').read_text())

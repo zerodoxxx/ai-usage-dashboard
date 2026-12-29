@@ -913,3 +913,26 @@ def test_retention_fails_closed_with_invalid_sqlite_capture(tmp_path: Path, dama
     assert plan.trees == []
     assert plan.error or plan.skipped
     assert all(path.exists() for path in paths)
+
+
+@pytest.mark.parametrize(('table', 'column'), [
+    ('sessions', 'model'),
+    ('sessions', 'timestamp'),
+    ('token_events', 'step_index'),
+])
+def test_retention_rejects_schema_dashboard_cannot_read(
+    tmp_path: Path, table: str, column: str,
+) -> None:
+    now = datetime(2026, 10, 2, 12, tzinfo=timezone.utc)
+    root = tmp_path / 'codex'
+    root.mkdir()
+    db = tmp_path / 'usage.db'
+    paths, _ = _make_capture(root, db, now=now, capture_child=False, root_fragments=1)
+    with sqlite3.connect(db) as connection:
+        connection.execute(f'ALTER TABLE {table} RENAME COLUMN {column} TO missing_{column}')
+
+    plan = build_retention_plan(now=now, codex_dir=root, db_path=db)
+
+    assert plan.trees == []
+    assert plan.error
+    assert all(path.exists() for path in paths)

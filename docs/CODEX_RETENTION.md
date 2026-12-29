@@ -14,6 +14,8 @@ python scripts/codex_retention.py
 
 The preview reports aggregate eligible trees, threads, transcript count, bytes, and skip reasons. The database must exist, be readable, and contain provider-tagged Codex rows. Missing, unreadable, provider-less, Codex-empty, or legacy-path databases stop the run.
 
+Retention also stops if the capture schema lacks required fields, including `sessions.model`, `sessions.timestamp` or `token_events.step_index`. A successful backup verifies the copy but cannot establish that the dashboard can display the captured usage.
+
 For every rollout fragment, retention independently reads raw token records and checks that the matching `provider='codex'`, `session_id='codex:<native-id>'` snapshot covers input, cached and uncached input, output, cache writes (including lifetime splits), reasoning output, and total tokens. It also requires capture metadata matching the resolved-path hash, modification time, change time, and size. Provider-wide backfill flags alone do not prove capture.
 
 A session needs positive tokens and verified events; a state-summary-only snapshot is insufficient. Sources must remain inside the verified Codex home and must not be symlinked or change during verification. Unsafe directories or scan failures stop the plan.
