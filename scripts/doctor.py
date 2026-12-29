@@ -290,12 +290,13 @@ def diagnose(home: Path | None = None) -> dict:
 
             def publisher_path(value: str) -> Path:
                 path = _expand(value, home)
-                try:
-                    # Resolve only the provider home, not components that must
-                    # still be checked for symlinks in the publisher tree.
-                    return root.parent / path.relative_to(provider_home)
-                except ValueError:
-                    return path
+                # Setup may have used a symlink to HOME or to the provider
+                # home. Keep every component within the publisher tree literal
+                # so release and executable symlinks are still detected.
+                for publisher in reversed(path.parents):
+                    if publisher.name == root.name and publisher.parent.resolve() == root.parent:
+                        return root / path.relative_to(publisher)
+                return path
 
             stable_native = (name == "codex" and parts[1] == "codex-hook"
                              and Path(parts[0]).is_absolute() and publisher_path(parts[0]) == root / "launch.py")

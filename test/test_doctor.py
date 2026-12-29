@@ -730,6 +730,31 @@ def test_native_hooks_are_verified_without_executing_them(native_home):
         assert rows[f'{provider}.{event}.db']['status'] == 'OK'
 
 
+def test_doctor_accepts_native_setup_under_a_symlinked_user_home(native_home, tmp_path):
+    home, _ = native_home
+    real = tmp_path / 'physical home'
+    home.rename(real)
+    home.symlink_to(real, target_is_directory=True)
+    for inspected in (home, real):
+        rows = _rows(doctor.diagnose(inspected))
+        for provider, events in doctor.EVENTS.items():
+            for event in events:
+                for check in ('present', 'release', 'db'):
+                    assert rows[f'{provider}.{event}.{check}']['status'] == 'OK'
+
+
+def test_native_hook_cannot_reenter_the_provider_home_from_inside_a_publisher(native_home):
+    home, _ = native_home
+    claude = home / '.claude'
+    publisher = claude / 'usage-publisher'
+    loopback = publisher / 'back-to-home'
+    loopback.symlink_to(claude, target_is_directory=True)
+    config = claude / 'settings.json'
+    config.write_text(config.read_text().replace(str(publisher), str(loopback / publisher.name)))
+    rows = _rows(doctor.diagnose(home))
+    assert rows['claude.Stop.present']['status'] == 'FAIL'
+
+
 @pytest.mark.parametrize('provider,directory,flag', [
     ('codex', '.codex', '--codex-home'),
     ('claude', '.claude', '--claude-home'),

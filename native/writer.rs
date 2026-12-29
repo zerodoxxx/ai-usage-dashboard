@@ -82,6 +82,9 @@ impl Snapshot {
 }
 #[path = "writer/legacy.rs"]
 mod legacy;
+#[path = "writer/setup.rs"]
+mod setup;
+pub use setup::prepare_setup_database;
 #[path = "writer/merge.rs"]
 mod merge;
 #[path = "writer/rows.rs"]

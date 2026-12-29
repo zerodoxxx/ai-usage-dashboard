@@ -347,3 +347,311 @@ fn upgrading_keeps_aggregate_only_legacy_usage_on_its_original_day() {
     assert_eq!(after[0]["total_tokens"], 40);
     assert_eq!(before[0]["activity_at"], after[0]["activity_at"]);
 }
+
+#[test]
+fn setup_upgrades_legacy_only_after_private_verified_backup() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("legacy.db");
+    let c = Connection::open(&db).unwrap();
+    c.execute_batch(LEGACY_SCHEMA).unwrap();
+    c.execute_batch("PRAGMA journal_mode=WAL; UPDATE sessions SET total_tokens=321")
+        .unwrap();
+    writer::prepare_setup_database(&db, None).unwrap();
+    let backups: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().contains("backup"))
+        .collect();
+    assert_eq!(backups.len(), 1);
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::metadata(&backups[0]).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let saved = Connection::open(&backups[0]).unwrap();
+    assert_eq!(
+        saved
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        saved
+            .query_row("SELECT total_tokens FROM sessions", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        321
+    );
+    assert_eq!(
+        c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn setup_copies_wal_source_without_changing_it_or_overwriting_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.db");
+    let target = dir.path().join("shared.db");
+    let c = Connection::open(&source).unwrap();
+    c.execute_batch(LEGACY_SCHEMA).unwrap();
+    c.execute_batch("PRAGMA journal_mode=WAL; UPDATE sessions SET total_tokens=456")
+        .unwrap();
+    writer::prepare_setup_database(&target, Some(&source)).unwrap();
+    let copied = Connection::open(&target).unwrap();
+    assert_eq!(
+        copied
+            .pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+    assert_eq!(
+        copied
+            .query_row("SELECT total_tokens FROM sessions", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        456
+    );
+    assert_eq!(
+        copied
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(writer::prepare_setup_database(&target, Some(&source)).is_err());
+}
+
+#[test]
+fn setup_rejects_unrecognized_v1_and_preserves_capture_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("bad.db");
+    let c = Connection::open(&bad).unwrap();
+    c.execute_batch("CREATE TABLE unrelated(secret TEXT); INSERT INTO unrelated VALUES ('keep'); PRAGMA user_version=1").unwrap();
+    assert!(writer::prepare_setup_database(&bad, None).is_err());
+    assert_eq!(
+        c.query_row("SELECT secret FROM unrelated", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "keep"
+    );
+    let good = dir.path().join("good.db");
+    writer::ensure_schema(&good).unwrap();
+    let c = Connection::open(&good).unwrap();
+    c.execute_batch("INSERT INTO usage_capture_state VALUES ('codex',1,'done','now')")
+        .unwrap();
+    writer::prepare_setup_database(&good, None).unwrap();
+    assert_eq!(
+        c.query_row(
+            "SELECT backfill_completed_at FROM usage_capture_state",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "done"
+    );
+}
+
+#[test]
+fn setup_refuses_invalid_copy_and_keeps_failed_upgrade_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("unrelated.db");
+    let target = dir.path().join("target.db");
+    Connection::open(&bad)
+        .unwrap()
+        .execute_batch("CREATE TABLE unrelated(id INTEGER)")
+        .unwrap();
+    assert!(writer::prepare_setup_database(&target, Some(&bad)).is_err());
+    assert!(!target.exists());
+    let legacy = dir.path().join("legacy.db");
+    let c = Connection::open(&legacy).unwrap();
+    c.execute_batch(LEGACY_SCHEMA).unwrap();
+    c.execute_batch("CREATE VIEW idx_sessions_provider_date AS SELECT 1")
+        .unwrap();
+    assert!(writer::prepare_setup_database(&legacy, None).is_err());
+    assert_eq!(
+        c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let backups: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().contains("backup"))
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let saved = Connection::open(&backups[0]).unwrap();
+    assert_eq!(
+        saved
+            .query_row("SELECT total_tokens FROM sessions", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        120
+    );
+}
+
+#[test]
+fn setup_initializes_missing_and_empty_databases() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["missing.db", "empty.db"] {
+        let db = dir.path().join(name);
+        if name == "empty.db" {
+            Connection::open(&db).unwrap();
+        }
+        writer::prepare_setup_database(&db, None).unwrap();
+        let c = Connection::open(&db).unwrap();
+        assert_eq!(
+            c.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+        assert_eq!(
+            c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+}
+
+#[test]
+fn setup_rejects_v1_missing_a_required_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("missing-key.db");
+    let c = Connection::open(&db).unwrap();
+    let schema = include_str!("../native/writer/schema.sql").replace(
+        "UNIQUE(session_id, step_index)",
+        "UNIQUE(session_id, model, step_index)",
+    );
+    c.execute_batch(&schema).unwrap();
+    c.execute_batch("PRAGMA user_version=1").unwrap();
+    assert!(writer::prepare_setup_database(&db, None).is_err());
+    assert_eq!(
+        c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn setup_copies_v1_source_and_preserves_capture_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("old-python.db");
+    let target = dir.path().join("shared.db");
+    writer::ensure_schema(&source).unwrap();
+    let c = Connection::open(&source).unwrap();
+    c.execute_batch("PRAGMA journal_mode=WAL; INSERT INTO sessions(session_id,timestamp,date,model,updated_at,total_tokens) VALUES ('old','time','day','model','time',789); INSERT INTO usage_capture_state VALUES ('codex',1,'done','now')").unwrap();
+    writer::prepare_setup_database(&target, Some(&source)).unwrap();
+    let copied = Connection::open(&target).unwrap();
+    assert_eq!(
+        copied
+            .pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+    assert_eq!(
+        copied
+            .query_row("SELECT total_tokens FROM sessions", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        789
+    );
+    assert_eq!(
+        copied
+            .query_row(
+                "SELECT backfill_completed_at FROM usage_capture_state",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "done"
+    );
+    assert_eq!(
+        c.query_row("SELECT total_tokens FROM sessions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        789
+    );
+}
+
+#[test]
+fn setup_enables_wal_after_in_place_legacy_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("legacy.db");
+    let c = Connection::open(&db).unwrap();
+    c.execute_batch(LEGACY_SCHEMA).unwrap();
+    drop(c);
+    writer::prepare_setup_database(&db, None).unwrap();
+    let c = Connection::open(&db).unwrap();
+    assert_eq!(
+        c.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+}
+
+#[test]
+fn setup_never_reuses_or_deletes_orphaned_database_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("legacy.db");
+    Connection::open(&source)
+        .unwrap()
+        .execute_batch(LEGACY_SCHEMA)
+        .unwrap();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let target = dir.path().join(format!("shared{suffix}.db"));
+        let sidecar = dir.path().join(format!("shared{suffix}.db{suffix}"));
+        std::fs::write(&sidecar, "keep").unwrap();
+        for copy_from in [None, Some(source.as_path())] {
+            assert!(writer::prepare_setup_database(&target, copy_from).is_err());
+            assert!(!target.exists());
+            assert_eq!(std::fs::read(&sidecar).unwrap(), b"keep");
+        }
+    }
+}
+
+#[test]
+fn setup_rejects_a_legacy_layout_that_cannot_supply_event_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("legacy.db");
+    let c = Connection::open(&db).unwrap();
+    c.execute_batch(&LEGACY_SCHEMA.replace("id INTEGER PRIMARY KEY AUTOINCREMENT", "id TEXT"))
+        .unwrap();
+    assert!(writer::prepare_setup_database(&db, None).is_err());
+    assert_eq!(
+        c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn setup_backs_up_a_v1_store_before_repairing_missing_views_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("usage.db");
+    writer::ensure_schema(&db).unwrap();
+    let c = Connection::open(&db).unwrap();
+    c.execute_batch("DROP VIEW provider_daily_summary").unwrap();
+    for _ in 0..2 {
+        writer::prepare_setup_database(&db, None).unwrap();
+    }
+    let backups: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().contains("backup"))
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let sql = "SELECT count(*) FROM sqlite_schema WHERE name = 'provider_daily_summary'";
+    assert_eq!(c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    let backup = Connection::open(&backups[0]).unwrap();
+    assert_eq!(
+        backup.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(),
+        0
+    );
+}

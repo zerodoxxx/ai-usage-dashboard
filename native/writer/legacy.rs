@@ -118,7 +118,15 @@ pub(super) fn validate(c: &Connection) -> DbResult<()> {
             return Err("unrecognized legacy usage database schema".into());
         }
     }
-    if !has_unique_key(c, "sessions", &["session_id"])?
+    let event_id_key: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('token_events')
+            WHERE lower(name)='id' AND upper(type)='INTEGER' AND pk=1)
+         AND NOT EXISTS(SELECT 1 FROM pragma_table_info('token_events') WHERE pk>1)",
+        [],
+        |r| r.get(0),
+    )?;
+    if !event_id_key
+        || !has_unique_key(c, "sessions", &["session_id"])?
         || !has_unique_key(c, "token_events", &["session_id", "step_index"])?
     {
         return Err("legacy usage database lacks required unique keys".into());
@@ -140,6 +148,25 @@ pub(super) fn validate(c: &Connection) -> DbResult<()> {
         {
             return Err("unrecognized legacy capture state schema".into());
         }
+    }
+    Ok(())
+}
+
+/// Validate all columns and keys used by the shared version 1 writer.
+pub(super) fn validate_v1(c: &Connection) -> DbResult<()> {
+    validate(c)?;
+    for (table, additions) in [
+        ("sessions", SESSION_ADDITIONS),
+        ("token_events", EVENT_ADDITIONS),
+    ] {
+        let actual = columns(c, table)?;
+        if additions.iter().any(|(name, _)| !actual.contains(*name)) {
+            return Err("unrecognized version 1 usage database schema".into());
+        }
+    }
+    // validate() checks the capture table when present. Only v0 may omit it.
+    if columns(c, "usage_capture_state")?.is_empty() {
+        return Err("unrecognized version 1 capture state schema".into());
     }
     Ok(())
 }

@@ -20,6 +20,19 @@ ACTION=start
 FORCE_SETUP=false
 NICE_LEVEL="${DASHBOARD_NICE:-10}"
 
+SETUP_PID=""
+if [[ "${1:-}" == __setup-status ]]; then
+  [[ $# == 1 ]] || { echo "Invalid setup status arguments." >&2; exit 2; }
+  ACTION=setup-status
+  shift
+elif [[ "${1:-}" == __setup-restart ]]; then
+  [[ $# == 2 && "$2" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid setup restart arguments." >&2; exit 2; }
+  ACTION=setup-restart
+  SETUP_PID="$2"
+  OPEN_BROWSER=false
+  shift 2
+fi
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --port)
@@ -280,7 +293,33 @@ stop_dashboard() {
   echo "Dashboard stopped"
 }
 
-if managed_process; then
+if [[ "$ACTION" == setup-status ]]; then
+  if managed_process; then
+    if ! $PROCESS_STARTING && [[ "$RUNNING_BACKEND" == python ]]; then
+      printf '%s\n' "$RUNNING_PID"
+    elif $PROCESS_STARTING; then
+      echo "Dashboard is starting (PID $RUNNING_PID). See $LOG_FILE" >&2
+    fi
+  elif [[ -s "$PID_FILE" ]]; then
+    echo "Could not identify the dashboard process in $PID_FILE. See $LOG_FILE" >&2
+  fi
+  exit 0
+fi
+
+if [[ "$ACTION" == setup-restart ]]; then
+  if ! managed_process || $PROCESS_STARTING || [[ "$RUNNING_BACKEND" != python || "$RUNNING_PID" != "$SETUP_PID" ]]; then
+    echo "The previously identified Python dashboard is no longer running. See $LOG_FILE" >&2
+    exit 1
+  fi
+  PORT="$RUNNING_PORT"
+  prepare_native_binary
+  # Building can take time; check the marker and process identity again before signalling.
+  if ! managed_process || $PROCESS_STARTING || [[ "$RUNNING_BACKEND" != python || "$RUNNING_PID" != "$SETUP_PID" || "$RUNNING_PORT" != "$PORT" ]]; then
+    echo "The previously identified Python dashboard changed during preparation. See $LOG_FILE" >&2
+    exit 1
+  fi
+  stop_dashboard
+elif managed_process; then
   if [[ "$ACTION" == stop ]]; then
     stop_dashboard
     exit 0
@@ -408,13 +447,17 @@ exec nice -n "$nice_level" "$launch_script" "$@"
 '
 
 # LaunchServices inherits open's environment unless cleared; pass only dashboard settings.
+if [[ -n "${AI_USAGE_DB_PATH:-}" && "$AI_USAGE_DB_PATH" != /* &&
+      "$AI_USAGE_DB_PATH" != '~' && "$AI_USAGE_DB_PATH" != '~/'* ]]; then
+  export AI_USAGE_DB_PATH="$SCRIPT_DIR/$AI_USAGE_DB_PATH"
+fi
 open_env=(/usr/bin/env -i)
 while IFS= read -r name; do
   if [[ -n "${!name+set}" ]]; then
     open_env+=("$name=${!name}")
   fi
 done < <(compgen -e | grep -E '^(AI_USAGE_|DASHBOARD_)' || true; printf '%s\n' PATH HOME TMPDIR XDG_CACHE_HOME \
-  CLAUDE_CONFIG_DIR CLAUDE_DIR GEMINI_HOME T3CODE_HOME)
+  CLAUDE_CONFIG_DIR CLAUDE_DIR CODEX_HOME GEMINI_HOME T3CODE_HOME)
 
 if ! "${open_env[@]}" /usr/bin/open -n -g -j --env BASH_ENV= "$RUNNER_APP" --args -c "$worker_script" \
   runner-worker "$$" "$REQUEST_FILE" "$PID_FILE" "$LOG_FILE" "$PORT" "$NICE_LEVEL" "$APP_DIR/launch.sh" "${launch_args[@]}" >>"$LOG_FILE" 2>&1; then

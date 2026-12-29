@@ -18,13 +18,33 @@ Run the following from the repository root. The build needs current stable Rust 
 ./launch.sh
 ```
 
-`setup.sh` builds `target/release/ai-usage-dashboard` and offers an optional simulator key, hook installation and history import. Answering no to every question leaves capture configuration and history alone. To build without prompts, use `./scripts/build_native.sh`.
+`setup.sh` builds `target/release/ai-usage-dashboard` with Cargo. It never runs Python, pip or Conda, or creates a virtual environment. To build without prompts, use `./scripts/build_native.sh`.
+
+1. Skip the optional simulator key to keep your existing key and cached data.
+2. Choose the harnesses you use. Enter numbers or names separated by commas or spaces, such as `1,3` or `codex claude`. Enter `all` for all three or press Enter for none.
+3. Confirm whether to install or migrate the selected hooks. Setup checks every selected configuration before changing any hooks. Backups of changed files are saved alongside the originals. Unselected configurations stay untouched.
+4. Choose history imports individually. You can import without installing hooks. Skip imports if the database already contains your history.
+
+| Choice | Harness | Default hook configuration |
+|---|---|---|
+| `1`, `codex` | Codex | `~/.codex/hooks.json` |
+| `2`, `claude` | Claude Code | `~/.claude/settings.json` |
+| `3`, `agy`, `antigravity`, `gemini` | Antigravity CLI, App and IDE | `~/.gemini/config/hooks.json` |
+
+The third choice installs Antigravity's `agy-token-tracker` hooks. It leaves Gemini CLI's separate settings alone. The menu shows the actual paths, including overrides from `CODEX_HOME`, `CLAUDE_CONFIG_DIR` (or `CLAUDE_DIR`) and `GEMINI_HOME`. Check those paths if you used the previous Python installers with default homes. All changes require an explicit choice. Pressing Enter at every prompt only builds the executable.
 
 Rust handles HTTP, analytics, pricing, T3 import, hook installation, capture and history imports. The executable embeds the desktop interface and capability data. The browser loads Archivo and Chart.js from the same external URLs as before. Curl is used for optional server-side feed updates.
 
 ### Upgrade and rollback
 
-The database remains at `~/.local/share/ai-usage/usage.db`. Set `AI_USAGE_DB_PATH` to an absolute path for a different store. No migration is needed for an existing version 1 store. A [verified SQLite backup](SHARED_USAGE_DB.md#backup-and-restore) includes committed WAL data.
+Run `./setup.sh` from the updated checkout. If you use a custom database, export `AI_USAGE_DB_PATH` with its absolute path in the environment used for both setup and launch. Setup checks the database paths pinned in the selected hooks. It stops on conflicting paths unless you choose a target explicitly. Review any prompt to redirect capture, since the unselected hooks will still write to their old paths.
+
+- The shared database defaults to `~/.local/share/ai-usage/usage.db`. Rust reads a healthy Python version 1 store directly, preserving sessions, events and backfill state.
+- Before upgrading an unversioned Antigravity database in place or repairing outdated summary views, setup saves a verified private SQLite backup next to the database and prints the path. Unsupported schemas block hook installation.
+- If the shared file is missing and setup finds `~/.gemini/antigravity-cli/token_usage.db` or a database pinned by the selected hooks, it offers to copy and verify that file. Close active writers first. The original stays in place. Setup never merges two databases or replaces an existing target. You can choose `none` at the harness prompt to prepare a database on its own.
+- On macOS, setup offers to replace a recognized running Python dashboard on its existing port without opening a browser. The replacement uses the environment of the current setup command. Decline to keep the existing server running. Stop any foreground Python server yourself before launching Rust on the same port.
+
+After installing Codex hooks, review the four commands in `/hooks` and start a new session. For each selected provider, capture a new turn and check the dashboard. The [writer reference](SHARED_USAGE_DB.md#writers-and-hooks) lists status commands and the [database guide](SHARED_USAGE_DB.md#migration) covers recovery and manual migration.
 
 To try the new server on a second port with only read access to usage history and no backend network refreshes, run the command below. Existing hooks keep capturing independently.
 
@@ -34,7 +54,7 @@ AI_USAGE_T3_SYNC=0 AI_USAGE_OFFLINE=1 ./launch.sh --port 8766
 
 Run `./launch_background.sh --restart --setup` from a changed checkout to rebuild and replace an older managed server. A plain restart reuses an existing executable, including its embedded interface. A failed build leaves the previous server running.
 
-Changing the server does not replace installed hooks. Previously installed publishers may still use a frozen copy of the old capture code and a pinned interpreter in the checkout's `.venv`. Keep that environment until every such hook has been replaced and tested. For rollback, stop the server and launch a known-good previous release against the same SQLite file. Restoring an older database would discard newer usage from the active view and is unnecessary for an application rollback.
+Changing only the server leaves installed hooks unchanged. Setup retains the old `.venv`, frozen releases, key and caches. Keep any interpreter still used by unselected hooks or separately installed maintenance jobs. To roll back the server, stop it and launch the previous release against the same SQLite file. To roll back a hook, restore its settings backup and, for Codex, the matching launcher backup. Restoring an older database would discard newer usage from the active view and is unnecessary for an application rollback.
 
 ### macOS background launcher
 
@@ -83,7 +103,7 @@ On first install or migration from Python or a versioned Rust command, review th
 
 The optional backup, migration, diagnostic and [Codex retention](CODEX_RETENTION.md) scripts use Python 3.12+ and its standard library. Run `python3 scripts/doctor.py` to inspect the database, backups, launch agent and hook configuration. It never approves hooks. Its immutable database check reports the last checkpoint and warns when the WAL contains newer data.
 
-If a provider home is a symlink, doctor recognizes hook commands using either the symlink or its resolved directory. It still rejects symlinks at the native publisher directory, release directories and executable.
+Doctor checks all three providers, including any you skipped in setup. If your home or a provider home is a symlink, doctor recognizes hook commands using either the symlink or its resolved directory. It still rejects symlinks at the native publisher directory, release directories and executable.
 
 ## Optional Model Simulator setup
 

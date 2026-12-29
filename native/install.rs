@@ -14,6 +14,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 mod launcher;
+mod setup;
+pub use setup::setup_check;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Provider {
@@ -394,7 +396,12 @@ fn publisher_matches(
             flag == "--db"
                 && absolute_arg(db)
                 && home_flag == "--gemini-home"
-                && Path::new(home) == install.parent().unwrap_or(Path::new(""))
+                && absolute_arg(home)
+                && install.parent().is_some_and(|root| {
+                    Path::new(home) == root
+                        || fs::canonicalize(home)
+                            .is_ok_and(|real| fs::canonicalize(root).is_ok_and(|p| real == p))
+                })
                 && handler.get("timeout").is_none()
                 && handler.get("async").is_none()
         }
@@ -603,65 +610,59 @@ fn has_unrecognized_codex_launcher_consumer(doc: &Value, publisher: &Path) -> bo
         })
 }
 
-// The old installer wrote four exact groups with one shared interpreter, path
-// and database. Together with the recognized launcher, that identifies the
-// install even if the configured interpreter is an opaque wrapper.
-fn legacy_codex_group(group: &Value, event: &str, publisher: &Path) -> Option<[String; 3]> {
-    if group.as_object()?.len() != 1 {
-        return None;
-    }
-    let [handler] = group.get("hooks")?.as_array()?.as_slice() else {
-        return None;
+// The Python installers emitted the same interpreter, script and database
+// for every event. Match the exact group even if that interpreter is gone.
+fn legacy_group(group: &Value, p: Provider, event: &str, publisher: &Path) -> Option<[String; 3]> {
+    let handler = if p == Provider::Agy {
+        group
+    } else {
+        if group.as_object()?.len() != 1 {
+            return None;
+        }
+        let [handler] = group.get("hooks")?.as_array()?.as_slice() else {
+            return None;
+        };
+        handler
     };
-    if handler.as_object()?.len() != 4 {
-        return None;
-    }
     let command = handler.get("command")?.as_str()?;
     let words = shell_words(command)?;
-    let [
-        env,
-        interpreter,
-        script,
-        db_flag,
-        db,
-        deadline_flag,
-        deadline,
-    ] = words.as_slice()
-    else {
+    let [env, interpreter, script, args @ ..] = words.as_slice() else {
         return None;
-    };
-    let (expected_deadline, expected_timeout) = if matches!(event, "Interrupt" | "SessionEnd") {
-        ("2.5", 3)
-    } else {
-        ("25", 30)
     };
     if env != "PYTHONDONTWRITEBYTECODE=1"
         || !Path::new(interpreter).is_absolute()
-        || publisher_relative_path(publisher, Path::new(script))? != Path::new(launcher::NAME)
-        || db_flag != "--db"
-        || !Path::new(db).is_absolute()
-        || deadline_flag != "--deadline-seconds"
-        || deadline != expected_deadline
-        || handler
-            != &json!({"type":"command", "command":command, "timeout":expected_timeout, "async":false})
+        || !publisher_matches(handler, p, publisher, Path::new(script), args)
     {
         return None;
     }
-    Some([interpreter.clone(), script.clone(), db.clone()])
+    let exact = match p {
+        Provider::Codex => {
+            let short = matches!(event, "Interrupt" | "SessionEnd");
+            if publisher_relative_path(publisher, Path::new(script))? != Path::new(launcher::NAME)
+                || args.last()? != if short { "2.5" } else { "25" }
+            {
+                return None;
+            }
+            json!({"type":"command","command":command,"timeout":if short {3} else {30},"async":false})
+        }
+        Provider::Claude => json!({"type":"command","command":command,"timeout":30,"async":true}),
+        Provider::Agy => json!({"type":"command","command":command}),
+    };
+    (handler == &exact).then(|| [interpreter.clone(), script.clone(), args[1].clone()])
 }
 
-fn remove_complete_legacy_codex_groups(doc: &mut Value, publisher: &Path) {
+fn remove_complete_legacy_groups(doc: &mut Value, p: Provider, publisher: &Path) {
     let Some(events) = doc.get_mut("hooks").and_then(Value::as_object_mut) else {
         return;
     };
     let mut common = None::<std::collections::HashSet<[String; 3]>>;
-    for event in Provider::Codex.events() {
+    for event in p.events() {
         let matches = events
             .get(*event)
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|group| legacy_codex_group(group, event, publisher))
+            .filter_map(|group| legacy_group(group, p, event, publisher))
             .collect::<std::collections::HashSet<_>>();
         common = Some(match common {
             None => matches,
@@ -671,10 +672,10 @@ fn remove_complete_legacy_codex_groups(doc: &mut Value, publisher: &Path) {
     let Some(common) = common.filter(|matches| !matches.is_empty()) else {
         return;
     };
-    for event in Provider::Codex.events() {
+    for event in p.events() {
         if let Some(groups) = events.get_mut(*event).and_then(Value::as_array_mut) {
             groups.retain(|group| {
-                legacy_codex_group(group, event, publisher)
+                legacy_group(group, p, event, publisher)
                     .is_none_or(|signature| !common.contains(&signature))
             });
         }
@@ -1013,7 +1014,7 @@ fn copy_verified(source: &Path, dest: &Path, hash: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn release(install: &Path, source: &Path, hash: &str) -> Result<PathBuf, String> {
+fn existing_release(install: &Path, hash: &str) -> Result<Option<PathBuf>, String> {
     let releases = install.join("releases");
     for p in [install, releases.as_path()] {
         checked_directory(p)?;
@@ -1030,8 +1031,18 @@ fn release(install: &Path, source: &Path, hash: &str) -> Result<PathBuf, String>
                 version.display()
             ));
         }
+        return Ok(Some(exe));
+    }
+    Ok(None)
+}
+
+fn release(install: &Path, source: &Path, hash: &str) -> Result<PathBuf, String> {
+    if let Some(exe) = existing_release(install, hash)? {
         return Ok(exe);
     }
+    let releases = install.join("releases");
+    let version = releases.join(hash);
+    let exe = version.join("ai-usage-dashboard");
     fs::create_dir_all(&releases).map_err(|e| format!("Cannot create releases: {e}"))?;
     let stage = temp_name(&releases, "release");
     fs::create_dir(&stage).map_err(|e| format!("Cannot stage release: {e}"))?;
@@ -1051,7 +1062,16 @@ fn release(install: &Path, source: &Path, hash: &str) -> Result<PathBuf, String>
     result
 }
 
-fn install(p: Provider, options: &Options, source: &Path) -> Result<(), String> {
+struct HookPlan {
+    config: PathBuf,
+    publisher: PathBuf,
+    existing: Value,
+    original: Option<Vec<u8>>,
+    merged: Value,
+    hash: String,
+}
+
+fn plan(p: Provider, options: &Options, source: &Path) -> Result<HookPlan, String> {
     let config = p.config(&options.home);
     let publisher = options.home.join("usage-publisher");
     if p == Provider::Agy {
@@ -1071,7 +1091,7 @@ fn install(p: Provider, options: &Options, source: &Path) -> Result<(), String> 
         };
         if installed.is_some() {
             // Also repair older upgrades which already switched the binary.
-            remove_complete_legacy_codex_groups(&mut identified, &publisher);
+            remove_complete_legacy_groups(&mut identified, p, &publisher);
         }
         if !options.uninstall
             && installed.as_deref() == Some(launcher::LEGACY)
@@ -1079,6 +1099,8 @@ fn install(p: Provider, options: &Options, source: &Path) -> Result<(), String> 
         {
             return Err("Cannot replace the Python launcher while an unrecognized hook uses it. Update that hook before installing.".into());
         }
+    } else if p == Provider::Claude {
+        remove_complete_legacy_groups(&mut identified, p, &publisher);
     }
     let hash = if options.uninstall {
         String::new()
@@ -1132,6 +1154,25 @@ fn install(p: Provider, options: &Options, source: &Path) -> Result<(), String> 
     } else {
         merge_nested(&identified, p, &publisher, command.as_deref())?
     };
+    Ok(HookPlan {
+        config,
+        publisher,
+        existing,
+        original,
+        merged,
+        hash,
+    })
+}
+
+fn install(p: Provider, options: &Options, source: &Path) -> Result<(), String> {
+    let HookPlan {
+        config,
+        publisher,
+        existing,
+        original,
+        merged,
+        hash,
+    } = plan(p, options, source)?;
     if options.dry_run {
         println!(
             "{}",

@@ -154,7 +154,13 @@ Doctor is read-only. It exits 0 for OK, 1 for failures, and 2 for warnings. Its 
 
 ## Migration
 
-The legacy source is `~/.gemini/antigravity-cli/token_usage.db`. Stop writers and database users before migrating or replacing a target, as for restore.
+Run `./setup.sh` for the [native upgrade](SETUP.md#upgrade-and-rollback). Stop writers and database users before copying history. Setup reads existing version 1 databases directly. For an unversioned store or a summary view repair, it takes and verifies a backup before changing the schema in a transaction. It prints the private backup's path beside the source database.
+
+If the shared file is missing, setup offers to copy the old `~/.gemini/antigravity-cli/token_usage.db` or a file pinned by the selected hooks. The Rust installer uses SQLite's backup API to include committed WAL records. It checks integrity and compares per-provider counts and token sums for both tables. It upgrades the staged copy before publishing it, keeps the original, and refuses to overwrite an existing target or reuse orphaned journal files.
+
+### Optional Python migration utility
+
+The standalone utility is useful for a manual path change or a dry run. Its default source is `~/.gemini/antigravity-cli/token_usage.db`. Stop writers and database users before migrating or replacing a target, as for restore.
 
 ```bash
 python scripts/migrate_usage_db.py --dry-run

@@ -1,5 +1,5 @@
-use ai_usage_dashboard::{agy, claude, codex, configure, install, server};
-use std::{env, process::ExitCode};
+use ai_usage_dashboard::{agy, claude, codex, configure, install, server, store, writer};
+use std::{env, path::Path, process::ExitCode};
 
 const HELP: &str = "AI Usage Dashboard
   ai-usage-dashboard [--host 127.0.0.1] [--port 8765] [--open | --no-browser]
@@ -11,6 +11,10 @@ const HELP: &str = "AI Usage Dashboard
 fn launch(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("__analytics") => return server::analytics_worker(),
+        Some("__setup-check") => return install::setup_check(&args[1..]),
+        Some("__setup-db") if args.len() <= 2 => {
+            return writer::prepare_setup_database(&store::db_path(), args.get(1).map(Path::new));
+        }
         Some("codex-hook") => return codex::run(&args[1..]),
         Some("claude-hook") => return claude::run(&args[1..]),
         Some("agy-hook") => return agy::run(&args[1..]),

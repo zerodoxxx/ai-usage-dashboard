@@ -92,9 +92,11 @@ Use a current stable Rust toolchain with Cargo and a C compiler for bundled SQLi
 ./launch_background.sh
 ```
 
-Setup builds the executable and asks separately about an optional simulator key, capture hooks and history imports. Each prompt defaults to no. For a foreground session use `./launch.sh`. Both launchers build automatically when the executable is missing. Rebuild after pulling changes with `./launch_background.sh --restart --setup`.
+Setup builds the Rust executable. Choose **1** for Codex, **2** for Claude Code, **3** for Antigravity (under `~/.gemini`), or combine them with commas. Enter `all` for all three or press Enter for none. Confirm hook installation once, then choose which histories to import. The simulator key is optional. Setup, capture and launch work without Python.
 
-**Upgrading an existing dashboard?** Run `./launch_background.sh --restart --setup` from the checkout to rebuild the executable and embedded interface before replacing the previous server. Rust reads your existing version 1 SQLite file directly. No migration, backfill or hook reinstall is required to change servers. Your existing capture hooks keep using their frozen releases. Keep any interpreter they reference until you replace those hooks.
+**Upgrading from Python?** Run `./setup.sh` from this checkout. Select the hooks you want to migrate. Setup keeps the existing version 1 SQLite history and capture state, backs up older databases before upgrading them, and offers to switch a running managed Python dashboard to Rust on the same port. Skip history imports if your usage is already recorded. Unselected hooks keep their current commands, so retain any Python environment they still use. See [upgrade and rollback](docs/SETUP.md#upgrade-and-rollback) for custom database paths and older Antigravity stores.
+
+For a foreground session use `./launch.sh`. Both launchers build automatically when the executable is missing. Rebuild a running native dashboard after pulling changes with `./launch_background.sh --restart --setup`.
 
 Codex runs the native executable directly at `~/.codex/usage-publisher/launch.py`. The historical filename is retained for a stable path. No Python interpreter is required. Review the four commands in `/hooks` on first install or when switching from Python or a versioned binary path. Future binary-only upgrades keep the commands unchanged. The [setup guide](docs/SETUP.md) explains how to preview hook changes and check capture.
 

@@ -22,7 +22,7 @@ cp "$TEST_STUB" "$(dirname "$0")/../target/release/ai-usage-dashboard"
     binary.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$TEST_COMMAND_LOG"\n')
     binary.chmod(0o755)
     log = tmp_path / 'commands.log'
-    env = {**os.environ, 'HOME':str(tmp_path), 'TEST_COMMAND_LOG':str(log), 'TEST_STUB':str(binary)}
+    env = {'PATH': os.environ['PATH'], 'HOME':str(tmp_path), 'TEST_COMMAND_LOG':str(log), 'TEST_STUB':str(binary)}
     return repo, log, env
 
 
@@ -43,13 +43,14 @@ def test_setup_builds_and_declining_all_options_has_no_side_effects(tmp_path):
 
 def test_setup_runs_only_approved_native_operations(tmp_path):
     repo, log, env = project(tmp_path)
-    result = run(repo, env, 'invalid\nYES\ny\ny\ny\ny\ny\ny\n')
+    result = run(repo, env, 'invalid\nYES\nall\ny\ny\ny\ny\n')
     assert result.returncode == 0, result.stderr
     assert 'Please answer yes or no' in result.stdout
     assert log.read_text().splitlines() == [
-        'build', 'configure-aa', 'install-hooks codex', 'install-hooks claude',
+        'build', 'configure-aa', '__setup-check codex claude agy', '__setup-db',
+        'install-hooks codex', 'install-hooks claude',
         'install-hooks agy', 'codex-hook --backfill', 'claude-hook --backfill',
-        'agy-hook --backfill',
+        'agy-hook __setup-backfill',
     ]
 
 

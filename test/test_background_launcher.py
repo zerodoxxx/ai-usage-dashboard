@@ -133,7 +133,8 @@ def test_stop_does_not_signal_unrelated_process(launcher):
             sleeper.terminate()
 
 
-def test_legacy_python_instance_is_recognized_and_restarted(launcher):
+@pytest.fixture
+def legacy_python(launcher):
     run, project, state = launcher
     app = state / "app"
     app.mkdir(parents=True)
@@ -143,44 +144,88 @@ def test_legacy_python_instance_is_recognized_and_restarted(launcher):
     framework = Path(sys.base_prefix) / "Resources/Python.app/Contents/MacOS/Python"
     python.symlink_to(framework if framework.is_file() else Path(sys.executable).resolve())
     (app / "run.py").write_text(
-        'import sys\nfrom http.server import HTTPServer, BaseHTTPRequestHandler\n'
+        'import os,socket,sys\nfrom http.server import HTTPServer, BaseHTTPRequestHandler\n'
         'class Handler(BaseHTTPRequestHandler):\n'
         ' def do_GET(self): self.send_response(200); self.end_headers()\n'
-        'HTTPServer(("127.0.0.1",int(sys.argv[2])),Handler).serve_forever()\n'
+        's=HTTPServer(("127.0.0.1",int(sys.argv[2])),Handler)\n'
+        'c=socket.create_connection(("127.0.0.1",int(os.environ["READY_PORT"])))\n'
+        'c.sendall(b"ready"); c.close(); s.serve_forever()\n'
     )
     port = free_port()
-    proc = subprocess.Popen([str(python), "run.py", "--port", str(port), "--no-reload"],
-                            cwd=app, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    reaper = threading.Thread(target=proc.wait, daemon=True)
-    reaper.start()
-    marker = state / "dashboard.pid"
-    marker.write_text(f"{proc.pid} {port}\n")
-    try:
-        for _ in range(200):
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=.1): break
-            except OSError:
-                if proc.poll() is not None: raise AssertionError("legacy process exited")
-                import time
-                time.sleep(.01)
-        marker.write_text(str(proc.pid))
-        status = run("--status", AI_USAGE_CONDA_BASE=str(project / "conda"))
-        assert status.returncode == 0 and f"PID {proc.pid}" in status.stdout, status.stderr
-        reuse = run("--no-browser", AI_USAGE_CONDA_BASE=str(project / "conda"))
-        assert reuse.returncode != 0 and "--restart" in reuse.stderr
-        failed = run("--restart", "--no-browser", AI_USAGE_CONDA_BASE=str(project / "conda"),
-                     AI_USAGE_TEST_BUILD_FAIL="1")
-        assert failed.returncode != 0 and proc.poll() is None
-        assert f"PID {proc.pid}" in run("--status", AI_USAGE_CONDA_BASE=str(project / "conda")).stdout
-        restarted = run("--restart", "--no-browser", AI_USAGE_CONDA_BASE=str(project / "conda"))
-        assert restarted.returncode == 0, restarted.stdout + restarted.stderr
-        assert int(marker.read_text().split()[0]) != proc.pid
-        reaper.join(timeout=5)
-        assert proc.poll() is not None
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
+    with socket.socket() as ready:
+        ready.bind(("127.0.0.1", 0))
+        ready.listen(1)
+        ready.settimeout(10)
+        proc = subprocess.Popen(
+            [str(python), "run.py", "--port", str(port), "--no-reload"], cwd=app,
+            env={**os.environ, "READY_PORT": str(ready.getsockname()[1])},
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        reaper = threading.Thread(target=proc.wait, daemon=True)
+        reaper.start()
+        try:
+            conn, _ = ready.accept()
+            with conn:
+                assert conn.recv(16) == b"ready"
+            marker = state / "dashboard.pid"
+            marker.write_text(f"{proc.pid} {port}\n")
+            yield run, project, proc, reaper, marker, port
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
             reaper.join(timeout=5)
+
+
+def test_legacy_python_instance_is_recognized_and_restarted(legacy_python):
+    run, project, proc, reaper, marker, port = legacy_python
+    marker.write_text(str(proc.pid))
+    status = run("--status", AI_USAGE_CONDA_BASE=str(project / "conda"))
+    assert status.returncode == 0 and f"PID {proc.pid}" in status.stdout, status.stderr
+    reuse = run("--no-browser", AI_USAGE_CONDA_BASE=str(project / "conda"))
+    assert reuse.returncode != 0 and "--restart" in reuse.stderr
+    failed = run("--restart", "--no-browser", AI_USAGE_CONDA_BASE=str(project / "conda"),
+                 AI_USAGE_TEST_BUILD_FAIL="1")
+    assert failed.returncode != 0 and proc.poll() is None
+    assert f"PID {proc.pid}" in run("--status", AI_USAGE_CONDA_BASE=str(project / "conda")).stdout
+    restarted = run("--restart", "--no-browser", AI_USAGE_CONDA_BASE=str(project / "conda"))
+    assert restarted.returncode == 0, restarted.stdout + restarted.stderr
+    assert int(marker.read_text().split()[0]) != proc.pid
+    reaper.join(timeout=5)
+    assert proc.poll() is not None
+
+
+def test_setup_handoff_detects_and_restarts_legacy_python(legacy_python):
+    run, project, proc, reaper, marker, port = legacy_python
+    marker.write_text(str(proc.pid))
+    setup_status = run("__setup-status", AI_USAGE_CONDA_BASE=str(project / "conda"))
+    assert setup_status.returncode == 0 and setup_status.stdout == f"{proc.pid}\n", setup_status.stderr
+    wrong_pid = run("__setup-restart", str(proc.pid + 1), AI_USAGE_CONDA_BASE=str(project / "conda"))
+    assert wrong_pid.returncode != 0 and marker.read_text() == str(proc.pid) and proc.poll() is None
+    assert not (project / "builds").exists()
+    builder = project / "scripts/build_native.sh"
+    original_builder = builder.read_text()
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as other:
+        try:
+            builder.write_text(original_builder + 'printf "%s 8765\\n" "$AI_USAGE_TEST_OTHER_PID" > "$AI_USAGE_DASHBOARD_STATE_DIR/dashboard.pid"\n')
+            changed = run("__setup-restart", str(proc.pid), AI_USAGE_CONDA_BASE=str(project / "conda"),
+                          AI_USAGE_TEST_OTHER_PID=str(other.pid))
+            assert changed.returncode != 0 and proc.poll() is None and other.poll() is None
+            assert marker.read_text() == f"{other.pid} 8765\n"
+        finally:
+            other.terminate()
+            builder.write_text(original_builder)
+    marker.write_text(str(proc.pid))
+    restarted = run("__setup-restart", str(proc.pid), AI_USAGE_CONDA_BASE=str(project / "conda"))
+    assert restarted.returncode == 0, restarted.stdout + restarted.stderr
+    new_pid, new_port = marker.read_text().split()
+    assert int(new_pid) != proc.pid and int(new_port) == port
+    native_status = run("__setup-status")
+    assert native_status.returncode == 0 and native_status.stdout == ""
+    assert run("__setup-restart", new_pid).returncode != 0
+    assert marker.read_text().split() == [new_pid, new_port]
+    assert f"PID {new_pid}" in run("--status").stdout
+    reaper.join(timeout=5)
+    assert proc.poll() is not None
 
 
 def test_dashboard_survives_terminal_closure(launcher):
@@ -351,3 +396,82 @@ def test_status_and_stop_do_not_build(launcher):
     assert run("--stop").returncode == 0
     assert not (project / "builds").exists()
     assert not (project / "target").exists()
+
+
+def test_setup_handoff_rejects_unrecognized_and_stale_processes(launcher):
+    run, project, state = launcher
+    state.mkdir()
+    marker = state / "dashboard.pid"
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as sleeper:
+        try:
+            marker.write_text(f"{sleeper.pid} 8765\n")
+            status = run("__setup-status")
+            assert status.returncode == 0 and status.stdout == "" and status.stderr
+            assert marker.exists() and sleeper.poll() is None
+            restarted = run("__setup-restart", str(sleeper.pid))
+            assert restarted.returncode != 0 and marker.exists() and sleeper.poll() is None
+            assert not (project / "builds").exists()
+        finally:
+            sleeper.terminate()
+    marker.unlink()
+    status = run("__setup-status")
+    assert status.returncode == 0 and status.stdout == ""
+    assert run("__setup-restart", "99999999").returncode != 0
+    assert not marker.exists() and not (project / "builds").exists()
+    for args in (("__setup-status", "--restart"), ("--no-browser", "__setup-status"),
+                 ("__setup-restart", "123", "--port", "8765")):
+        assert run(*args).returncode != 0
+
+
+@pytest.mark.parametrize("db_path", ["relative/db.sqlite", "~/db.sqlite", "~"])
+def test_background_forwards_codex_home_and_checkout_relative_database(launcher, db_path):
+    run, project, state = launcher
+    launch = project / "launch.sh"
+    launch.write_text(launch.read_text().replace(
+        'set -euo pipefail',
+        'set -euo pipefail\nprintf "%s\\n%s\\n" "$CODEX_HOME" "$AI_USAGE_DB_PATH" > "$AI_USAGE_TEST_OUT/forwarded-env"',
+        1,
+    ))
+    result = run("--port", str(free_port()), "--no-browser",
+                 CODEX_HOME=str(project / "codex home"), AI_USAGE_DB_PATH=db_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (project / "forwarded-env").read_text().splitlines() == [
+        str(project / "codex home"), db_path if db_path.startswith("~") else str(project / db_path)
+    ]
+    assert (state / "dashboard.pid").exists()
+
+
+def test_setup_offers_the_managed_python_server_a_native_restart(legacy_python, tmp_path):
+    run, project, proc, reaper, marker, port = legacy_python
+    home = tmp_path / "disposable home"
+    home.mkdir()
+    shutil.copy2(ROOT / "setup.sh", project / "setup.sh")
+    shutil.copy2(ROOT / "target/release/ai-usage-dashboard", project / "native-server")
+    env = {
+        "HOME": str(home), "PATH": os.environ["PATH"],
+        "AI_USAGE_DASHBOARD_STATE_DIR": str(marker.parent),
+        "AI_USAGE_LAUNCHD_LABEL": run.env["AI_USAGE_LAUNCHD_LABEL"],
+        "AI_USAGE_TEST_OUT": str(project), "AI_USAGE_CONDA_BASE": str(project / "conda"),
+        "AI_USAGE_DB_PATH": "custom store/usage.db", "AI_USAGE_PREWARM": "0",
+        "AI_USAGE_T3_SYNC": "0", "AI_USAGE_OFFLINE": "1",
+    }
+    for answer in ("n", "y"):
+        result = subprocess.run(
+            [str(project / "setup.sh")], cwd=tmp_path, env=env, input=f"n\nnone\n{answer}\n",
+            text=True, capture_output=True, timeout=25,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "managed Python dashboard" in result.stdout
+        assert "Run ./launch.sh" not in result.stdout
+        if answer == "n":
+            assert proc.poll() is None and marker.read_text().split()[0] == str(proc.pid)
+            assert not (project / "custom store/usage.db").exists()
+        else:
+            assert "Rust dashboard is running" in result.stdout
+    reaper.join(timeout=5)
+    assert proc.poll() is not None and marker.read_text().split()[1] == str(port)
+    assert (project / "custom store/usage.db").is_file()
+    assert not (marker.parent / "app/custom store/usage.db").exists()
+    assert (marker.parent / "app/bin/ai-usage-dashboard").read_bytes() == (project / "native-server").read_bytes()
+    assert run("__setup-status").stdout == ""
+    assert f"127.0.0.1:{port}" in run("--status").stdout

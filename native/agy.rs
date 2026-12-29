@@ -311,7 +311,8 @@ fn backfill(roots: &[PathBuf], db: &Path, cat: &Catalog) -> Result<(), String> {
         .iter()
         .any(|root| root.join("conversations").is_dir() || root.join("brain").is_dir())
     {
-        return Err("no Antigravity history directories".into());
+        eprintln!("No Antigravity history directories found. Nothing to import.");
+        return Ok(());
     }
     for base in roots {
         for p in entries(&base.join("conversations")) {
@@ -345,13 +346,18 @@ fn backfill(roots: &[PathBuf], db: &Path, cat: &Catalog) -> Result<(), String> {
     }
     let mut counts = [0usize; 4];
     let mut events = 0;
+    let mut first_error = None;
     for (i, id) in ids.iter().enumerate() {
         if (i >= db_count || safe_id(id))
             && let Some(s) = best(id, roots, &hints.remove(id).unwrap_or_default(), cat)
-            && let Ok(written) = writer::write(db, PROVIDER, &[s], None)
-            && let Some(s) = written.first()
+            && let Some(s) = writer::write(db, PROVIDER, &[s], None)
+                .inspect_err(|e| {
+                    first_error.get_or_insert_with(|| e.clone());
+                })
+                .ok()
+                .and_then(|mut written| written.pop())
         {
-            counts[4 - rank(s).0] += 1;
+            counts[4 - rank(&s).0] += 1;
             events += s.events.len();
         } else {
             counts[0] += 1
@@ -363,7 +369,7 @@ fn backfill(roots: &[PathBuf], db: &Path, cat: &Catalog) -> Result<(), String> {
         "Backfilled {} Antigravity sessions ({events} events).",
         a + b + c
     );
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 fn execute(args: &[String]) -> Result<(), String> {
     let mut args = args.iter();
@@ -424,6 +430,12 @@ fn execute(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 pub fn run(args: &[String]) -> Result<(), String> {
+    // Live hooks must never fail the host. Interactive setup needs to know
+    // when an explicitly requested history import could not be saved.
+    if args == ["__setup-backfill"] {
+        return execute(&["--backfill".into()])
+            .map_err(|e| format!("Antigravity history import failed: {e}"));
+    }
     if execute(args).is_err() {
         eprintln!("Antigravity usage capture skipped.")
     }
