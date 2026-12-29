@@ -17,7 +17,7 @@ spec.loader.exec_module(migrate_usage_db)
 
 def _build_source(path: Path) -> sqlite3.Connection:
     """A WAL-mode DB with two providers; the connection stays open so WAL is live."""
-    from src.usage_store import ensure_schema
+    from maintenance_support import ensure_schema
 
     ensure_schema(path)
     connection = sqlite3.connect(path)

@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Fixed launcher that resolves the active Codex usage publisher release."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import runpy
+import sys
+
+_TARGET_RE = re.compile(r"releases/[0-9a-f]{64}")
+
+
+def _resolve_writer() -> Path:
+    launcher = Path(__file__)
+    if launcher.is_symlink():
+        raise SystemExit(f"Refusing symlinked launcher: {launcher}")
+    install_dir = launcher.resolve(strict=True).parent
+    current = install_dir / "current"
+    if not current.is_symlink():
+        raise SystemExit(f"Active release symlink missing or unsafe: {current}")
+    target = os.readlink(current)
+    if not _TARGET_RE.fullmatch(target):
+        raise SystemExit(f"Unsafe active release target: {target}")
+    expected = install_dir / target / "scripts" / "codex_usage_writer.py"
+    try:
+        writer = expected.resolve(strict=True)
+    except OSError as exc:
+        raise SystemExit(f"Could not resolve publisher writer: {exc}") from exc
+    if writer != expected or not writer.is_file():
+        raise SystemExit(f"Unsafe or missing publisher writer: {expected}")
+    return writer
+
+
+def main() -> None:
+    writer = _resolve_writer()
+    sys.argv[0] = str(writer)
+    if sys.path:
+        sys.path[0] = str(writer.parent)
+    else:
+        sys.path.insert(0, str(writer.parent))
+    runpy.run_path(str(writer), run_name="__main__")
+
+
+if __name__ == "__main__":
+    main()

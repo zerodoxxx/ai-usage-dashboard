@@ -11,124 +11,106 @@
 
 ## Setup
 
-From the repository root, run the interactive setup and start the dashboard. Python 3.12 or newer is required.
+Run the following from the repository root. The build needs current stable Rust with Cargo and a C compiler. On macOS, the Xcode command line tools provide the C toolchain. Cargo downloads the locked dependencies on the first build.
 
 ```bash
 ./setup.sh
 ./launch.sh
 ```
 
-Setup creates `.venv` and installs the required packages. It offers to configure the Model Simulator using a free Artificial Analysis API key, then asks separately about installing hooks and importing local history for Codex, Claude Code, and AGY. Each prompt defaults to no. AGY hook installation replaces the existing `agy-token-tracker` entry and saves a backup. When Codex hook definitions are added or changed, review and approve the exact definitions in `/hooks` in Codex, then start a fresh session or reopen Codex Desktop.
+`setup.sh` builds `target/release/ai-usage-dashboard` with Cargo. It never runs Python, pip or Conda, or creates a virtual environment. To build without prompts, use `./scripts/build_native.sh`.
 
-The launchers find the environment automatically, so activation and Conda are not required. On macOS, use `./launch_background.sh` to run the dashboard in the background. Both launchers synchronize dependencies when requirements change. Pass `--setup` to force a sync. For an already-running background instance, use `--restart --setup`.
+1. Skip the optional simulator key to keep your existing key and cached data.
+2. Choose the harnesses you use. Enter numbers or names separated by commas or spaces, such as `1,3` or `codex claude`. Enter `all` for all three or press Enter for none.
+3. Confirm whether to install or migrate the selected hooks. Setup checks every selected configuration before changing any hooks. Backups of changed files are saved alongside the originals. Unselected configurations stay untouched.
+4. Choose history imports individually. You can import without installing hooks. Skip imports if the database already contains your history.
 
-For manual installation or additional options, follow the steps below. Hook installers pin the interpreter and database path, so keep the environment available and re-run installers after changing either path (with `--python` for Codex) or the writer code. Set `AI_USAGE_DB_PATH` before installation to override `~/.local/share/ai-usage/usage.db`.
+| Choice | Harness | Default hook configuration |
+|---|---|---|
+| `1`, `codex` | Codex | `~/.codex/hooks.json` |
+| `2`, `claude` | Claude Code | `~/.claude/settings.json` |
+| `3`, `agy`, `antigravity`, `gemini` | Antigravity CLI, App and IDE | `~/.gemini/config/hooks.json` |
 
-### Manual setup
+The third choice installs Antigravity's `agy-token-tracker` hooks. It leaves Gemini CLI's separate settings alone. The menu shows the actual paths, including overrides from `CODEX_HOME`, `CLAUDE_CONFIG_DIR` (or `CLAUDE_DIR`) and `GEMINI_HOME`. Check those paths if you used the previous Python installers with default homes. All changes require an explicit choice. Pressing Enter at every prompt only builds the executable.
 
-1. Create and activate the environment. Installing `tiktoken` enables the tokenizer for AGY's fallback estimate, used only for sessions with no recorded token counts; without it the writer falls back to a regex estimate.
+Rust handles HTTP, analytics, pricing, T3 import, hook installation, capture and history imports. The executable embeds the desktop interface and capability data. The browser loads Archivo and Chart.js from the same external URLs as before. Curl is used for optional server-side feed updates.
 
-   ```bash
-   python3 -m venv .venv
-   source .venv/bin/activate
-   python -m pip install -r requirements.txt tiktoken
-   ```
+### Upgrade and rollback
 
-2. Install the Codex hooks:
+Run `./setup.sh` from the updated checkout. If you use a custom database, export `AI_USAGE_DB_PATH` with its absolute path in the environment used for both setup and launch. Setup checks the database paths pinned in the selected hooks. It stops on conflicting paths unless you choose a target explicitly. Review any prompt to redirect capture, since the unselected hooks will still write to their old paths.
 
-   ```bash
-   python scripts/install_codex_usage_hooks.py
-   ```
+- The shared database defaults to `~/.local/share/ai-usage/usage.db`. Rust reads a healthy Python version 1 store directly, preserving sessions, events and backfill state.
+- Before upgrading an unversioned Antigravity database in place or repairing outdated summary views, setup saves a verified private SQLite backup next to the database and prints the path. Unsupported schemas block hook installation.
+- If the shared file is missing and setup finds `~/.gemini/antigravity-cli/token_usage.db` or a database pinned by the selected hooks, it offers to copy and verify that file. Close active writers first. The original stays in place. Setup never merges two databases or replaces an existing target. You can choose `none` at the harness prompt to prepare a database on its own.
+- On macOS, setup offers to replace a recognized running Python dashboard on its existing port without opening a browser. The replacement uses the environment of the current setup command. Decline to keep the existing server running. Stop any foreground Python server yourself before launching Rust on the same port.
 
-   The installer points the hooks at a fixed `~/.codex/usage-publisher/launch.py` launcher and switches frozen releases through an atomic `current` symlink. If the pinned Python is missing or points to a different executable from the one running the installer, the installer stops. Rerun it with `--python /path/to/trusted/python` to confirm the interpreter you want.
+After installing Codex hooks, review the four commands in `/hooks` and start a new session. For each selected provider, capture a new turn and check the dashboard. The [writer reference](SHARED_USAGE_DB.md#writers-and-hooks) lists status commands and the [database guide](SHARED_USAGE_DB.md#migration) covers recovery and manual migration.
 
-   Review the hooks in `/hooks` on first install, when migrating from versioned commands, or whenever the definitions change. Then start a fresh Codex session or reopen Codex Desktop. Approval covers future installed updates while the definitions stay the same. `Stop` and `SubagentStop` have a 25-second deadline. `Interrupt` and `SessionEnd` have 2.5 seconds.
+To try the new server on a second port with only read access to usage history and no backend network refreshes, run the command below. Existing hooks keep capturing independently.
 
-3. Install the asynchronous Claude Code `Stop`, `SubagentStop`, and `SessionEnd` hooks:
+```bash
+AI_USAGE_T3_SYNC=0 AI_USAGE_OFFLINE=1 ./launch.sh --port 8766
+```
 
-   ```bash
-   python scripts/install_claude_usage_hooks.py
-   ```
+Run `./launch_background.sh --restart --setup` from a changed checkout to rebuild and replace an older managed server. A plain restart reuses an existing executable, including its embedded interface. A failed build leaves the previous server running.
 
-4. Install AGY's `PostInvocation` and `Stop` hooks. This replaces the `agy-token-tracker` entry that invoked the external `~/.gemini/.../track_usage.py`, saving a timestamped configuration backup.
+Changing only the server leaves installed hooks unchanged. Setup retains the old `.venv`, frozen releases, key and caches. Keep any interpreter still used by unselected hooks or separately installed maintenance jobs. To roll back the server, stop it and launch the previous release against the same SQLite file. To roll back a hook, restore its settings backup and, for Codex, the matching launcher backup. Restoring an older database would discard newer usage from the active view and is unnecessary for an application rollback.
 
-   ```bash
-   python scripts/install_agy_usage_hooks.py
-   ```
+### macOS background launcher
 
-5. Backfill each tool with local history:
+```bash
+./launch_background.sh
+./launch_background.sh --status
+./launch_background.sh --log
+./launch_background.sh --restart --setup --no-browser
+./launch_background.sh --stop
+```
 
-   ```bash
-   python scripts/codex_usage_writer.py --backfill
-   python scripts/claude_usage_writer.py --backfill
-   python scripts/agy_usage_writer.py --backfill
-   ```
+The launcher stages the binary and launch script in `~/.ai-usage-dashboard/app`. It waits for the managed process to own the port and pass its health check. Logs are in `~/.ai-usage-dashboard/dashboard.log`. A plain start reuses a running native instance. Use `--restart` for port or environment changes, and add `--setup` to rebuild after changing code or embedded assets.
 
-   Codex `--backfill` imports history once. Use `python scripts/codex_usage_writer.py --refresh-history` to replay retained Codex rollouts for new metrics such as TTFT. Claude and AGY backfills can be repeated to refresh snapshots. These scripts import only history that is still present locally. For existing AGY capture, follow the upgrade order in [How it works](../HOW_IT_WORKS.md#antigravity-agy).
+Both launchers default to `127.0.0.1:8765` and accept `--port` and `--no-browser`. A headless background launch skips prewarming unless explicitly enabled. Set `DASHBOARD_NICE` to an integer from 0 to 20 for the background scheduling priority (default 10).
 
-6. Optionally migrate `~/.gemini/antigravity-cli/token_usage.db`. Migration copies a database; it does **not merge** history. If step 5 created the target, replacement requires `--force`, which saves a backup but replaces the history just backfilled. Close capture tools and wait for writers to finish. Use this only when the legacy snapshot should become the active database:
+| Setting | Effect |
+|---|---|
+| `AI_USAGE_DB_PATH` | Shared usage file for the server and newly installed hooks |
+| `AI_USAGE_TIMEZONE` | IANA timezone for dashboard dates. Otherwise uses the local zone |
+| `AI_USAGE_T3_SYNC=0` | Disable the T3 Antigravity importer. Dashboard requests always read SQLite in read-only mode |
+| `AI_USAGE_PREWARM=0` | Skip startup work on the current monthly bill |
+| `AI_USAGE_STAGED=0` | Return complete summary analytics for staged requests |
+| `AI_USAGE_OFFLINE=1` | Disable server requests to LiteLLM and Artificial Analysis |
+| `AI_USAGE_PRICING_CACHE` | Override the local LiteLLM cache path |
 
-   ```bash
-   python scripts/migrate_usage_db.py --force --dry-run
-   python scripts/migrate_usage_db.py --force
-   ```
+### Capture and history
 
-   For an unused target, omit `--force`. The source is archived after a verified copy unless `--keep-source` is used. Backfill remaining local history as needed; Codex still skips if the copied store marks capture enabled. See [migration options](SHARED_USAGE_DB.md#migration) for a separate inspection target.
+To inspect the hook definitions locally before installing, use the dry runs below. Their output may include other hooks from the same configuration.
 
-7. Check capture configuration and database health:
+```bash
+bin=target/release/ai-usage-dashboard
+"$bin" install-hooks codex --dry-run
+"$bin" install-hooks claude --dry-run
+"$bin" install-hooks agy --dry-run
+```
 
-   ```bash
-   python scripts/doctor.py
-   ```
+Remove `--dry-run` for each provider you want to install. Each installer stores a frozen executable under the provider's `usage-publisher/releases` directory, pins the database path and backs up changed configuration. The AGY installer replaces the managed `agy-token-tracker` commands. Use `--uninstall` to remove managed hooks. The other providers' settings are independent.
 
-   Review failures and warnings, including stale captures or deployed writers that differ from this checkout. If the Codex interpreter is marked unverified, confirm the path independently and run `scripts/doctor.py` with the trusted Python you selected for the hooks. Doctor checks file identity without running the configured executable. Use `/hooks` in Codex to approve hook definitions.
+Codex runs `$CODEX_HOME/usage-publisher/launch.py` directly (by default, `~/.codex/usage-publisher/launch.py`). Despite its historical name this file is a native executable. The installer backs up the recognized Python launcher and refuses to replace an unknown file or symlink.
 
-8. Optionally enable 15-day Codex retention on macOS. **This deletes transcripts and removes the ability to resume those conversations.** Usage rows remain in SQLite. Deletion requires Codex to be closed, independently verified capture, and a fresh verified backup (install with `--no-backup` to skip the backup). Preview first:
+The installer recognizes a symlink to the Codex home and the four matching definitions from the old installer, including custom Python wrappers. It never runs a wrapper to identify it. If an unrecognized hook still invokes the Python launcher, migration stops before replacing it. This check covers customized launcher paths starting with `~/`, `$HOME` or `$CODEX_HOME`. Inspect the command in `hooks.json` and update that hook before reinstalling.
 
-   ```bash
-   python scripts/codex_retention.py
-   python scripts/install_codex_retention.py
-   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.zerodoxxx.ai-usage-dashboard.codex-retention.plist"
-   ```
+On first install or migration from Python or a versioned Rust command, review the four changed definitions in `/hooks`, then start a fresh session or reopen Codex Desktop. Later binary-only installs switch the executable atomically and leave `hooks.json` untouched. Changes to the hook command, including the database path, still require review. A service restart alone does not update installed hooks. Check the [writer reference](SHARED_USAGE_DB.md#writers-and-hooks) for provider paths, backfill and status commands.
 
-   The installer writes the job; `bootstrap` enables it. Disable it with:
+### Maintenance tools
 
-   ```bash
-   launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.zerodoxxx.ai-usage-dashboard.codex-retention.plist"
-   ```
+The optional backup, migration, diagnostic and [Codex retention](CODEX_RETENTION.md) scripts use Python 3.12+ and its standard library. Run `python3 scripts/doctor.py` to inspect the database, backups, launch agent and hook configuration. It never approves hooks. Its immutable database check reports the last checkpoint and warns when the WAL contains newer data.
 
-   The supported Codex version is pinned to `0.159.2`. After Codex updates, deletion stops until compatibility is reviewed and the job is reinstalled and reloaded. See [retention](CODEX_RETENTION.md).
-
-9. Start the dashboard:
-
-   ```bash
-   python run.py --open
-   ```
-
-   Open http://127.0.0.1:8765. The dashboard defaults to **This month**. **Today** covers local midnight to now. **Past 24 hours** uses a rolling 24-hour window. Today, This month, and custom dates use the machine's local timezone. You can override it with `AI_USAGE_TIMEZONE`.
-
-   ```bash
-   AI_USAGE_TIMEZONE=America/New_York python run.py --open
-   ```
-
-   `run.py` also accepts `--host`, `--port` (default 8765), and `--no-reload`. With `--open`, the browser opens after the server's local health check succeeds. Chart.js and Google Fonts load without blocking the first bill request. Pricing rates are cached at `~/.cache/ai-usage-dashboard/litellm-pricing.json`. Set `AI_USAGE_PRICING_CACHE` to move that file.
-
-   The default monthly view shows the bill, model receipt, allocation and sparklines together. Charts and the detailed summary start loading 500 ms later, or immediately on scroll or tab selection. Set `AI_USAGE_STAGED=0` to request the full summary in a single step. Use `AI_USAGE_PREWARM=0` to wait for the first request before reading usage.
-
-   The dashboard can reuse a private cache at `${XDG_CACHE_HOME:-$HOME/.cache}/ai-usage-dashboard/priced-month.cache`. The compact monthly snapshot is limited to 512 KiB and excludes sessions and event records. It is invalidated by database or WAL changes, new rates, timezone changes, a new local day or a clock rollback. Months requiring the general aggregator can use a priced-session cache of up to 48 MiB at the same path. The dashboard checks ownership and file permissions and rebuilds from SQLite if the cache is unavailable or invalid. There is no database migration. To clear the cache, stop the dashboard and remove only `priced-month.cache`.
-
-   `launch.sh` starts the server in the foreground. `bash launch_background.sh` manually starts the independent macOS background app from a runtime copy in `~/.ai-usage-dashboard/app/`, or reuses a healthy managed instance. The background app survives quitting terminal apps in the same macOS login session, with no login item or automatic restart. Use `--status`, `--stop`, or `--log` to manage it, and `--restart` to refresh the runtime copy from the current checkout, transition any prior managed instance, and run the new launcher to apply code or configuration changes. The launchers use an existing named Conda environment at `AI_USAGE_CONDA_BASE` when explicitly set, otherwise the checkout's `.venv`, then an existing legacy default Conda environment. If none exists, they create `.venv`.
-
-   When a local `.venv` exists, the macOS background launcher copies it with the app so the detached process does not need to access the checkout on the Desktop, and `--restart` refreshes the copy.
-
-   Use `launch_background.sh --no-browser` for a headless launch. It skips startup prewarming unless `AI_USAGE_PREWARM=1` is set. The visible launch checks server health before opening the browser. Logs go to `~/.ai-usage-dashboard/`. Set `DASHBOARD_NICE` to an integer from 0 to 20 to choose the background server's scheduling priority (default 10).
+Doctor checks all three providers, including any you skipped in setup. If your home or a provider home is a symlink, doctor recognizes hook commands using either the symlink or its resolved directory. It still rejects symlinks at the native publisher directory, release directories and executable.
 
 ## Optional Model Simulator setup
 
 When capability adjustments are turned off, the cost-only simulator can use the Artificial Analysis Intelligence Index to estimate the cost of the selected workload on another model. The default capability assessment instead uses bundled chart data and selectable efforts without a key. To configure cost-only estimates, create a free key in [Artificial Analysis API key management](https://artificialanalysis.ai/api-key-management-redirect). Run this command from the repository root.
 
 ```bash
-python scripts/configure_artificial_analysis.py
+target/release/ai-usage-dashboard configure-aa
 ```
 
 The prompt hides the key and saves it in the owner-only file `~/.config/ai-usage-dashboard/artificial-analysis.key`. Setup requires private POSIX file-permission support. On unsupported platforms, the simulator uses token-pricing fallback. Run the command again to replace the key, then refresh or reopen the simulator. The key is optional and is never entered in the browser.
@@ -155,24 +137,10 @@ Use `claude`, `antigravity`, or `codex` for the provider, the exact model genera
    {"provider":"codex","model":"GPT-6.3 Astra","effort":"high","intelligence":61,"frontiercode":45,"terminalbench":64.1,"cost_per_task":1.95}
    ```
 
-4. Record the chart source and ISO date in the file metadata. Keep older generations needed for comparisons, but only when their data belongs to the same dated snapshot and suite versions. Do not mix dates or suites or relabel older scores as newly measured. The reader accepts the versions in `_VERSIONS` in `src/parsers/capability_snapshot.py`. A new suite version requires a coordinated reader and test update after checking compatibility.
+4. Record the chart source and ISO date in the file metadata. Keep older generations needed for comparisons, but only when their data belongs to the same dated snapshot and suite versions. Do not mix dates or suites or relabel older scores as newly measured. The reader accepts the versions in `native/capability.rs`. A new suite version requires a coordinated reader and test update after checking compatibility.
 5. Move an entry from `incomplete_rows` to `rows` only when all four exact values are available and its effort is supported. Do not estimate missing values. Duplicate JSON keys or duplicate normalized entries make the snapshot ambiguous. Defaults are Medium for Gemini Neon and GPT Astra and High for other models. A destination must also be observed and priced before the simulator offers it.
-6. From the repository root, validate the snapshot and a lookup. Replace the provider, generation, and effort below with the entry you changed. The current example must print the entry and `None` for the reason.
-
-   ```bash
-   python - <<'PY'
-   from src.parsers.capability_snapshot import load_snapshot
-
-   snapshot = load_snapshot()
-   entry = snapshot.lookup("codex", "GPT-6.3 Astra", "high")
-   print(snapshot.reason, entry)
-   assert snapshot.reason is None and entry is not None
-   PY
-   python -m pytest test/test_capability_snapshot.py test/test_routing_api.py
-   ```
-
-   Tests pin the snapshot date, row count, coverage, and selected values. For a legitimate update, check those expectations against the source charts and update them as needed. Keep unrelated regression expectations intact.
-7. Refresh the installed dashboard with `bash launch_background.sh --restart --no-browser`, reopen the simulator, select the model and effort, and check the assessment and its provenance. If evidence is unavailable or invalid, check the JSON syntax, metadata, versions, duplicate entries, and numeric values, then validate again. Disable capability adjustments or restore the previous application version and restart to roll back. No usage database migration is required.
+6. Run `cargo test --locked --release capability` to check the snapshot, aliases and scoring examples. Update the pinned snapshot expectations only after checking them against the source charts.
+7. Rebuild the embedded snapshot with `./launch_background.sh --restart --setup`, reopen the simulator and verify the assessment and provenance. No database migration is required.
 
 ## Data sources
 
@@ -194,15 +162,29 @@ Standalone AGY capture checks `antigravity-cli`, `antigravity`, `antigravity-ide
 
 Codex and Claude Code `delegate_task` runs use the usual provider hooks. Antigravity runs, including delegates, are imported from `~/.t3/userdata/providers/antigravity/*/antigravity-acp/conversations/` when the dashboard starts and periodically while it runs. Checks run every 30 seconds during capture and slow down when history is unchanged or absent. If T3 Code uses a custom `T3CODE_HOME`, set it in the dashboard's environment too. The importer sees the conversation files on the host where it runs.
 
-To import retained T3 Code Antigravity history without starting the dashboard, run `python -m src.t3_agy_usage`. Use `--t3-state-dir` for a custom T3 state directory or `--db` for a custom usage database.
+To import retained T3 Code Antigravity history without starting the dashboard, run `target/release/ai-usage-dashboard import-t3`. Use `--t3-state-dir` for a custom T3 state directory or `--db` for a custom usage database.
 
 ## Run tests
 
 ```bash
-python -m pytest
+cargo test --locked --release
+./scripts/build_native.sh
+python3 -m pytest -q
+```
+
+The second suite uses Python with pytest and Node.js for desktop integration, launcher and maintenance tests. Install pytest in a development environment. The test helpers use the release binary or the path in `AI_USAGE_TEST_BINARY`.
+
+Run `python3 scripts/benchmark_native.py` to measure a private SQLite copy. It exercises requests and a one-token correction on that copy. For a controlled comparison against a trusted pre-rewrite checkout, use an interpreter with that checkout's dependencies and the separate test binary below. The benchmark invokes the selected baseline's code.
+
+```bash
+cargo build --release --locked --features benchmark-clock --target-dir target/bench
+python3 scripts/benchmark_native.py --baseline-dir /path/to/previous-release \
+  --binary target/bench/release/ai-usage-dashboard --fixed-clock --pairs 3
 ```
 
 ## API
+
+The server embeds the [OpenAPI schema](openapi.json) at `/openapi.json`. The `/docs` and `/redoc` pages use Swagger UI and ReDoc from the same CDN as the previous server. The JSON schema is available offline. Keep the embedded schema in sync with API changes.
 
 | Endpoint | Description |
 |:---------|:------------|
@@ -215,51 +197,7 @@ python -m pytest
 | `GET /api/usage?tool=all&time_range=custom&start=2026-10-01&end=2026-10-15` | Inclusive local-date range; `end` is optional |
 | `GET /api/usage?view=summary` | Same analytics without session rows. Per-tool costs are returned as `tool_costs`. `view=full` (default) is cached separately. Use `include_window_bounds=false` to omit the exact analytics timestamps |
 | `GET /api/usage/sessions` | One page of sessions searched across the store. Each whitespace-separated word in `q` must match part of the same session's title, model, tool, or ID, in any order and case-insensitively. `offset` ≥ 0 and `limit` 1-100 (default 100). Use `grouped=true` to count and page driver sessions with a `breakdown` of driver and subagent usage. Add `include_children=true` to also return a `children` array of individual linked sessions, including nested delegates, for each group. |
+| `GET /api/usage?tool=all&time_range=month&view=bill` | Monthly bill with landing data. The matching details request shares its scan |
+| `GET /api/routing-simulation` | Available models or a routing scenario. Pass `capability=true` to include an assessment |
 | `GET /api/pricing` | Model rates and `__meta__` source/freshness |
 | `GET /api/health` | Server health check |
-
-## Project structure
-
-```text
-run.py                         # Server entry point
-setup.sh                       # Interactive environment and capture setup
-launch.sh                      # Foreground launch with environment setup
-launch_background.sh           # Detached launch with --status and --stop
-scripts/
-├── codex_usage_writer.py       # Codex capture and one-time backfill
-├── install_codex_usage_hooks.py
-├── claude_usage_writer.py      # Claude capture and backfill
-├── install_claude_usage_hooks.py
-├── agy_usage_writer.py         # AGY capture and backfill
-├── install_agy_usage_hooks.py
-├── migrate_usage_db.py         # Legacy database migration
-├── backup_usage_db.py          # Verified, rotated SQLite backups
-├── doctor.py                   # Read-only health checks
-├── codex_retention.py          # Retention preview and deletion
-└── install_codex_retention.py  # macOS LaunchAgent installer
-src/
-├── app.py                     # FastAPI endpoints and response cache
-├── usage_store.py             # Shared SQLite schema, reads, and writes
-├── agy_conversation_usage.py  # Recorded AGY per-call tokens from conversations/*.db
-├── pricing.py                 # Pricing catalog and memoized resolution
-├── litellm_pricing.py          # Pricing feed parser
-├── timezones.py               # Local-calendar boundaries
-├── parsers/
-│   ├── store_source.py        # Dashboard's database-only adapters
-│   ├── codex.py               # Codex writer/backfill parser
-│   ├── claude.py              # Claude writer/backfill parser
-│   ├── file_cache.py          # Transcript parser cache
-│   ├── contracts.py           # Normalized usage contracts
-│   ├── source_registry.py     # Provider registry
-│   └── aggregator.py          # Session cache, time filtering, costs, and analytics
-├── static/
-│   ├── css/                   # Dashboard and chart styles
-│   └── js/                    # Dashboard, charts, tables, and display helpers
-└── templates/index.html       # Dashboard layout
-docs/
-├── SETUP.md
-├── SHARED_USAGE_DB.md
-└── CODEX_RETENTION.md
-HOW_IT_WORKS.md                # Read path, estimates, pricing, and caches
-test/                          # Pytest suites
-```

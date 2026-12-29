@@ -28,7 +28,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from src.usage_store import LEGACY_DB_RELATIVE_PATH, resolve_db_path
+from scripts.maintenance_store import LEGACY_DB_RELATIVE_PATH, resolve_db_path
 
 RETENTION_RELATIVE_PATH = Path("scripts/codex_retention.py")
 BACKUP_RELATIVE_PATH = Path("scripts/backup_usage_db.py")
@@ -38,15 +38,6 @@ LAUNCH_AGENT_FILENAME = f"{LAUNCH_AGENT_LABEL}.plist"
 RETENTION_DAYS = 15
 RUN_INTERVAL_SECONDS = 900
 SAFE_CODEX_VERSION = "0.159.2"
-
-_ALLOWED_SOURCE_SUFFIXES = {".py", ".json", ".csv", ".yaml", ".yml", ".txt"}
-_DENIED_DIRECTORY_NAMES = {
-    ".git", ".pytest_cache", ".ruff_cache", ".venv", "venv", "__pycache__",
-    "test", "tests", "private", "secrets", "credentials", "config", "configs",
-    "configuration", "settings", "static", "templates",
-}
-_DENIED_NAME_PARTS = ("credential", "secret", "private", "password")
-
 
 @dataclass(frozen=True)
 class InstallResult:
@@ -137,41 +128,16 @@ def _probe_codex_version(
         raise InstallError("Codex CLI executable path is unavailable") from exc
 
 
-def _denied(relative: Path) -> bool:
-    parts = [part.casefold() for part in relative.parts]
-    filename = parts[-1]
-    if any(part in _DENIED_DIRECTORY_NAMES for part in parts[:-1]):
-        return True
-    if any(denied in part for part in parts for denied in _DENIED_NAME_PARTS):
-        return True
-    if any(part.startswith(".") for part in parts):
-        return True
-    if filename.startswith("test_") or filename.endswith("_test.py"):
-        return True
-    if filename in {"install_codex_retention.py", "install_codex_usage_hooks.py"}:
-        return True
-    return Path(filename).suffix.lower() not in _ALLOWED_SOURCE_SUFFIXES
-
-
 def _copy_runtime(source_root: Path, staging: Path) -> None:
     entrypoint = source_root / RETENTION_RELATIVE_PATH
-    source_package = source_root / "src"
     if entrypoint.is_symlink() or not entrypoint.is_file():
         raise InstallError("Retention script is missing")
-    if source_package.is_symlink() or not source_package.is_dir():
-        raise InstallError("Retention runtime package is missing")
-
     sources = [(entrypoint, RETENTION_RELATIVE_PATH)]
-    backup_module = source_root / BACKUP_RELATIVE_PATH
-    if backup_module.is_symlink() or not backup_module.is_file():
-        raise InstallError("Backup module is missing")
-    sources.append((backup_module, BACKUP_RELATIVE_PATH))
-    for item in sorted(source_package.rglob("*")):
-        if item.is_symlink() or not item.is_file():
-            continue
-        relative = item.relative_to(source_root)
-        if not _denied(relative):
-            sources.append((item, relative))
+    for relative in (BACKUP_RELATIVE_PATH, Path("scripts/maintenance_store.py")):
+        source = source_root / relative
+        if source.is_symlink() or not source.is_file():
+            raise InstallError("Retention runtime module is missing")
+        sources.append((source, relative))
     for source, relative in sources:
         target = staging / relative
         target.parent.mkdir(parents=True, exist_ok=True)

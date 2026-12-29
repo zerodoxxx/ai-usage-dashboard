@@ -6,10 +6,11 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from datetime import datetime, timezone
+from native_support import NativeDashboard
 
 import pytest
 
-from src.parsers.routing_simulator import list_simulation_models, simulate_model_routing
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1064,7 +1065,7 @@ async function scenarioTaskCostAndBenchmarkStates() {
   const unconfNote = h.elements['routing-sim-benchmark-note'];
   assert.equal(unconfNote.hidden, false);
   assert.match(unconfNote.innerHTML, /https:\/\/artificialanalysis\.ai\/api-key-management-redirect/);
-  assert.match(unconfNote.innerHTML, /python scripts\/configure_artificial_analysis\.py/);
+  assert.match(unconfNote.innerHTML, /target\/release\/ai-usage-dashboard configure-aa/);
   assert.doesNotMatch(unconfNote.innerHTML, /<input/i);
 
   // Close and reopen after setting key (unchanged scope): must refresh options when previously unconfigured or invalid_key.
@@ -1342,7 +1343,7 @@ async function scenarioTaskCostAndBenchmarkStates() {
   assert.doesNotMatch(fallbackHtml, /href="https:\/\/artificialanalysis\.ai\/"/);
   assert.equal(h.elements['routing-sim-benchmark-note'].hidden, false);
   assert.match(h.elements['routing-sim-benchmark-note'].innerHTML, /Key invalid/);
-  assert.match(h.elements['routing-sim-benchmark-note'].innerHTML, /python scripts\/configure_artificial_analysis\.py/);
+  assert.match(h.elements['routing-sim-benchmark-note'].innerHTML, /target\/release\/ai-usage-dashboard configure-aa/);
 
   // Identity estimate mode.
   h.elements['routing-sim-form'].fire('submit');
@@ -2104,64 +2105,40 @@ def test_monthly_projection_preference_and_legacy_fallback() -> None:
     _run_node("monthlyAndLegacyProjection")
 
 
-def _routing_session(tool: str, session_id: str, model: str, tokens: int, **extra) -> dict:
-    return {
-        "id": session_id,
-        "tool": tool,
-        "model": model,
-        "created_at": "2026-12-01T10:00:00Z",
-        "activity_at": "2026-12-01T10:00:00Z",
-        "uncached_input": tokens,
-        "cached_input": 0,
-        "cache_write": 0,
-        "total_input": tokens,
-        "output": 0,
-        "total_tokens": tokens,
-        "call_count": 2,
-        **extra,
-    }
+def _real_unpriced_source_payloads(root: Path) -> dict:
+    """Read genuine native simulator responses from isolated synthetic stores."""
+    day = datetime.now(timezone.utc).date().isoformat()
+    result = {}
+    for name in ("mixed", "reported", "priced"):
+        directory = root / name
+        directory.mkdir()
+        fixture = NativeDashboard(directory)
+        if name == "mixed":
+            fixture.add("antigravity", "gemini-default", day, 900_000)
+        if name == "reported":
+            fixture.add("antigravity", "gemini-default", day, 100_000, reported=2.0)
+        fixture.add("claude-code", "Claude Opus 4.6", day, 1_000_000)
+        fixture.add("claude-code", "Claude Sonnet 4.6", day, 500_000)
+        with fixture as server:
+            def simulate(source: str, role: str = "all") -> dict:
+                return server.get("/api/routing-simulation", tool="all", time_range="all",
+                                  source_model=source, role=role,
+                                  destination_model="claude|Claude Sonnet 4.6")
+            if name == "mixed":
+                result["options"] = server.get("/api/routing-simulation", tool="all", time_range="all")
+                result["unpriced_qualified_all"] = simulate("antigravity|gemini-default")
+                result["unpriced_qualified_driver"] = simulate("antigravity|gemini-default", "driver")
+                result["priced_with_unrelated_unpriced"] = simulate("claude|Claude Opus 4.6")
+                result["priced_role_no_match_with_unrelated_unpriced"] = simulate("claude|Claude Opus 4.6", "subagent")
+            elif name == "reported":
+                result["reported_qualified"] = simulate("antigravity|gemini-default")
+            else:
+                result["priced_genuine_no_match"] = simulate("claude|Claude Opus 4.6", "subagent")
+    return result
 
 
-def _real_unpriced_source_payloads() -> dict:
-    """Generate real backend payloads for unpriced/reported/priced source selections."""
-    unpriced = _routing_session(
-        "antigravity", "agy-1", "gemini-default", 900_000,
-        cost_available=False, pricing_status="unknown",
-    )
-    reported = _routing_session(
-        "antigravity", "agy-2", "gemini-default", 100_000,
-        reported_cost_usd=2.0, cost_cached_usd=2.0, cost_source="reported",
-        pricing_status="reported",
-    )
-    opus = _routing_session("claude-code", "opus-1", "Claude Opus 4.6", 1_000_000)
-    sonnet = _routing_session("claude-code", "sonnet-1", "Claude Sonnet 4.6", 500_000)
-
-    def simulate(sessions: list[dict], source: str, role: str = "all") -> dict:
-        return simulate_model_routing(
-            sessions,
-            source_model=source,
-            role=role,
-            destination_model="claude|Claude Sonnet 4.6",
-            parents={},
-        )
-
-    mixed = [unpriced, opus, sonnet]
-    qualified = "antigravity|gemini-default"
-    return {
-        "options": list_simulation_models(mixed),
-        "unpriced_qualified_all": simulate(mixed, qualified),
-        "unpriced_qualified_driver": simulate(mixed, qualified, "driver"),
-        "reported_qualified": simulate([reported, opus, sonnet], qualified),
-        "priced_with_unrelated_unpriced": simulate(mixed, "claude|Claude Opus 4.6"),
-        "priced_role_no_match_with_unrelated_unpriced": simulate(
-            mixed, "claude|Claude Opus 4.6", "subagent"
-        ),
-        "priced_genuine_no_match": simulate([opus, sonnet], "claude|Claude Opus 4.6", "subagent"),
-    }
-
-
-def test_unpriced_source_and_observed_only_destination_messages() -> None:
-    _run_node("unpricedSourceAndObservedOnlyOptions", _real_unpriced_source_payloads())
+def test_unpriced_source_and_observed_only_destination_messages(tmp_path: Path) -> None:
+    _run_node("unpricedSourceAndObservedOnlyOptions", _real_unpriced_source_payloads(tmp_path))
 
 
 def test_task_cost_fallback_attribution_and_key_instructions() -> None:

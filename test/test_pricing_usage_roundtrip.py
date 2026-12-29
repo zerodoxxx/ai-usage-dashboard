@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+from native_support import NativeDashboard
 import json
 import shutil
 import subprocess
@@ -11,100 +12,41 @@ from pathlib import Path
 
 import pytest
 
-from src import app as app_module
-from src import pricing as pricing_module
-from src.parsers import aggregator
-from src.parsers.contracts import TokenUsage, UsageEvent, UsageSession
-from src.parsers.source_registry import SourceRegistry
-from src.pricing import PricingCatalog
 
 
-def test_usage_response_contains_pricing_applied_during_aggregation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    events: list[object] = []
-    active_catalog = {
-        "gpt-6-sol": {"uncached_input": 2.0, "cached_input": 0.2, "output": 10.0},
-        "__meta__": {"source": "litellm", "models": {}},
-    }
+def test_usage_response_contains_pricing_applied_during_aggregation(tmp_path: Path) -> None:
+    from datetime import date
 
-    def refresh_pricing() -> None:
-        events.append("refresh")
-
-    def get_tool_usage(*args: object, **kwargs: object) -> dict[str, object]:
-        events.append("aggregate")
-        # Model discovery happens inside aggregation and updates pricing metadata.
-        active_catalog["__meta__"]["models"] = {"gpt-6-sol": "discovered"}
-        return {"tool": "all", "summary": {"cost_cached_usd": 2.0}}
-
-    def active_pricing_payload(*, refresh: bool = True) -> dict[str, object]:
-        events.append(("payload", refresh))
-        return active_catalog
-
-    monkeypatch.setattr(app_module, "refresh_pricing", refresh_pricing)
-    monkeypatch.setattr(app_module, "get_tool_usage", get_tool_usage)
-    monkeypatch.setattr(app_module, "active_pricing_payload", active_pricing_payload)
-
-    response = app_module.api_usage(tool="all", time_range="all", start=None, end=None)
-    payload = json.loads(response.body)
-
-    assert events == ["refresh", "aggregate", ("payload", False)]
-    assert payload["pricing"] == active_catalog
-    assert payload["pricing"]["__meta__"]["models"] == {"gpt-6-sol": "discovered"}
-
-
-def test_dashboard_aggregation_keeps_astra_versions_separate_and_prices_exact_match(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    timestamp = datetime(2026, 10, 1, tzinfo=timezone.utc)
-    rate_catalog = PricingCatalog()
-    rate_catalog.register(
-        "codex", "gpt-6-astra",
-        uncached_input=2.0, cached_input=0.2, output=10.0,
-        aliases=("astra",),
-    )
-    monkeypatch.setattr(aggregator, "PRICING_CATALOG", rate_catalog)
-    monkeypatch.setattr(pricing_module, "PRICING_CATALOG", rate_catalog)
-
-    class FixedSource:
-        key = "codex"
-        aliases: tuple[str, ...] = ()
-
-        def extract_sessions(self, root=None) -> list[UsageSession]:
-            return [
-                UsageSession(
-                    id=model,
-                    tool="codex",
-                    provider="codex",
-                    model=model,
-                    title=model,
-                    created_at=timestamp,
-                    activity_at=timestamp,
-                    usage=TokenUsage(input_tokens=1_000, output_tokens=100),
-                    events=[UsageEvent(
-                        timestamp=timestamp,
-                        model=model,
-                        usage=TokenUsage(input_tokens=1_000, output_tokens=100),
-                        event_id=model,
-                    )],
-                )
-                for model in ("gpt-6-astra", "gpt-6.3-astra")
-            ]
-
-    result = aggregator.get_tool_usage(
-        "codex", time_range="all", registry=SourceRegistry((FixedSource(),)),
+    fixture = NativeDashboard(tmp_path)
+    fixture.add("codex", "gpt-5.5", date.today().isoformat(), 1000, output=100)
+    with fixture as server:
+        payload = server.get("/api/usage", tool="all", time_range="all", view="summary")
+        pricing = server.get("/api/pricing")
+    model = payload["models"][0]
+    rates = payload["pricing"]["gpt-5.5"]
+    assert rates == pricing["gpt-5.5"]
+    assert model["model"] == "gpt-5.5"
+    assert model["pricing_status"] == "known"
+    assert model["est_cost_cached_usd"] == pytest.approx(
+        (rates["uncached_input"] * 1000 + rates["output"] * 100) / 1_000_000, abs=1e-6
     )
 
+
+def test_dashboard_aggregation_keeps_astra_versions_separate_and_prices_exact_match(tmp_path: Path) -> None:
+    from datetime import date
+
+    fixture = NativeDashboard(tmp_path)
+    fixture.add("codex", "gpt-6-astra", date.today().isoformat(), 1000, output=100)
+    fixture.add("codex", "gpt-6.99-astra", date.today().isoformat(), 1000, output=100)
+    with fixture as server:
+        result = server.get("/api/usage", tool="codex", time_range="all", view="summary")
     rows = {row["model"]: row for row in result["models"]}
-    assert set(rows) == {"gpt-6-astra", "gpt-6.3-astra"}
-    assert {model: row["total_tokens"] for model, row in rows.items()} == {
-        "gpt-6-astra": 1_100,
-        "gpt-6.3-astra": 1_100,
-    }
+    assert set(rows) == {"gpt-6-astra", "gpt-6.99-astra"}
+    assert all(row["total_tokens"] == 1100 for row in rows.values())
     assert rows["gpt-6-astra"]["pricing_status"] == "known"
     assert rows["gpt-6-astra"]["est_cost_cached_usd"] > 0
-    assert rows["gpt-6.3-astra"]["pricing_status"] in {"unpriced", "unknown"}
-    assert rows["gpt-6.3-astra"]["est_cost_cached_usd"] == 0.0
+    assert rows["gpt-6.99-astra"]["pricing_status"] in {"unpriced", "unknown"}
+    assert rows["gpt-6.99-astra"]["est_cost_cached_usd"] == 0.0
 
 
 NODE_DASHBOARD_HARNESS = r"""

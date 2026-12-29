@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Start the dashboard in the foreground, preparing its Python environment if needed.
+# Start the native dashboard in the foreground.
 # Usage: bash launch.sh [--port 8765] [--no-browser] [--setup]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-source "$SCRIPT_DIR/scripts/dashboard_env.sh"
 PORT=8765
 OPEN_BROWSER=true
 FORCE_SETUP=false
@@ -34,10 +33,18 @@ if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t >/dev/null 2>&1; then
   exit 1
 fi
 
-prepare_dashboard_environment "$FORCE_SETUP"
-
 server_args=(--port "$PORT" --no-reload)
 if $OPEN_BROWSER; then
   server_args+=(--open)
 fi
-exec "$PYTHON" run.py "${server_args[@]}"
+
+native="$SCRIPT_DIR/target/release/ai-usage-dashboard"
+if [[ -x "$SCRIPT_DIR/bin/ai-usage-dashboard" ]]; then
+  native="$SCRIPT_DIR/bin/ai-usage-dashboard"
+fi
+if $FORCE_SETUP || [[ ! -x "$native" ]]; then
+  "$SCRIPT_DIR/scripts/build_native.sh"
+  native="$SCRIPT_DIR/target/release/ai-usage-dashboard"
+fi
+[[ -x "$native" ]] || { echo "Native dashboard build did not produce an executable." >&2; exit 1; }
+exec "$native" "${server_args[@]}"

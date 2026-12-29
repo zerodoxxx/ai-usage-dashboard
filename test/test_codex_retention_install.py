@@ -18,7 +18,7 @@ from scripts.install_codex_retention import (
     _database_path,
     install_codex_retention,
 )
-from src.usage_store import LEGACY_DB_RELATIVE_PATH
+from scripts.maintenance_store import LEGACY_DB_RELATIVE_PATH
 
 
 def _fake_codex(path: Path, version: str = SAFE_CODEX_VERSION) -> Path:
@@ -51,6 +51,9 @@ def test_installs_frozen_payload_and_idempotent_launch_agent(tmp_path: Path) -> 
     assert installed.changed
     assert installed.artifact_directory.is_dir()
     assert installed.retention_script.is_file()
+    assert (installed.artifact_directory / "scripts/backup_usage_db.py").is_file()
+    assert (installed.artifact_directory / "scripts/maintenance_store.py").is_file()
+    assert not (installed.artifact_directory / "src").exists()
     assert installed.retention_script.stat().st_mode & 0o222 == 0
     assert installed.launch_agent_path.name == LAUNCH_AGENT_FILENAME
     assert unrelated.read_bytes() == plistlib.dumps({"Label": "org.example.keep", "RunAtLoad": True})
@@ -193,3 +196,20 @@ def test_writes_timestamped_backup_for_its_own_job_update(tmp_path: Path) -> Non
     document = plistlib.loads(target.read_bytes())
     assert document["CustomKeepAliveSetting"] == "preserved"
     assert document["ProgramArguments"] != ["/usr/local/bin/python3", "/old/codex_retention.py"]
+
+
+def test_retention_runtime_runs_without_dashboard_python_package(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    source = Path(__file__).resolve().parents[1]
+    root = tmp_path / 'runtime'
+    (root / 'scripts').mkdir(parents=True)
+    for name in ('codex_retention.py', 'backup_usage_db.py', 'maintenance_store.py'):
+        path = source / 'scripts' / name
+        if path.exists():
+            shutil.copy2(path, root / 'scripts' / name)
+    result = subprocess.run([sys.executable, '-I', str(root / 'scripts/codex_retention.py'), '--help'], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert '--apply' in result.stdout

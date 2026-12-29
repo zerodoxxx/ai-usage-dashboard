@@ -1,0 +1,700 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AI Tools Usage & Cost Visualizer",
+    "description": "Real-time usage telemetry, token auditing, and cost analysis dashboard for Codex, AGY, and Claude Code.",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/": {
+      "get": {
+        "summary": "Read Index",
+        "description": "Serve the primary single-page dashboard.",
+        "operationId": "read_index__get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/usage": {
+      "get": {
+        "summary": "Api Usage",
+        "description": "Return real-time usage metrics, summaries, model breakdowns, timelines, and sessions.",
+        "operationId": "api_usage_api_usage_get",
+        "parameters": [
+          {
+            "name": "tool",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Filter metrics by tool: 'all', 'codex', 'agy', 'antigravity', or 'claude-code'.",
+              "default": "all",
+              "title": "Tool"
+            },
+            "description": "Filter metrics by tool: 'all', 'codex', 'agy', 'antigravity', or 'claude-code'."
+          },
+          {
+            "name": "time_range",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Filter usage by time: '30d' (default), 'all', 'month', 'today', '7d', '24h', or 'custom'. 'today' covers local midnight to now in the dashboard's timezone. '24h' covers the last 24 hours. Custom ranges require a start date and accept an optional end date (YYYY-MM-DD).",
+              "default": "30d",
+              "title": "Time Range"
+            },
+            "description": "Filter usage by time: '30d' (default), 'all', 'month', 'today', '7d', '24h', or 'custom'. 'today' covers local midnight to now in the dashboard's timezone. '24h' covers the last 24 hours. Custom ranges require a start date and accept an optional end date (YYYY-MM-DD)."
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Inclusive custom-range start date (YYYY-MM-DD, dashboard local time). Required when time_range=custom.",
+              "title": "Start"
+            },
+            "description": "Inclusive custom-range start date (YYYY-MM-DD, dashboard local time). Required when time_range=custom."
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Inclusive custom-range end date (YYYY-MM-DD, dashboard local time). Optional; defaults to the current instant when omitted.",
+              "title": "End"
+            },
+            "description": "Inclusive custom-range end date (YYYY-MM-DD, dashboard local time). Optional; defaults to the current instant when omitted."
+          },
+          {
+            "name": "allow_stale",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Automatic polls set this to accept the last validated response while one background rebuild runs. Initial loads, manual refreshes and filter changes omit it and wait for current data.",
+              "default": false,
+              "title": "Allow Stale"
+            },
+            "description": "Automatic polls set this to accept the last validated response while one background rebuild runs. Initial loads, manual refreshes and filter changes omit it and wait for current data."
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "full",
+                "summary",
+                "bill"
+              ],
+              "type": "string",
+              "description": "'full' includes the session rows; 'summary' omits them and returns per-tool costs in their place. 'bill' returns the default month bill figures. Page sessions with /api/usage/sessions.",
+              "default": "full",
+              "title": "View"
+            },
+            "description": "'full' includes the session rows; 'summary' omits them and returns per-tool costs in their place. 'bill' returns the default month bill figures. Page sessions with /api/usage/sessions."
+          },
+          {
+            "name": "include_window_bounds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Include the exact analytics window_start and window_end timestamps.",
+              "default": true,
+              "title": "Include Window Bounds"
+            },
+            "description": "Include the exact analytics window_start and window_end timestamps."
+          },
+          {
+            "name": "if-none-match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-None-Match"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Api Usage Api Usage Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/usage/sessions": {
+      "get": {
+        "summary": "Api Usage Sessions",
+        "description": "Return one page of sessions, searched and sorted across the whole store.",
+        "operationId": "api_usage_sessions_api_usage_sessions_get",
+        "parameters": [
+          {
+            "name": "tool",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Filter sessions by tool: 'all', 'codex', 'agy', 'antigravity', or 'claude-code'.",
+              "default": "all",
+              "title": "Tool"
+            },
+            "description": "Filter sessions by tool: 'all', 'codex', 'agy', 'antigravity', or 'claude-code'."
+          },
+          {
+            "name": "time_range",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Filter sessions by time, using the same values as /api/usage.",
+              "default": "30d",
+              "title": "Time Range"
+            },
+            "description": "Filter sessions by time, using the same values as /api/usage."
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Inclusive custom-range start date (YYYY-MM-DD, dashboard local time). Required when time_range=custom.",
+              "title": "Start"
+            },
+            "description": "Inclusive custom-range start date (YYYY-MM-DD, dashboard local time). Required when time_range=custom."
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Inclusive custom-range end date (YYYY-MM-DD, dashboard local time). Optional; defaults to the current instant when omitted.",
+              "title": "End"
+            },
+            "description": "Inclusive custom-range end date (YYYY-MM-DD, dashboard local time). Optional; defaults to the current instant when omitted."
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Case-insensitive words matched in any order against the same session's title, model, tool, and id.",
+              "default": "",
+              "title": "Q"
+            },
+            "description": "Case-insensitive words matched in any order against the same session's title, model, tool, and id."
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Number of matching sessions to skip.",
+              "default": 0,
+              "title": "Offset"
+            },
+            "description": "Number of matching sessions to skip."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "description": "Maximum sessions to return.",
+              "default": 100,
+              "title": "Limit"
+            },
+            "description": "Maximum sessions to return."
+          },
+          {
+            "name": "grouped",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Roll up linked subagents under their driver before pagination.",
+              "default": false,
+              "title": "Grouped"
+            },
+            "description": "Roll up linked subagents under their driver before pagination."
+          },
+          {
+            "name": "include_children",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Include individual child sessions in grouped results.",
+              "default": false,
+              "title": "Include Children"
+            },
+            "description": "Include individual child sessions in grouped results."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Api Usage Sessions Api Usage Sessions Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/routing-simulation": {
+      "get": {
+        "summary": "Api Routing Simulation",
+        "description": "List routing simulation options or run a counterfactual routing scenario.",
+        "operationId": "api_routing_simulation_api_routing_simulation_get",
+        "parameters": [
+          {
+            "name": "tool",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Filter usage by tool: 'all', 'codex', 'agy', 'antigravity', or 'claude-code'.",
+              "default": "all",
+              "title": "Tool"
+            },
+            "description": "Filter usage by tool: 'all', 'codex', 'agy', 'antigravity', or 'claude-code'."
+          },
+          {
+            "name": "time_range",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Filter usage by time, using the same values as /api/usage.",
+              "default": "30d",
+              "title": "Time Range"
+            },
+            "description": "Filter usage by time, using the same values as /api/usage."
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Inclusive custom-range start date (YYYY-MM-DD, dashboard local time). Required when time_range=custom.",
+              "title": "Start"
+            },
+            "description": "Inclusive custom-range start date (YYYY-MM-DD, dashboard local time). Required when time_range=custom."
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Inclusive custom-range end date (YYYY-MM-DD, dashboard local time). Optional; defaults to the current instant when omitted.",
+              "title": "End"
+            },
+            "description": "Inclusive custom-range end date (YYYY-MM-DD, dashboard local time). Optional; defaults to the current instant when omitted."
+          },
+          {
+            "name": "source_model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Observed source model to route away from. Omit scenario parameters to list simulation options.",
+              "title": "Source Model"
+            },
+            "description": "Observed source model to route away from. Omit scenario parameters to list simulation options."
+          },
+          {
+            "name": "destination_model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Priced destination model to route matched usage onto.",
+              "title": "Destination Model"
+            },
+            "description": "Priced destination model to route matched usage onto."
+          },
+          {
+            "name": "role",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "all",
+                    "driver",
+                    "subagent"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Session role filter for a simulation scenario: 'all', 'driver', or 'subagent'.",
+              "title": "Role"
+            },
+            "description": "Session role filter for a simulation scenario: 'all', 'driver', or 'subagent'."
+          },
+          {
+            "name": "source_provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional provider constraint for disambiguating source_model.",
+              "title": "Source Provider"
+            },
+            "description": "Optional provider constraint for disambiguating source_model."
+          },
+          {
+            "name": "destination_provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional provider constraint for disambiguating destination_model.",
+              "title": "Destination Provider"
+            },
+            "description": "Optional provider constraint for disambiguating destination_model."
+          },
+          {
+            "name": "capability",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Capability"
+            }
+          },
+          {
+            "name": "source_effort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                    "non-reasoning"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source Effort"
+            }
+          },
+          {
+            "name": "destination_effort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                    "non-reasoning"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Destination Effort"
+            }
+          },
+          {
+            "name": "frontiercode_weight",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 100,
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Frontiercode Weight"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Api Routing Simulation Api Routing Simulation Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pricing": {
+      "get": {
+        "summary": "Api Pricing",
+        "description": "Return active model rates ($/1M tokens) and provenance metadata.",
+        "operationId": "api_pricing_api_pricing_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Api Pricing Api Pricing Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/health": {
+      "get": {
+        "summary": "Api Health",
+        "description": "Health check endpoint.",
+        "operationId": "api_health_api_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object",
+                  "title": "Response Api Health Api Health Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      }
+    }
+  }
+}
